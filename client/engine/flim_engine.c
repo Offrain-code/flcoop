@@ -2653,7 +2653,7 @@ static void json_esc(const char *in, char *out, int cap);
 static void fl_hint(const char *msg);
 static void cursor_update(void);
 #define CUR_TIMER     2            // net bar timer: other people's mouse arrows
-#define CUR_TIMER_MS  40
+#define CUR_TIMER_MS  16           // ~60 FPS smooth cursor interpolation & glow fade
 
 // Any thread: set the status text (UTF-8) and repaint the bar.
 static void net_status(int state, const char *fmt, ...) {
@@ -4639,12 +4639,15 @@ static void focus_summary(char *out, int cap, const char *sep) {
 #define PR_KEYH       0x520
 #define TRK_TOP       0xb4         // playlist track (arrangement + t * 0x114): top y and height, pixels
 #define TRK_H         0xb8
-#define CUR_SEND_MS   80
+#define CUR_SEND_MS   25           // ~40 Hz cursor updates while moving
 #define CUR_STALE_MS  30000        // nothing from them for this long: hide (they walked away)
 #define CUR_KEY       RGB(255, 0, 254)   // transparent colour of the arrow windows
 
 typedef struct { HWND h; int L, T, W, H, hs, vs, topkey, keyh; double tpp; char *arr; } EdGeom;
-typedef struct { char id[64]; char w[4]; int p, x, y, why; DWORD at; HWND ov; char name[64]; } PeerCursor;
+typedef struct {
+    char id[64]; char w[4]; int p, x, y, why; DWORD at; HWND ov; char name[64];
+    double rx, ry; int hasPos, lastSx, lastSy;
+} PeerCursor;
 static PeerCursor g_cur[FOCUS_MAX];
 static int g_curNoCover = 0;               // FLIM_CURSOR_NOCOVER=1 (tests): show arrows even where FL is covered
 static int g_ncur = 0;                     // guarded by g_netTextLock
@@ -4763,8 +4766,10 @@ static void on_cursor(const char *m) {
     if (i < g_ncur) {
         PeerCursor *c = &g_cur[i];
         int on = w[5] == 'p' && (w[6] == 'r' || w[6] == 'l');
+        int switched = !c->hasPos || !on || c->w[1] != w[6] || c->p != p;
         c->w[0] = on ? 'p' : 0; c->w[1] = on ? w[6] : 0; c->w[2] = 0;
         c->p = p; c->x = x; c->y = y; c->at = GetTickCount();
+        if (switched) { c->rx = (double)x; c->ry = (double)y; c->hasPos = on; }
     }
     LeaveCriticalSection(&g_netTextLock);
 }
@@ -4860,10 +4865,21 @@ static void cursor_update(void) {
         sprintf_s(pat, sizeof(pat), "\"id\":\"%s\",\"name\":\"", c->id);
         why = !live ? 1 : !c->w[0] ? 2 : now - c->at >= CUR_STALE_MS ? 3 : !(p = strstr(g_peersJson, pat)) ? 4 :
               c->p != (pl ? cur_arr() : cur_pat()) ? 5 : 0;
-        if (!why) { int r = cur_to_screen(pl, c->x, c->y, &s); why = r > 0 ? 0 : r == 0 ? 6 : 7; }
+        if (!why) {
+            // Smooth exponential interpolation in song-space (~60 FPS) with zero sluggish lag.
+            if (!c->hasPos) { c->rx = (double)c->x; c->ry = (double)c->y; c->hasPos = 1; }
+            else {
+                double dx = (double)c->x - c->rx, dy = (double)c->y - c->ry;
+                if (dx * dx + dy * dy < 4.0) { c->rx = (double)c->x; c->ry = (double)c->y; }
+                else { c->rx += dx * 0.42; c->ry += dy * 0.42; }
+            }
+            int r = cur_to_screen(pl, (int)(c->rx + 0.5), (int)(c->ry + 0.5), &s);
+            why = r > 0 ? 0 : r == 0 ? 6 : 7;
+        }
         if (why != c->why) { c->why = why; logmsg("CURSOR %s: %s", c->id, WHY[why]); }
         if (why) {
             if (c->ov && IsWindowVisible(c->ov)) ShowWindow(c->ov, SW_HIDE);
+            c->hasPos = 0;
             continue;
         }
         p += strlen(pat);
@@ -4874,8 +4890,12 @@ static void cursor_update(void) {
         if (!c->ov) {
             strcpy_s(c->name, sizeof(c->name), name);
             if (!(c->ov = cursor_window(c->id, name))) continue;
+            c->lastSx = -99999; c->lastSy = -99999;
         }
-        SetWindowPos(c->ov, HWND_TOP, s.x, s.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if (s.x != c->lastSx || s.y != c->lastSy || !IsWindowVisible(c->ov)) {
+            c->lastSx = s.x; c->lastSy = s.y;
+            SetWindowPos(c->ov, HWND_TOP, s.x, s.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
     }
     LeaveCriticalSection(&g_netTextLock);
 }
