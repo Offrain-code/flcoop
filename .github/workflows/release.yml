@@ -43,10 +43,28 @@ jobs:
           rc /nologo /fo client\out\flim.res client\launcher\flim.rc
           cl /nologo /O2 /W3 client\launcher\flim.c client\out\flim.res /Fe:client\out\flim.exe /Fo:client\out\ /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib winhttp.lib
 
+      - name: Extract changelog section
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if (Test-Path CHANGELOG.md) {
+            $lines = Get-Content CHANGELOG.md
+            $in = $false
+            $out = @()
+            foreach ($l in $lines) {
+              if ($l -match "^##\s+$([regex]::Escape($tag))\b") { $in = $true; continue }
+              if ($in -and $l -match "^##\s+") { break }
+              if ($in) { $out += $l }
+            }
+            if ($out.Count -gt 0) { $out -join "`n" | Set-Content -Encoding UTF8 release_notes.md }
+          }
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          body_path: release_notes.md
           generate_release_notes: true
           files: |
             client/out/flim.exe
