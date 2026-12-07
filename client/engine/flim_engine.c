@@ -41,6 +41,7 @@
 #include "../common/flim_config.h"
 #include "../common/flim_res.h"
 #include "../common/flim_dark.h"
+#include "flim_local_host.h"
 #include "../common/flim_version.h"
 #include "../common/flim_notes_crdt.h"
 #include <bcrypt.h>
@@ -2917,7 +2918,7 @@ static void bar_layout(void) {
 
 // ---- connect / host dialogs ----
 static char g_dlgUrl[512], g_dlgPw[256], g_dlgOwner[256];
-static int  g_dlgOwnerMode;
+static int  g_dlgOwnerMode, g_dlgLocalHost;
 
 static void dlg_init_name(HWND dlg) {
     wchar_t v[512];
@@ -3047,6 +3048,13 @@ static INT_PTR CALLBACK host_proc(HWND dlg, UINT m, WPARAM wp, LPARAM lp) {
         }
         flimcfg_get(L"host_server", v, 512);
         SetDlgItemTextW(dlg, IDC_HSERVER, v[0] ? v : L"flim.fly.dev");
+        {
+            wchar_t loc[8];
+            flimcfg_get(L"host_local", loc, 8);
+            int isLocal = !g_dlgOwnerMode && (loc[0] != L'0');
+            CheckDlgButton(dlg, IDC_HLOCAL, isLocal ? BST_CHECKED : BST_UNCHECKED);
+            EnableWindow(GetDlgItem(dlg, IDC_HSERVER), !isLocal);
+        }
         random_pw(v, 8);
         SetDlgItemTextW(dlg, IDC_HPASSWORD, v);
         SendDlgItemMessageW(dlg, IDC_HPASSWORD, EM_LIMITTEXT, 128, 0);
@@ -3079,15 +3087,26 @@ static INT_PTR CALLBACK host_proc(HWND dlg, UINT m, WPARAM wp, LPARAM lp) {
         SendDlgItemMessageW(dlg, IDC_HPASSWORD, EM_SETSEL, 0, -1);
         return FALSE;
     }
+    if (m == WM_COMMAND && LOWORD(wp) == IDC_HLOCAL) {
+        int isLocal = IsDlgButtonChecked(dlg, IDC_HLOCAL) == BST_CHECKED;
+        EnableWindow(GetDlgItem(dlg, IDC_HSERVER), !isLocal);
+        return TRUE;
+    }
     if (m == WM_COMMAND && LOWORD(wp) == IDOK) {
         wchar_t w[512];
         NetUrl u;
-        dlg_text8(dlg, IDC_HSERVER, g_dlgUrl, sizeof(g_dlgUrl));
-        if (!parse_url(g_dlgUrl, &u)) {
-            MessageBoxW(dlg, L"That doesn't look like a server address.\n\nExamples:\n  flim.fly.dev\n  localhost:8080",
-                        L"flim", MB_OK | MB_ICONWARNING);
-            SetFocus(GetDlgItem(dlg, IDC_HSERVER));
-            return TRUE;
+        g_dlgLocalHost = (IsDlgButtonChecked(dlg, IDC_HLOCAL) == BST_CHECKED);
+        flimcfg_set(L"host_local", g_dlgLocalHost ? L"1" : L"0");
+        if (g_dlgLocalHost) {
+            strcpy_s(g_dlgUrl, sizeof(g_dlgUrl), "ws://127.0.0.1:8080");
+        } else {
+            dlg_text8(dlg, IDC_HSERVER, g_dlgUrl, sizeof(g_dlgUrl));
+            if (!parse_url(g_dlgUrl, &u)) {
+                MessageBoxW(dlg, L"Endere\x00E7o de servidor inv\x00E1lido.\n\nExemplos:\n  flim.fly.dev\n  100.64.0.1:8080",
+                            L"flim", MB_OK | MB_ICONWARNING);
+                SetFocus(GetDlgItem(dlg, IDC_HSERVER));
+                return TRUE;
+            }
         }
         if (!GetWindowTextLengthW(GetDlgItem(dlg, IDC_HPASSWORD))) {
             MessageBoxW(dlg, L"Pick a session password.", L"flim", MB_OK | MB_ICONWARNING);
@@ -3176,6 +3195,21 @@ static void bar_clicked(HWND h) {
     }
 }
 
+static DWORD WINAPI lhost_boot_thread(LPVOID p) {
+    char *pw = (char *)p;
+    char pubUrl[300], err[256];
+    net_status(NET_CONNECTING, "Iniciando servidor local + tunel...");
+    if (!flim_lhost_start(pubUrl, sizeof(pubUrl), err, sizeof(err))) {
+        net_status(NET_ERR, "%s", err);
+        net_alert("Host local falhou: %s", err);
+    } else {
+        net_connect("ws://127.0.0.1:8080", pw, 1, "");
+    }
+    SecureZeroMemory(pw, 256);
+    free(pw);
+    return 0;
+}
+
 // Main thread (Host's click; ownerMode = Ctrl was held).
 static void host_clicked(HWND h, int ownerMode) {
     HWND owner = g_mainForm ? g_mainForm : h;
@@ -3190,7 +3224,17 @@ static void host_clicked(HWND h, int ownerMode) {
         return;
     }
     if (DialogBoxParamW(g_hinst, MAKEINTRESOURCEW(IDD_HOST), owner, host_proc, ownerMode) == IDOK) {
-        net_connect(g_dlgUrl, g_dlgPw, 1, g_dlgOwner);
+        if (g_dlgLocalHost) {
+            char *pwCopy = (char *)malloc(256);
+            if (pwCopy) {
+                strcpy_s(pwCopy, 256, g_dlgPw);
+                HANDLE th = CreateThread(NULL, 0, lhost_boot_thread, pwCopy, 0, NULL);
+                if (th) CloseHandle(th);
+                else { SecureZeroMemory(pwCopy, 256); free(pwCopy); }
+            }
+        } else {
+            net_connect(g_dlgUrl, g_dlgPw, 1, g_dlgOwner);
+        }
         SecureZeroMemory(g_dlgPw, sizeof(g_dlgPw));
         SecureZeroMemory(g_dlgOwner, sizeof(g_dlgOwner));
     }
@@ -6211,7 +6255,8 @@ static void net_server_error(const char *m) {
 // again) and show them.
 static void hosted_ready(void) {
     char link[400];
-    session_link(&g_netUrl, g_session, link, sizeof(link));
+    if (g_lhostPublicUrl[0]) sprintf_s(link, sizeof(link), "%s/%s", g_lhostPublicUrl, g_session);
+    else session_link(&g_netUrl, g_session, link, sizeof(link));
     EnterCriticalSection(&g_netTextLock);
     sprintf_s(g_hostedText, sizeof(g_hostedText), "Session: %s\r\nLink: %s\r\nPassword: %s", g_session, link, g_hostPw);
     LeaveCriticalSection(&g_netTextLock);
@@ -7575,6 +7620,7 @@ static void net_connect(const char *url, const char *pw, int host, const char *o
 
 // Main thread. Sends a close frame; the net thread sees the server's reply and cleans up.
 static void net_disconnect(void) {
+    flim_lhost_stop();
     InterlockedIncrement(&g_netGen);
     EnterCriticalSection(&g_sendLock);
     if (g_ws) {

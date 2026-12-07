@@ -18,6 +18,7 @@
 #define IDC_HOWNERLBL    2104
 #define IDC_HNOTEMODE    2105
 #define IDC_HNOTEINFO    2106
+#define IDC_HLOCAL       2107
 
 #define IDD_HOSTED       221
 #define IDC_HINFO        2201

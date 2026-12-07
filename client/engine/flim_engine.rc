@@ -20,24 +20,25 @@ END
 
 // Owner key row (IDC_HOWNERLBL / IDC_HOWNER) is shown only on Ctrl+click: session 00 on flim.fly.dev, or a
 // self-hosted server's password (FLIM_PASSWORD).
-IDD_HOST DIALOGEX 0, 0, 260, 190
+IDD_HOST DIALOGEX 0, 0, 260, 206
 STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "[flim] hostear sess\x00E3o"
 FONT 9, "Consolas", 400, 0, 0x1
 BEGIN
-    LTEXT           "Servidor:", -1, 10, 10, 240, 10
-    EDITTEXT        IDC_HSERVER, 10, 22, 240, 14, ES_AUTOHSCROLL
-    LTEXT           "Senha da sess\x00E3o (envie para quem convidar):", -1, 10, 42, 240, 10
-    EDITTEXT        IDC_HPASSWORD, 10, 54, 160, 14, ES_AUTOHSCROLL
-    LTEXT           "Seu nome:", -1, 10, 74, 240, 10
-    EDITTEXT        IDC_CNAME, 10, 86, 120, 14, ES_AUTOHSCROLL
-    LTEXT           "Modo de notas (edi\x00E7\x00E3o simult\x00E2nea):", -1, 10, 106, 240, 10
-    COMBOBOX        IDC_HNOTEMODE, 10, 118, 160, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    CTEXT           "(i)", IDC_HNOTEINFO, 174, 119, 14, 12, SS_NOTIFY
-    LTEXT           "Chave do servidor (owner key / FLIM_PASSWORD):", IDC_HOWNERLBL, 10, 140, 240, 10, NOT WS_VISIBLE
-    EDITTEXT        IDC_HOWNER, 10, 152, 160, 14, ES_AUTOHSCROLL | ES_PASSWORD | NOT WS_VISIBLE
-    DEFPUSHBUTTON   "Hostear", IDOK, 144, 168, 56, 16
-    PUSHBUTTON      "Cancelar", IDCANCEL, 204, 168, 46, 16
+    AUTOCHECKBOX    "Host local neste PC (t\x00FAnel autom\x00E1tico)", IDC_HLOCAL, 10, 8, 240, 12
+    LTEXT           "Servidor (nuvem / Tailscale / IP):", -1, 10, 24, 240, 10
+    EDITTEXT        IDC_HSERVER, 10, 36, 240, 14, ES_AUTOHSCROLL
+    LTEXT           "Senha da sess\x00E3o (envie para quem convidar):", -1, 10, 56, 240, 10
+    EDITTEXT        IDC_HPASSWORD, 10, 68, 160, 14, ES_AUTOHSCROLL
+    LTEXT           "Seu nome:", -1, 10, 88, 240, 10
+    EDITTEXT        IDC_CNAME, 10, 100, 120, 14, ES_AUTOHSCROLL
+    LTEXT           "Modo de notas (edi\x00E7\x00E3o simult\x00E2nea):", -1, 10, 120, 240, 10
+    COMBOBOX        IDC_HNOTEMODE, 10, 132, 160, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    CTEXT           "(i)", IDC_HNOTEINFO, 174, 133, 14, 12, SS_NOTIFY
+    LTEXT           "Chave do servidor (owner key / FLIM_PASSWORD):", IDC_HOWNERLBL, 10, 154, 240, 10, NOT WS_VISIBLE
+    EDITTEXT        IDC_HOWNER, 10, 166, 160, 14, ES_AUTOHSCROLL | ES_PASSWORD | NOT WS_VISIBLE
+    DEFPUSHBUTTON   "Hostear", IDOK, 144, 184, 56, 16
+    PUSHBUTTON      "Cancelar", IDCANCEL, 204, 184, 46, 16
 END
 
 // IDC_HNOTE: the time limit note (empty for an untimed session).
