@@ -261,9 +261,9 @@ static FlBuild g_fl;       // the row in use (engineMain)
 #define FX_ID(t, slot, p)     (0x70000000u + ((((uint32_t)(t) << 6) | (slot)) << 16) + REC_PLUG_FIRST + (p))
 #define MUTE_ID(t)            (0xF0000000u | (uint32_t)(t))
 #define IS_MUTE_ID(id)        (((id) & 0xFFF00000u) == 0xF0000000u)
-#define POLL_MS      30
-#define LOCK_IDLE_MS 600           // release a param lock after this much idle
-#define PARAM_SEND_MS 60           // one param.set per value per this interval; the newest value always goes out
+#define POLL_MS      16
+#define LOCK_IDLE_MS 350           // release a param lock after this much idle
+#define PARAM_SEND_MS 25           // one param.set per value per this interval; the newest value always goes out
 
 typedef uint32_t (*rec_t)(uint32_t id, uint64_t value, uint32_t flags);
 
@@ -1394,8 +1394,8 @@ static DWORD    g_patChangedAt[MAX_PAT];  // when g_patSeen last moved (0 = sett
 static volatile DWORD g_patSuppress[MAX_PAT];
 static volatile LONG g_notesReady = 0;    // baseline taken
 
-#define NOTES_SCAN_MS   100
-#define NOTES_SETTLE_MS 250     // a drag rewrites notes every frame: send once it stops
+#define NOTES_SCAN_MS   32
+#define NOTES_SETTLE_MS 100     // a drag rewrites notes every frame: send once it stops
 #define NOTES_BULK      8       // this many patterns changing at once = project load, not an edit
 
 // Hash of note records with the selection bit masked out: selecting is not an edit.
@@ -1673,7 +1673,7 @@ static int      g_clipArr = -1;                  // arrangement the baseline bel
 // edit made in that moment still goes out (grp_local_change, fixup = 1).
 // Local clip edits settle longer than notes so that fixup travels with the edit (one send, not two).
 #define CLIP_REBASE_MS  1200
-#define CLIPS_SETTLE_MS 700
+#define CLIPS_SETTLE_MS 550
 static volatile DWORD g_clipRebaseUntil = 0;
 
 static int clip_cmp(const void *a, const void *b) { return memcmp(a, b, CLIP_SIZE); }
@@ -1974,8 +1974,8 @@ static void on_clips_set(const char *m) {
 #define TSCTLS_VA (g_fl.TSCTLS)    // TimeSigToControls(main form): controls from the two globals
 #define META_ARR_MAX  8
 #define META_MAX      (META_ARR_MAX * 512)
-#define META_SCAN_MS  150
-#define META_SETTLE_MS 300         // some dialogs rename per keystroke: send once it stops
+#define META_SCAN_MS  60
+#define META_SETTLE_MS 140         // some dialogs rename per keystroke: send once it stops
 #define META_BULK     24           // this many entities changing at once = project load / pattern insert
 #define META_CONFLICT_MS 1500      // leader: a remote change this soon after our own send of the same thing loses
 
@@ -3961,7 +3961,7 @@ static void do_patop(const QItem *it) {
 // reverted to the last agreed state and FL's hint bar says who is editing. A lock is released
 // ULOCK_IDLE_MS after its owner's last change. Params keep their own per-param locks.
 #define ULOCK_MAX      2048
-#define ULOCK_IDLE_MS  1000
+#define ULOCK_IDLE_MS  500
 #define HINT_EVERY_MS  1500
 typedef struct {
     char  key[32];
