@@ -6,11 +6,35 @@
 #include <shlobj.h>
 #include <stdio.h>
 #include <string.h>
+#pragma comment(lib, "ws2_32.lib")
 
 static HANDLE g_lhostJob = NULL;
 static HANDLE g_lhostDrainTh = NULL;
 static HANDLE g_lhostPipeRd = NULL;
 static char   g_lhostPublicUrl[300] = "";
+static int    g_lhostPort = 0;
+
+static int flim_pick_free_port(void) {
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 18420;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    int port = 18420;
+    if (s != INVALID_SOCKET) {
+        struct sockaddr_in addr;
+        ZeroMemory(&addr, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0; // let OS pick a guaranteed free port
+        if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+            int len = sizeof(addr);
+            if (getsockname(s, (struct sockaddr *)&addr, &len) == 0)
+                port = ntohs(addr.sin_port);
+        }
+        closesocket(s);
+    }
+    WSACleanup();
+    return port;
+}
 
 static DWORD WINAPI lhost_drain_thread(LPVOID p) {
     HANDLE rd = (HANDLE)p;
@@ -126,13 +150,15 @@ static int flim_lhost_start(HMODULE mod, char *outPublicUrl, int urlCap, char *o
         SetInformationJobObject(g_lhostJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
     }
 
-    // 1) Launch node dist/server.js on PORT=8080 (hidden)
+    // 1) Launch node dist/server.js on a free ephemeral port (hidden)
+    g_lhostPort = flim_pick_free_port();
     {
-        wchar_t cmd[MAX_PATH * 3];
+        wchar_t cmd[MAX_PATH * 3], portW[16];
         STARTUPINFOW si; PROCESS_INFORMATION pi;
         ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
         ZeroMemory(&pi, sizeof(pi));
-        SetEnvironmentVariableW(L"PORT", L"8080");
+        swprintf_s(portW, 16, L"%d", g_lhostPort);
+        SetEnvironmentVariableW(L"PORT", portW);
         swprintf_s(cmd, MAX_PATH * 3, L"\"%s\" dist\\server.js", nodePath);
         if (!CreateProcessW(nodePath, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, srvDir, &si, &pi)) {
             flim_lhost_stop();
@@ -145,7 +171,7 @@ static int flim_lhost_start(HMODULE mod, char *outPublicUrl, int urlCap, char *o
         CloseHandle(pi.hProcess);
     }
 
-    // 2) Launch cloudflared tunnel --url http://127.0.0.1:8080 with stderr piped
+    // 2) Launch cloudflared tunnel --url http://127.0.0.1:<port> with stderr piped
     HANDLE rd = NULL, wr = NULL;
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
     if (!CreatePipe(&rd, &wr, &sa, 0)) {
@@ -164,7 +190,7 @@ static int flim_lhost_start(HMODULE mod, char *outPublicUrl, int urlCap, char *o
         si.hStdError  = wr;
         si.hStdInput  = NULL;
         ZeroMemory(&pi, sizeof(pi));
-        swprintf_s(cmd, MAX_PATH * 3, L"\"%s\" tunnel --url http://127.0.0.1:8080", cfPath);
+        swprintf_s(cmd, MAX_PATH * 3, L"\"%s\" tunnel --url http://127.0.0.1:%d", cfPath, g_lhostPort);
         if (!CreateProcessW(cfPath, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, srvDir, &si, &pi)) {
             CloseHandle(rd); CloseHandle(wr);
             flim_lhost_stop();

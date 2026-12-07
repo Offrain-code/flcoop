@@ -3203,7 +3203,9 @@ static DWORD WINAPI lhost_boot_thread(LPVOID p) {
         net_status(NET_ERR, "%s", err);
         net_alert("Host local falhou: %s", err);
     } else {
-        net_connect("ws://127.0.0.1:8080", pw, 1, "");
+        char localUrl[64];
+        sprintf_s(localUrl, sizeof(localUrl), "ws://127.0.0.1:%d", g_lhostPort);
+        net_connect(localUrl, pw, 1, "");
     }
     SecureZeroMemory(pw, 256);
     free(pw);
