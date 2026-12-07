@@ -7,6 +7,7 @@ import { CAP_NOTES_MERGE, ClientMsg, NotesMode, PING_INTERVAL_MS, UserInfo } fro
 import { Client, Session, send } from "./session";
 
 const PORT = Number(process.env.PORT ?? 8080);
+const DEBUG = process.env.FLIM_DEBUG === "1";
 const MAX_PAYLOAD = 64 * 1024 * 1024; // 64 MB — an .flp snapshot in base64
 
 // Two modes.
@@ -125,7 +126,7 @@ const httpServer = http.createServer((req, res) => {
   }
 });
 
-const wss = new WebSocketServer({ server: httpServer, maxPayload: MAX_PAYLOAD });
+const wss = new WebSocketServer({ server: httpServer, maxPayload: MAX_PAYLOAD, perMessageDeflate: false });
 
 // Per-connection bookkeeping.
 interface Conn {
@@ -245,7 +246,7 @@ function handleInSession(ws: WebSocket, client: Client, session: Session, msg: C
       if (msg.op.kind === "cur") { session.relayOp(client, msg.op); break; } // mouse position: frequent, not an edit
       session.touchLocksOf(client.user.id); // editing keeps the user's locks fresh
       session.relayOp(client, msg.op);
-      console.log(`[${session.code} op] ${client.user.name}: ${JSON.stringify(msg.op).slice(0, 120)}`);
+      if (DEBUG) console.log(`[${session.code} op] ${client.user.name}: ${msg.op.kind}${msg.op.key ? ` (${msg.op.key})` : ""}`);
       break;
     case "lock_acquire":
       session.acquire(client, msg.key);
@@ -262,6 +263,7 @@ function handleInSession(ws: WebSocket, client: Client, session: Session, msg: C
 }
 
 wss.on("connection", (ws, req) => {
+  req.socket.setNoDelay(true);
   const conn: Conn = { ip: clientIp(req), tokens: RATE_BURST, tokensAt: Date.now() };
   setWsIp(ws, conn.ip);
   conns.set(ws, conn);

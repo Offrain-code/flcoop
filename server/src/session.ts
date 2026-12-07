@@ -16,11 +16,16 @@ interface Lock {
   at: number;
 }
 
+function sendRaw(ws: WebSocket, data: string, bytes: number): void {
+  if (ws.readyState !== WebSocket.OPEN) return;
+  addWsEgress(ws, bytes);
+  ws.send(data);
+}
+
 export function send(ws: WebSocket, msg: ServerMsg): void {
   if (ws.readyState !== WebSocket.OPEN) return;
   const data = JSON.stringify(msg);
-  addWsEgress(ws, Buffer.byteLength(data));
-  ws.send(data);
+  sendRaw(ws, data, Buffer.byteLength(data));
 }
 
 const sha = (v: string) => crypto.createHash("sha256").update(v, "utf8").digest();
@@ -98,7 +103,10 @@ export class Session {
   }
 
   private broadcast(msg: ServerMsg, except?: Client): void {
-    for (const c of this.clients) if (c !== except) send(c.ws, msg);
+    if (this.clients.size === 0 || (except && this.clients.size === 1)) return;
+    const data = JSON.stringify(msg);
+    const bytes = Buffer.byteLength(data);
+    for (const c of this.clients) if (c !== except) sendRaw(c.ws, data, bytes);
   }
 
   private clientOf(ws: WebSocket): Client | undefined {
