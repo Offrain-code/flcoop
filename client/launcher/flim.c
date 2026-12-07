@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include "../common/flim_config.h"
 #include "../common/flim_res.h"
+#include "flim_updater.h"
 #pragma comment(lib, "version.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "uuid.lib")
@@ -216,18 +217,20 @@ static int launch(const wchar_t *flDir) {
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
-    int argc = 0, i, setup = 0;
+    int argc = 0, i, setup = 0, noUpdate = 0;
     wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     wchar_t dir[MAX_PATH * 2], flDir[MAX_PATH * 2] = L"";
     (void)prev; (void)cmd; (void)show;
     for (i = 1; i < argc; i++) {
         if (_wcsicmp(argv[i], L"--setup") == 0 || _wcsicmp(argv[i], L"/setup") == 0) setup = 1;
+        else if (_wcsicmp(argv[i], L"--no-update") == 0) noUpdate = 1;
         // dev / tests: start the FL in another folder this once (flim.ini keeps its own)
         else if (_wcsicmp(argv[i], L"--fl-dir") == 0 && i + 1 < argc) wcscpy_s(flDir, MAX_PATH * 2, argv[++i]);
     }
     LocalFree(argv);
 
     SetProcessDPIAware();
+    if (!noUpdate && flim_check_and_update()) return 0;
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     if (setup || !config_ok()) {
         if (DialogBoxParamW(inst, MAKEINTRESOURCEW(IDD_SETUP), NULL, setup_proc, 0) != IDOK) return 1;

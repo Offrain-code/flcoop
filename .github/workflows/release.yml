@@ -1,0 +1,53 @@
+name: Build & Publish flim Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Stamp version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}".TrimStart('v', '.')
+          $parts = $tag.Split('.')
+          if ($parts.Length -eq 3) {
+            @"
+          #define FLIM_VER_Y $($parts[0])
+          #define FLIM_VER_M $($parts[1])
+          #define FLIM_VER_D $($parts[2])
+          #define FLIM_VERSION   "$tag"
+          #define FLIM_VERSION_W L"$tag"
+          "@ | Set-Content -Encoding ASCII client/common/flim_version.h
+          }
+
+      - name: Build client (flim.exe + flim_engine.dll)
+        shell: cmd
+        run: |
+          mkdir client\out
+          rc /nologo /fo client\out\flim_engine.res client\engine\flim_engine.rc
+          cl /nologo /O2 /W3 /LD client\engine\flim_engine.c client\out\flim_engine.res /Fe:client\out\flim_engine.dll /Fo:client\out\ winhttp.lib
+          rc /nologo /fo client\out\flim.res client\launcher\flim.rc
+          cl /nologo /O2 /W3 client\launcher\flim.c client\out\flim.res /Fe:client\out\flim.exe /Fo:client\out\ /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib winhttp.lib
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            client/out/flim.exe
+            client/out/flim_engine.dll
