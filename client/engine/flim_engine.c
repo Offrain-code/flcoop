@@ -40,6 +40,7 @@
 #include <shlobj.h>
 #include "../common/flim_config.h"
 #include "../common/flim_res.h"
+#include "../common/flim_dark.h"
 #include "../common/flim_version.h"
 #include "../common/flim_notes_crdt.h"
 #include <bcrypt.h>
@@ -2606,10 +2607,14 @@ enum { NET_OFF, NET_CONNECTING, NET_ON, NET_ERR };
 #define HOST_W_REF      60
 #define ROOMS_W_REF     66
 static HWND     g_netBar = NULL, g_netRow = NULL;
-static int      g_btnHover = 0, g_btnDown = 0, g_btnW = BTN_W_REF;   // hover / down: 1 Connect, 2 Host
-static int      g_btnX = 0;        // the button starts after the badge (bean + "flim v.YY.MM.DD")
+static int      g_btnHover = 0, g_btnDown = 0, g_btnW = BTN_W_REF;   // hover / down: 1 Connect/Menu, 2 Host
+static int      g_btnX = 0;        // the button starts after the badge ("[flim]")
 static int      g_hostX = 0, g_hostW = HOST_W_REF;
-static int      g_roomsX = 0, g_roomsW = ROOMS_W_REF;   // 3: Rooms (launches the separate Rooms app)
+static int      g_roomsX = 0, g_roomsW = ROOMS_W_REF;   // kept for tooltip compat; Rooms lives in popup menu
+static int      g_barMode = 0;     // 0 = normal, 1 = compact (no badge), 2 = ultra-compact ([flim] menu)
+static HDC      g_barMemDC = NULL;
+static HBITMAP  g_barMemBmp = NULL;
+static int      g_barMemW = 0, g_barMemH = 0;
 static HWND     g_tip = NULL;      // tooltip over the timer
 static RECT     g_timerRc;         // where the timer was drawn (empty = none)
 
@@ -2668,15 +2673,14 @@ static char g_alert[400];          // message box text (g_netTextLock)
 static int  g_alertInfo;           // ... shown as information, not a warning
 static volatile LONG g_hosting = 0;  // this connection hosts (vs joins)
 
-static int bar_host_shown(void) { int st = g_netState; return !(st == NET_ON || st == NET_CONNECTING); }
-// Which button is at x: 1 = Connect / Disconnect, 2 = Host, 3 = Rooms, 0 = none.
+static int bar_host_shown(void) { int st = g_netState; return g_barMode < 2 && !(st == NET_ON || st == NET_CONNECTING); }
+// Which button is at x: 1 = Connect / Disconnect / Menu, 2 = Host, 0 = none.
 static int bar_btn_at(int x) {
     if (x >= g_btnX && x < g_btnX + g_btnW) return 1;
     if (bar_host_shown() && x >= g_hostX && x < g_hostX + g_hostW) return 2;
-    if (bar_host_shown() && x >= g_roomsX && x < g_roomsX + g_roomsW) return 3;
     return 0;
 }
-static int bar_btns_end(void) { return bar_host_shown() ? g_roomsX + g_roomsW : g_btnX + g_btnW; }
+static int bar_btns_end(void) { return bar_host_shown() ? g_hostX + g_hostW : g_btnX + g_btnW; }
 
 // Any thread: a message box on FL's main thread.
 static void net_alert_v(int info, const char *fmt, va_list ap) {
@@ -2723,74 +2727,96 @@ static void bar_paint(HWND h) {
     HDC dc = BeginPaint(h, &ps);
     RECT rc; GetClientRect(h, &rc);
     int W = rc.right, H = rc.bottom, st = g_netState;
-    HDC mem = CreateCompatibleDC(dc);
-    HBITMAP bmp = CreateCompatibleBitmap(dc, W, H);
-    HGDIOBJ oldBmp = SelectObject(mem, bmp), oldFont;
-    HBRUSH bg = CreateSolidBrush(g_toolbarBg);
-    FillRect(mem, &rc, bg); DeleteObject(bg);
+    if (W <= 0 || H <= 0) { EndPaint(h, &ps); return; }
+
+    // Cached offscreen backbuffer: only reallocate when bar dimensions change.
+    if (!g_barMemDC || !g_barMemBmp || g_barMemW != W || g_barMemH != H) {
+        if (g_barMemBmp) DeleteObject(g_barMemBmp);
+        if (!g_barMemDC) g_barMemDC = CreateCompatibleDC(dc);
+        g_barMemBmp = CreateCompatibleBitmap(dc, W, H);
+        g_barMemW = W; g_barMemH = H;
+    }
+    HDC mem = g_barMemDC;
+    HGDIOBJ oldBmp = SelectObject(mem, g_barMemBmp), oldFont;
+
+    // Fill with FL's toolbar bg, then draw crisp monochrome ASCII container.
+    {
+        HBRUSH outer = CreateSolidBrush(g_toolbarBg);
+        FillRect(mem, &rc, outer);
+        DeleteObject(outer);
+
+        HBRUSH bg = CreateSolidBrush(FLIM_CLR_BG);
+        HPEN border = CreatePen(PS_SOLID, 1, FLIM_CLR_BORDER);
+        HGDIOBJ ob = SelectObject(mem, bg), op = SelectObject(mem, border);
+        Rectangle(mem, 0, 0, W, H);
+        SelectObject(mem, ob); SelectObject(mem, op);
+        DeleteObject(bg); DeleteObject(border);
+    }
+
     if (!g_barFont || g_barFontH != H) {
         if (g_barFont) DeleteObject(g_barFont);
         g_barFontH = H;
-        g_barFont = CreateFontW(-(H * 14 / BAR_H_REF), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                                CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        g_barFont = CreateFontW(-(H * 13 / BAR_H_REF), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
     }
     if (!g_verFont || g_verFontH != H) {
         if (g_verFont) DeleteObject(g_verFont);
         g_verFontH = H;
-        g_verFont = CreateFontW(-(H * 12 / BAR_H_REF), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                                CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+        g_verFont = CreateFontW(-(H * 11 / BAR_H_REF), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
     }
     SetBkMode(mem, TRANSPARENT);
-    {   // badge: the bean + "flim v.YY.MM.DD" in small gray text
-        RECT vr;
-        int S = BEAN_SZ(H);                 // the bean is wide: its square icon is drawn taller than the bar
-        if (!g_bean || g_beanSz != S) {
-            if (g_bean) DestroyIcon(g_bean);
-            g_beanSz = S;
-            g_bean = (HICON)LoadImageW(g_hinst, MAKEINTRESOURCEW(IDI_BEAN), IMAGE_ICON, S, S, 0);
-        }
-        if (g_bean) DrawIconEx(mem, 0, (H - S) / 2, g_bean, S, S, 0, NULL, DI_NORMAL);
-        oldFont = SelectObject(mem, g_verFont);
-        SetTextColor(mem, RGB(0x9a, 0xa3, 0xa9));
-        SetRect(&vr, S + H / 8, 0, g_btnX, H);
-        DrawTextW(mem, L"flim v." FLIM_VERSION_W, -1, &vr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        SelectObject(mem, g_barFont);
+    oldFont = SelectObject(mem, g_barFont);
+
+    if (g_barMode == 0) {   // Normal mode: monochrome ASCII brand badge "[flim]"
+        RECT vr = { 6, 0, g_btnX - 4, H };
+        SetTextColor(mem, FLIM_CLR_FG);
+        DrawTextW(mem, L"[flim]", -1, &vr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
-    {   // buttons
+
+    {   // Buttons (sharp monochrome ASCII boxes)
         int b, on = (st == NET_ON || st == NET_CONNECTING);
-        for (b = 1; b <= (on ? 1 : 3); b++) {
-            int r = H / 4, bx = b == 1 ? g_btnX : b == 2 ? g_hostX : g_roomsX, bw = b == 1 ? g_btnW : b == 2 ? g_hostW : g_roomsW;
-            COLORREF face = g_btnDown == b ? RGB(0x2e, 0x34, 0x38) : g_btnHover == b ? RGB(0x6a, 0x76, 0x7e) : RGB(0x5a, 0x64, 0x6b);
+        int maxB = g_barMode == 2 ? 1 : (on ? 1 : 2);
+        for (b = 1; b <= maxB; b++) {
+            int bx = b == 1 ? g_btnX : g_hostX;
+            int bw = b == 1 ? g_btnW : g_hostW;
+            COLORREF face = g_btnDown == b ? FLIM_CLR_PRESS : g_btnHover == b ? FLIM_CLR_HOVER : FLIM_CLR_SURFACE;
+            COLORREF bdr  = g_btnHover == b ? FLIM_CLR_BORDERHI : FLIM_CLR_BORDER;
             HBRUSH fb = CreateSolidBrush(face);
-            HPEN pen = CreatePen(PS_SOLID, 1, RGB(0x37, 0x3e, 0x43));
+            HPEN pen = CreatePen(PS_SOLID, 1, bdr);
             HGDIOBJ ob = SelectObject(mem, fb), op = SelectObject(mem, pen);
-            RECT br = { bx, 0, bx + bw, H };
-            RoundRect(mem, bx, 0, bx + bw, H, r, r);
+            RECT br = { bx, 2, bx + bw, H - 2 };
+            Rectangle(mem, br.left, br.top, br.right, br.bottom);
             SelectObject(mem, ob); SelectObject(mem, op); DeleteObject(fb); DeleteObject(pen);
-            SetTextColor(mem, RGB(0xee, 0xf1, 0xf3));
+            SetTextColor(mem, FLIM_CLR_FG);
             if (g_btnDown == b) OffsetRect(&br, 0, 1);
-            DrawTextW(mem, b == 3 ? L"Rooms" : b == 2 ? L"Host" : on ? L"Disconnect" : L"Connect", -1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            const wchar_t *lbl;
+            if (g_barMode == 2) {
+                lbl = st == NET_ON ? L"[* flim]" : st == NET_CONNECTING ? L"[~ flim]" : L"[flim]";
+            } else if (b == 2) {
+                lbl = L"HOST";
+            } else {
+                lbl = on ? (g_barMode == 1 ? L"SAIR" : L"DESCONECTAR") : L"CONECTAR";
+            }
+            DrawTextW(mem, lbl, -1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
     }
-    {   // status dot + text
-        COLORREF dot = st == NET_ON ? RGB(0x5c, 0xd6, 0x6b) : st == NET_CONNECTING ? RGB(0xf2, 0xb7, 0x3a)
-                     : st == NET_ERR ? RGB(0xf0, 0x6a, 0x5f) : RGB(0x8d, 0x97, 0x9e);
-        int d = H * 8 / BAR_H_REF, x = bar_btns_end() + H / 2;
-        HBRUSH db = CreateSolidBrush(dot);
-        HGDIOBJ ob = SelectObject(mem, db), op = SelectObject(mem, GetStockObject(NULL_PEN));
+
+    if (g_barMode < 2) {   // ASCII status + optional countdown timer
+        int x = bar_btns_end() + 8;
         RECT tr;
-        Ellipse(mem, x, (H - d) / 2, x + d + 1, (H - d) / 2 + d + 1);
-        SelectObject(mem, ob); SelectObject(mem, op); DeleteObject(db);
         {   // timer at the right end (with a tooltip)
             wchar_t tt[48];
             int cool, last;
             RECT rr = { 0, 0, 0, 0 };
             if (bar_timer_text(tt, 48, &cool, &last)) {
                 SIZE sz;
+                SelectObject(mem, g_verFont);
                 GetTextExtentPoint32W(mem, tt, (int)wcslen(tt), &sz);
-                SetRect(&rr, W - sz.cx - H / 4, 0, W - H / 4, H);
-                SetTextColor(mem, cool ? RGB(0xf2, 0xb7, 0x3a) : last ? RGB(0xff, 0xa0, 0x96) : RGB(0xd4, 0xda, 0xde));
+                SetRect(&rr, W - sz.cx - 8, 0, W - 8, H);
+                SetTextColor(mem, (cool || last) ? FLIM_CLR_FG : FLIM_CLR_MUTED);
                 DrawTextW(mem, tt, -1, &rr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(mem, g_barFont);
             }
             if (!EqualRect(&rr, &g_timerRc)) {
                 g_timerRc = rr;
@@ -2801,18 +2827,28 @@ static void bar_paint(HWND h) {
                 }
             }
         }
-        SetRect(&tr, x + d + H / 4, 0, g_timerRc.right ? g_timerRc.left - H / 2 : W, H);
-        SetTextColor(mem, st == NET_ERR ? RGB(0xff, 0xa0, 0x96) : RGB(0xd4, 0xda, 0xde));
-        EnterCriticalSection(&g_netTextLock);
-        DrawTextW(mem, g_netText, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        LeaveCriticalSection(&g_netTextLock);
+        int rightLim = g_timerRc.right ? g_timerRc.left - 8 : W - 6;
+        if (rightLim > x + 16) {
+            const wchar_t *sym = st == NET_ON ? L"[*] " : st == NET_CONNECTING ? L"[~] " : st == NET_ERR ? L"[!] " : L"[.] ";
+            wchar_t line[300];
+            EnterCriticalSection(&g_netTextLock);
+            swprintf_s(line, 300, L"%s%s", sym, g_netText);
+            LeaveCriticalSection(&g_netTextLock);
+            SelectObject(mem, g_verFont);
+            SetRect(&tr, x, 0, rightLim, H);
+            SetTextColor(mem, (st == NET_ON || st == NET_ERR) ? FLIM_CLR_FG : FLIM_CLR_MUTED);
+            DrawTextW(mem, line, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
     }
+
     BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, oldFont); SelectObject(mem, oldBmp); DeleteObject(bmp); DeleteDC(mem);
+    SelectObject(mem, oldFont);
+    SelectObject(mem, oldBmp);
     EndPaint(h, &ps);
 }
 
-// Fill the "Splitter_1" panel (FL's flexible gap) from just after the meters.
+// Responsive 3-tier layout: strictly stays inside FL's flexible gap and NEVER overlaps
+// FL Studio's minimize/maximize/close window controls on square or narrow windows.
 static void bar_layout(void) {
     RECT rr, sr, cur;
     HWND spl;
@@ -2821,50 +2857,58 @@ static void bar_layout(void) {
     GetClientRect(g_netRow, &rr);
     rowH = rr.bottom > 0 ? rr.bottom : 41;
     h = rowH * BAR_H_REF / 41; if (h < 18) h = 18;
-    g_btnW = h * BTN_W_REF / BAR_H_REF;
-    {   // badge width = bean (h) + gap + version text + gap
-        HDC dc = GetDC(g_netBar);
-        HFONT f = CreateFontW(-(h * 12 / BAR_H_REF), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                              CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-        HGDIOBJ of = SelectObject(dc, f);
-        SIZE sz = { 0, 0 };
-        GetTextExtentPoint32W(dc, L"flim v." FLIM_VERSION_W, (int)wcslen(L"flim v." FLIM_VERSION_W), &sz);
-        SelectObject(dc, of); DeleteObject(f); ReleaseDC(g_netBar, dc);
-        g_btnX = BEAN_SZ(h) + h / 8 + sz.cx + h * 2 / 3;
-    }
-    g_hostW = h * HOST_W_REF / BAR_H_REF;
-    g_hostX = g_btnX + g_btnW + h / 4;
-    g_roomsW = h * ROOMS_W_REF / BAR_H_REF;
-    g_roomsX = g_hostX + g_hostW + h / 4;
-    if (g_tip) {                               // the Rooms button's tooltip follows the layout
-        TOOLINFOW ti; memset(&ti, 0, sizeof(ti));
-        ti.cbSize = TTTOOLINFOW_V2_SIZE; ti.hwnd = g_netBar; ti.uId = 2;
-        SetRect(&ti.rect, g_roomsX, 0, g_roomsX + g_roomsW, h);
-        SendMessageW(g_tip, TTM_NEWTOOLRECTW, 0, (LPARAM)&ti);
-    }
-    right = rr.right - 8; minX = rr.right / 2;
+
+    // Reserve safe right margin for FL Studio's window caption buttons (~120 px) as fallback.
+    right = rr.right - 120;
+    minX = rr.right / 2;
     spl = FindWindowExW(g_netRow, NULL, L"TQuickEditToolbarPanel", L"Splitter_1");
     if (spl && IsWindowVisible(spl)) {
         GetWindowRect(spl, &sr);
         MapWindowPoints(NULL, g_netRow, (POINT *)&sr, 2);
-        right = sr.right - 8;
-        minX = sr.left + h / 4;
-        {   // FL's own panels sit before it (meters: CPU / MB); never start on top of one that reaches in
-            HWND c;
-            for (c = GetWindow(g_netRow, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) {
-                RECT cr;
-                if (c == spl || c == g_netBar || !IsWindowVisible(c)) continue;
-                GetWindowRect(c, &cr);
-                MapWindowPoints(NULL, g_netRow, (POINT *)&cr, 2);
-                if (cr.left < sr.left + (sr.right - sr.left) / 2 && cr.right > minX - h / 4 && cr.right < right)
-                    minX = cr.right + h / 4;
-            }
+        right = sr.right - 6;
+        minX = sr.left + 4;
+        // Clamp against any visible sibling panels on either side (meters on left, window controls on right).
+        for (HWND c = GetWindow(g_netRow, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) {
+            RECT cr;
+            if (c == spl || c == g_netBar || !IsWindowVisible(c)) continue;
+            GetWindowRect(c, &cr);
+            MapWindowPoints(NULL, g_netRow, (POINT *)&cr, 2);
+            int mid = sr.left + (sr.right - sr.left) / 2;
+            if (cr.left < mid && cr.right > minX - 4 && cr.right < right)
+                minX = cr.right + 4;
+            else if (cr.left >= mid && cr.left < right && cr.left > minX)
+                right = cr.left - 6;
         }
     }
-    // left-aligned right after FL's meters (CPU / MB), filling the gap: the status gets all the room
-    // there is, the timer sits at the right end
+
     w = right - minX;
-    if (w < g_hostX + g_hostW) w = g_hostX + g_hostW;
+    if (w < 48) {
+        if (IsWindowVisible(g_netBar)) ShowWindow(g_netBar, SW_HIDE);
+        return;
+    }
+    if (!IsWindowVisible(g_netBar)) ShowWindow(g_netBar, SW_SHOWNOACTIVATE);
+
+    // Choose responsive tier strictly within `w` (never overflow `right`).
+    if (w >= 260) {
+        g_barMode = 0;
+        g_btnX = h * 58 / BAR_H_REF;
+        g_btnW = h * 86 / BAR_H_REF;
+        g_hostX = g_btnX + g_btnW + 4;
+        g_hostW = h * 52 / BAR_H_REF;
+    } else if (w >= 140) {
+        g_barMode = 1;
+        g_btnX = 4;
+        g_btnW = h * 72 / BAR_H_REF;
+        g_hostX = g_btnX + g_btnW + 4;
+        g_hostW = h * 46 / BAR_H_REF;
+        if (g_hostX + g_hostW + 4 > w) g_hostW = w - g_hostX - 4;
+    } else {
+        g_barMode = 2;
+        g_btnX = 2;
+        g_btnW = w - 4;
+        g_hostX = 0; g_hostW = 0;
+    }
+
     x = minX;
     GetWindowRect(g_netBar, &cur);
     MapWindowPoints(NULL, g_netRow, (POINT *)&cur, 2);
@@ -2911,8 +2955,11 @@ static void dlg_text8(HWND dlg, int id, char *out, int cap) {
 
 static INT_PTR CALLBACK connect_proc(HWND dlg, UINT m, WPARAM wp, LPARAM lp) {
     (void)lp;
+    if (m == WM_CTLCOLORDLG || m == WM_CTLCOLORSTATIC || m == WM_CTLCOLOREDIT || m == WM_CTLCOLORBTN)
+        return flim_dark_ctlcolor(m, wp);
     if (m == WM_INITDIALOG) {
         wchar_t v[512], rem[8];
+        flim_dark_init(dlg);
         flimcfg_get(L"join_link", v, 512);
         SetDlgItemTextW(dlg, IDC_URL, v);
         flimcfg_get_secret(L"join_pw", g_dlgPw, sizeof(g_dlgPw));
@@ -2977,8 +3024,11 @@ static const wchar_t NOTE_MODE_HELP[] =
     L"Different instruments never get in each other's way in either mode. Playlist clips always lock per track.";
 
 static INT_PTR CALLBACK host_proc(HWND dlg, UINT m, WPARAM wp, LPARAM lp) {
+    if (m == WM_CTLCOLORDLG || m == WM_CTLCOLORSTATIC || m == WM_CTLCOLOREDIT || m == WM_CTLCOLORLISTBOX || m == WM_CTLCOLORBTN)
+        return flim_dark_ctlcolor(m, wp);
     if (m == WM_INITDIALOG) {
         wchar_t v[512];
+        flim_dark_init(dlg);
         g_dlgOwnerMode = (int)lp;
         {   // note mode: Lock / Merge, remembered; (i) explains on hover and on click
             HWND cb = GetDlgItem(dlg, IDC_HNOTEMODE), tip;
@@ -3077,8 +3127,11 @@ static INT_PTR CALLBACK host_proc(HWND dlg, UINT m, WPARAM wp, LPARAM lp) {
 // "You're hosting": session, link and password, with a Copy button.
 static INT_PTR CALLBACK hosted_proc(HWND dlg, UINT m, WPARAM wp, LPARAM lp) {
     (void)lp;
+    if (m == WM_CTLCOLORDLG || m == WM_CTLCOLORSTATIC || m == WM_CTLCOLOREDIT || m == WM_CTLCOLORBTN)
+        return flim_dark_ctlcolor(m, wp);
     if (m == WM_INITDIALOG) {
         wchar_t w[700];
+        flim_dark_init(dlg);
         EnterCriticalSection(&g_netTextLock);
         MultiByteToWideChar(CP_UTF8, 0, g_hostedText, -1, w, 700);
         LeaveCriticalSection(&g_netTextLock);
@@ -3207,6 +3260,32 @@ static void rooms_clicked(HWND owner) {
     if ((INT_PTR)r <= 32) net_alert("Couldn't start flimrooms (error %d).", (int)(INT_PTR)r);
 }
 
+static void bar_show_menu(HWND h) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    int on = (g_netState == NET_ON || g_netState == NET_CONNECTING);
+    if (!on) {
+        AppendMenuW(menu, MF_STRING, 101, L"Conectar...");
+        AppendMenuW(menu, MF_STRING, 102, L"Hostear sala...");
+        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+        AppendMenuW(menu, MF_STRING, 105, L"Rooms");
+    } else {
+        if (g_hostedText[0] && g_netState == NET_ON) {
+            AppendMenuW(menu, MF_STRING, 104, L"Ver / copiar link da sala");
+            AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+        }
+        AppendMenuW(menu, MF_STRING, 103, L"Desconectar");
+    }
+    RECT rc; GetWindowRect(h, &rc);
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN,
+                             rc.left, rc.bottom, 0, h, NULL);
+    DestroyMenu(menu);
+    if (cmd == 101 || cmd == 103) bar_clicked(h);
+    else if (cmd == 102) host_clicked(h, GetKeyState(VK_CONTROL) < 0);
+    else if (cmd == 104) PostMessageW(h, WM_FLIM_HOSTED, 0, 0);
+    else if (cmd == 105) rooms_clicked(h);
+}
+
 static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
     case WM_PAINT: bar_paint(h); return 0;
@@ -3247,8 +3326,9 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         break;
     case WM_TIMER:
-        if (wp == CUR_TIMER) { cursor_update(); glow_update(); }
-        else {
+        if (wp == CUR_TIMER) {
+            if (g_netState == NET_ON) { cursor_update(); glow_update(); }
+        } else {
             wchar_t tt[48];
             int cool, last;
             bar_layout();
@@ -3281,6 +3361,9 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         else if (x >= bar_btns_end() && g_hostedText[0] && g_netState == NET_ON) PostMessageW(h, WM_FLIM_HOSTED, 0, 0);
         return 0;
     }
+    case WM_RBUTTONUP:
+        bar_show_menu(h);
+        return 0;
     case WM_LBUTTONUP:
         if (g_btnDown) {
             RECT rc; POINT p = { (short)LOWORD(lp), (short)HIWORD(lp) };
@@ -3288,8 +3371,8 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             GetClientRect(h, &rc);
             g_btnDown = 0; g_btnHover = 0; ReleaseCapture(); InvalidateRect(h, NULL, FALSE);
             if (PtInRect(&rc, p) && bar_btn_at(p.x) == b) {
-                if (b == 1) bar_clicked(h);
-                else if (b == 3) rooms_clicked(h);
+                if (g_barMode == 2) bar_show_menu(h);
+                else if (b == 1) bar_clicked(h);
                 else host_clicked(h, GetKeyState(VK_CONTROL) < 0);
             }
         }
@@ -3335,7 +3418,7 @@ static void ui_create(void) {
                                0, 0, 1, 1, row, NULL, g_hinst, NULL);
     if (!g_netBar) { logmsg("UI: CreateWindow failed %lu", GetLastError()); return; }
     bar_layout();
-    SetTimer(g_netBar, 1, 1000, NULL);       // follow FL's window resizes
+    SetTimer(g_netBar, 1, 250, NULL);        // follow FL's window resizes snappily
     SetTimer(g_netBar, CUR_TIMER, CUR_TIMER_MS, NULL);   // other people's arrows follow our scroll / zoom
     {   // tooltip over the timer (its rect follows the paint)
         INITCOMMONCONTROLSEX ic = { sizeof(ic), ICC_WIN95_CLASSES };
@@ -4637,7 +4720,7 @@ static COLORREF cursor_color(const char *id) {
     return pal[h % (sizeof(pal) / sizeof(pal[0]))];
 }
 static HFONT cursor_font(int sc) {
-    return CreateFontW(-13 * sc / 100, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, NONANTIALIASED_QUALITY, 0, L"Segoe UI");
+    return CreateFontW(-13 * sc / 100, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
 }
 
 // Arrow + name label; everything in CUR_KEY is see-through. GWLP_USERDATA = colour, "sc" = scale %.

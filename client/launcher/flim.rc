@@ -7,19 +7,19 @@ IDI_FLIM ICON "flim.ico"
 
 IDD_SETUP DIALOGEX 0, 0, 300, 150
 STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
-CAPTION "flim setup"
-FONT 9, "Segoe UI", 400, 0, 0x1
+CAPTION "[flim] setup"
+FONT 9, "Consolas", 400, 0, 0x1
 BEGIN
-    LTEXT           "Where is FL Studio 2025 installed? (the folder that contains FL64.exe)", -1, 10, 10, 280, 10
+    LTEXT           "Pasta do FL Studio 2025 (onde fica o FL64.exe):", -1, 10, 10, 280, 10
     EDITTEXT        IDC_FLDIR, 10, 23, 224, 14, ES_AUTOHSCROLL
-    PUSHBUTTON      "Browse...", IDC_BROWSE, 240, 23, 50, 14
+    PUSHBUTTON      "Procurar", IDC_BROWSE, 240, 23, 50, 14
     LTEXT           "", IDC_FLINFO, 10, 40, 280, 10
-    LTEXT           "Your name (what other people in the session see):", -1, 10, 60, 280, 10
+    LTEXT           "Seu nome na sess\x00E3o:", -1, 10, 60, 280, 10
     EDITTEXT        IDC_NAME, 10, 73, 140, 14, ES_AUTOHSCROLL
-    LTEXT           "Letters, digits, spaces, - _ .\nUp to 24 characters.", -1, 156, 72, 134, 20
-    LTEXT           "Run flim.exe --setup to change these later.", -1, 10, 104, 280, 10
-    DEFPUSHBUTTON   "Start flim", IDOK, 184, 126, 56, 16
-    PUSHBUTTON      "Cancel", IDCANCEL, 244, 126, 46, 16
+    LTEXT           "Letras, n\x00FAmeros, espa\x00E7o, - _ .\nAt\x00E9 24 caracteres.", -1, 156, 72, 134, 20
+    LTEXT           "Use flim.exe --setup para alterar depois.", -1, 10, 104, 280, 10
+    DEFPUSHBUTTON   "Iniciar", IDOK, 184, 126, 56, 16
+    PUSHBUTTON      "Cancelar", IDCANCEL, 244, 126, 46, 16
 END
 
 VS_VERSION_INFO VERSIONINFO

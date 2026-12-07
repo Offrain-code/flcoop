@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include "../common/flim_config.h"
 #include "../common/flim_res.h"
+#include "../common/flim_dark.h"
 #include "flim_updater.h"
 #pragma comment(lib, "version.lib")
 #pragma comment(lib, "ole32.lib")
@@ -106,6 +107,7 @@ static INT_PTR CALLBACK setup_proc(HWND dlg, UINT m, WPARAM wp, LPARAM lp) {
     case WM_INITDIALOG: {
         wchar_t v[MAX_PATH * 2];
         HICON ic = LoadIconW(GetModuleHandleW(NULL), L"IDI_FLIM");
+        flim_dark_init(dlg);
         if (ic) { SendMessageW(dlg, WM_SETICON, ICON_BIG, (LPARAM)ic); SendMessageW(dlg, WM_SETICON, ICON_SMALL, (LPARAM)ic); }
         flimcfg_get(L"fl_dir", v, MAX_PATH * 2);
         if (!v[0]) wcscpy_s(v, MAX_PATH * 2, DEFAULT_FL_DIR);
@@ -142,6 +144,11 @@ static INT_PTR CALLBACK setup_proc(HWND dlg, UINT m, WPARAM wp, LPARAM lp) {
         case IDCANCEL: EndDialog(dlg, IDCANCEL); return TRUE;
         }
         break;
+    case WM_CTLCOLORDLG:
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORBTN:
+        return flim_dark_ctlcolor(m, wp);
     }
     return FALSE;
 }
