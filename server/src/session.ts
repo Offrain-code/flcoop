@@ -47,12 +47,15 @@ export class Session {
   private flp: string | null = null;
   private epoch = 0;
   private onEmpty: () => void;
+  private leaderGraceTimer: NodeJS.Timeout | null = null;
+  private leaderGraceMs: number;
 
   constructor(code: string, password: string, leader: Client, endsAt: number | null, onEmpty: () => void,
-              notesMode: NotesMode = "lock") {
+              notesMode: NotesMode = "lock", leaderGraceMs = 0) {
     this.code = code;
     this.endsAt = endsAt;
     this.notesMode = notesMode;
+    this.leaderGraceMs = leaderGraceMs;
     this.pwHash = sha(password);
     this.leaderId = leader.user.id;
     this.onEmpty = onEmpty;
@@ -89,6 +92,7 @@ export class Session {
   }
 
   private finish(): void {
+    if (this.leaderGraceTimer) { clearTimeout(this.leaderGraceTimer); this.leaderGraceTimer = null; }
     if (this.ended) return;
     this.ended = true;
     this.onEmpty();
@@ -115,6 +119,12 @@ export class Session {
   }
 
   add(client: Client): void {
+    // Leader returning within grace period reclaims leadership cleanly.
+    if (client.user.id === this.leaderId && this.leaderGraceTimer) {
+      clearTimeout(this.leaderGraceTimer);
+      this.leaderGraceTimer = null;
+      client.role = "leader";
+    }
     this.clients.add(client);
     send(client.ws, {
       t: "welcome", session: this.code, role: client.role, you: client.user, peers: this.peers(), blob: this.blobKey,
@@ -198,7 +208,7 @@ export class Session {
     for (const l of this.locks.values()) if (l.owner === userId) l.at = now;
   }
 
-  remove(ws: WebSocket): void {
+  remove(ws: WebSocket, graceful = false): void {
     const client = this.clientOf(ws);
     if (!client) return;
     this.clients.delete(client);
@@ -211,8 +221,24 @@ export class Session {
       }
     }
 
-    // leader leaving ends the session (handoff is a later feature)
+    // leader leaving: immediate close if graceful (bye) or no grace period; otherwise hold room for leaderGraceMs.
     if (client.user.id === this.leaderId) {
+      if (!graceful && this.leaderGraceMs > 0 && this.clients.size > 0) {
+        this.broadcast({ t: "presence", peers: this.peers() });
+        if (this.leaderGraceTimer) clearTimeout(this.leaderGraceTimer);
+        this.leaderGraceTimer = setTimeout(() => {
+          this.leaderGraceTimer = null;
+          for (const c of this.clients) {
+            send(c.ws, { t: "leader_left" });
+            c.ws.close(4000, "leader_left");
+          }
+          this.clients.clear();
+          this.locks.clear();
+          this.flp = null;
+          this.finish();
+        }, this.leaderGraceMs);
+        return;
+      }
       for (const c of this.clients) {
         send(c.ws, { t: "leader_left" });
         c.ws.close(4000, "leader_left");

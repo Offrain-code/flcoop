@@ -2641,6 +2641,8 @@ static HFONT    g_barFont = NULL;
 static int      g_barFontH = 0;
 static volatile LONG g_uiWanted = 0;
 static volatile LONG g_netState = NET_OFF;
+static volatile LONG g_pingMs = -1;
+static ULONGLONG g_lastPingSent = 0;
 static CRITICAL_SECTION g_netTextLock;
 static wchar_t  g_netText[256] = L"Not connected";
 static char     g_myName[96];      // UTF-8, sanitized
@@ -2830,9 +2832,11 @@ static void bar_paint(HWND h) {
         int rightLim = g_timerRc.right ? g_timerRc.left - 6 : g_colX - 6;
         if (rightLim > x + 16) {
             const wchar_t *sym = st == NET_ON ? L"[*] " : st == NET_CONNECTING ? L"[~] " : st == NET_ERR ? L"[!] " : L"[.] ";
-            wchar_t line[300];
+            wchar_t line[320];
+            LONG pms = g_pingMs;
             EnterCriticalSection(&g_netTextLock);
-            swprintf_s(line, 300, L"%s%s", sym, g_netText);
+            if (st == NET_ON && pms >= 0) swprintf_s(line, 320, L"[*] %ldms \x00B7 %s", pms, g_netText);
+            else swprintf_s(line, 320, L"%s%s", sym, g_netText);
             LeaveCriticalSection(&g_netTextLock);
             SelectObject(mem, g_verFont);
             SetRect(&tr, x, 0, rightLim, H);
@@ -3034,7 +3038,7 @@ static INT_PTR CALLBACK host_proc(HWND dlg, UINT m, WPARAM wp, LPARAM lp) {
             SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)L"Lock (one person at a time)");
             SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)L"Merge (keep both people's notes)");
             flimcfg_get(L"notes_mode", v, 512);
-            SendMessageW(cb, CB_SETCURSEL, wcscmp(v, L"merge") == 0 ? 1 : 0, 0);
+            SendMessageW(cb, CB_SETCURSEL, wcscmp(v, L"lock") == 0 ? 0 : 1, 0);
             tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
                                   CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, dlg, NULL, g_hinst, NULL);
             if (tip) {
@@ -3303,10 +3307,36 @@ static void rooms_clicked(HWND owner) {
     if ((INT_PTR)r <= 32) net_alert("Couldn't start flimrooms (error %d).", (int)(INT_PTR)r);
 }
 
+static char g_peersJson[4096];
+
 static void bar_show_menu(HWND h) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     int on = (g_netState == NET_ON || g_netState == NET_CONNECTING);
+    if (g_netState == NET_ON) {
+        // List connected peers at the top of the menu
+        EnterCriticalSection(&g_netTextLock);
+        const char *p = strstr(g_peersJson, "\"name\":\"");
+        int shown = 0;
+        while (p && shown < 12) {
+            char nm[64]; wchar_t wnm[96];
+            const char *q = strchr(p + 8, '"');
+            if (!q) break;
+            size_t len = (size_t)(q - (p + 8));
+            if (len >= sizeof(nm)) len = sizeof(nm) - 1;
+            memcpy(nm, p + 8, len); nm[len] = 0;
+            const char *rl = strstr(q, "\"role\":\"");
+            int isL = rl && strncmp(rl + 8, "leader", 6) == 0 && (!strstr(q, "\"name\":\"") || rl < strstr(q, "\"name\":\""));
+            wchar_t rawW[64];
+            MultiByteToWideChar(CP_UTF8, 0, nm, -1, rawW, 64);
+            swprintf_s(wnm, 96, isL ? L"[*] %s (host)" : L"[.] %s", rawW);
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wnm);
+            shown++;
+            p = strstr(q, "\"name\":\"");
+        }
+        LeaveCriticalSection(&g_netTextLock);
+        if (shown) AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    }
     if (!on) {
         AppendMenuW(menu, MF_STRING, 101, L"Conectar...");
         AppendMenuW(menu, MF_STRING, 102, L"Hostear sala...");
@@ -3319,6 +3349,8 @@ static void bar_show_menu(HWND h) {
         }
         AppendMenuW(menu, MF_STRING, 103, L"Desconectar");
     }
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, 106, L"Abrir logs");
     RECT rc; GetWindowRect(h, &rc);
     int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN,
                              rc.left, rc.bottom, 0, h, NULL);
@@ -3327,6 +3359,12 @@ static void bar_show_menu(HWND h) {
     else if (cmd == 102) host_clicked(h, GetKeyState(VK_CONTROL) < 0);
     else if (cmd == 104) PostMessageW(h, WM_FLIM_HOSTED, 0, 0);
     else if (cmd == 105) rooms_clicked(h);
+    else if (cmd == 106) {
+        wchar_t lp[MAX_PATH];
+        GetTempPathW(MAX_PATH, lp);
+        wcscat_s(lp, MAX_PATH, L"flim_engine.log");
+        ShellExecuteW(NULL, L"open", lp, NULL, NULL, SW_SHOWNORMAL);
+    }
 }
 
 static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
@@ -3375,6 +3413,15 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             wchar_t tt[48];
             int cool, last;
             bar_layout();
+            if (g_netState == NET_ON) {
+                ULONGLONG now64 = GetTickCount64();
+                if (now64 - g_lastPingSent >= 3000) {
+                    char pm[64];
+                    g_lastPingSent = now64;
+                    sprintf_s(pm, sizeof(pm), "{\"t\":\"ping\",\"ts\":%llu}", now64);
+                    ws_send(pm);
+                }
+            }
             if (bar_timer_text(tt, 48, &cool, &last) || g_timerRc.right) InvalidateRect(h, NULL, FALSE);   // the countdown
         }
         return 0;
@@ -6291,6 +6338,18 @@ static void handle_msg(const char *m) {
     uint32_t id, v;
     int unit, a, b;
     char *path;
+    if (strstr(m, "\"t\":\"pong\"")) {
+        const char *ts = strstr(m, "\"ts\":");
+        if (ts) {
+            ULONGLONG sent = _strtoui64(ts + 5, NULL, 10);
+            ULONGLONG now = GetTickCount64();
+            if (sent && now >= sent && now - sent < 60000) {
+                InterlockedExchange(&g_pingMs, (LONG)(now - sent));
+                if (g_netBar) PostMessageW(g_netBar, WM_FLIM_STATUS, 0, 0);
+            }
+        }
+        return;
+    }
     if (strstr(m, "\"t\":\"op\"") && strstr(m, "\"kind\":\"project.load\"")) {
         if (!g_isLeader) on_project_load(m);
         return;
@@ -7495,7 +7554,7 @@ static void samples_disconnected(void) {
 // net_connect starts a thread that opens the socket, hosts or joins a session and runs the
 // receive loop. Each connect / disconnect bumps g_netGen; a thread whose generation is stale
 // (the user disconnected or reconnected meanwhile) no longer touches the status.
-typedef struct { LONG gen; int host; char url[512]; char pw[256]; char owner[256]; } NetReq;
+typedef struct { LONG gen; int host; int retry; char url[512]; char pw[256]; char owner[256]; } NetReq;
 static volatile LONG g_netGen = 0;
 static volatile LONG g_pollStarted = 0;
 
@@ -7512,6 +7571,7 @@ static void json_esc(const char *in, char *out, int cap) {
 
 // Forget every lock: they belong to the connection (the server drops them on disconnect).
 static void net_reset(void) {
+    InterlockedExchange(&g_pingMs, -1);
     EnterCriticalSection(&g_netTextLock);
     g_nfocus = 0;                                         // where the others were: belongs to the session
     g_session[0] = 0;
@@ -7612,9 +7672,39 @@ static DWORD WINAPI netThread(LPVOID p) {
     LeaveCriticalSection(&g_sendLock);
     samples_disconnected();
     if (r->gen == g_netGen) {
+        char prevSess[4];
+        strcpy_s(prevSess, sizeof(prevSess), g_session);
         net_reset();
-        if (g_netErr[0]) net_status(NET_ERR, "%s", g_netErr);
-        else net_status(NET_ERR, "Connection to %s lost", u.shown);
+        if (g_netErr[0]) {
+            net_status(NET_ERR, "%s", g_netErr);
+        } else if (r->retry < 5) {
+            int attempt = r->retry + 1;
+            int delayMs = 1000 << (r->retry < 3 ? r->retry : 3); // 1s, 2s, 4s, 8s, 8s
+            net_status(NET_CONNECTING, "Reconectando (%d/5) em %ds...", attempt, delayMs / 1000);
+            for (int w = 0; w < delayMs && r->gen == g_netGen; w += 100) Sleep(100);
+            if (r->gen == g_netGen) {
+                NetReq *nr = (NetReq *)calloc(1, sizeof(NetReq));
+                if (nr) {
+                    nr->gen = r->gen;
+                    nr->retry = attempt;
+                    strncpy_s(nr->pw, sizeof(nr->pw), r->pw, _TRUNCATE);
+                    strncpy_s(nr->owner, sizeof(nr->owner), r->owner, _TRUNCATE);
+                    // If we were hosting and already had a slot, rejoin that slot to reclaim leadership in grace period.
+                    if (r->host && prevSess[0]) {
+                        nr->host = 0;
+                        sprintf_s(nr->url, sizeof(nr->url), "%s/%s", r->url, prevSess);
+                    } else {
+                        nr->host = r->host;
+                        strncpy_s(nr->url, sizeof(nr->url), r->url, _TRUNCATE);
+                    }
+                    HANDLE th = CreateThread(NULL, 0, netThread, nr, 0, NULL);
+                    if (th) CloseHandle(th);
+                    else { SecureZeroMemory(nr, sizeof(*nr)); free(nr); }
+                }
+            }
+        } else {
+            net_status(NET_ERR, "Connection to %s lost", u.shown);
+        }
     }
     net_close_handles(&c);
 done:
@@ -7644,6 +7734,7 @@ static void net_connect(const char *url, const char *pw, int host, const char *o
 static void net_disconnect(void) {
     flim_lhost_stop();
     InterlockedIncrement(&g_netGen);
+    ws_send("{\"t\":\"bye\"}");
     EnterCriticalSection(&g_sendLock);
     if (g_ws) {
         WinHttpWebSocketShutdown(g_ws, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, NULL, 0);

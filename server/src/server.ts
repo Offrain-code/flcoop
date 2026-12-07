@@ -28,6 +28,7 @@ if (!PUBLIC && !OWNER_KEY) console.warn("FLIM_PASSWORD is not set: anyone who kn
 const IDLE_MS = PUBLIC ? Number(process.env.FLIM_IDLE_MS ?? 5 * 60_000) : 0; // no message from anyone -> closed
 const SESSION_MS = PUBLIC ? Number(process.env.FLIM_SESSION_MS ?? 15 * 60_000) : 0;
 const COOLDOWN_MS = PUBLIC ? Number(process.env.FLIM_COOLDOWN_MS ?? 5 * 60_000) : 0;
+const LEADER_GRACE_MS = Number(process.env.FLIM_LEADER_GRACE_MS ?? (PUBLIC ? 0 : 20_000));
 const JOIN_TIMEOUT_MS = 20_000; // a connection must host/join this soon
 const MAX_MEMBERS = 8; // people per session (host included)
 const MAX_CONNS_PER_IP = Number(process.env.FLIM_MAX_CONNS_PER_IP ?? 12); // open WebSockets per IP: one visitor can't fill the machine
@@ -58,7 +59,7 @@ function openSession(slot: string, password: string, leader: Client, notes: Note
     blobKeys.delete(session.blobKey);
     dropBlobs(session.blobKey);
     console.log(`[${slot}] session ended`);
-  }, notes);
+  }, notes, LEADER_GRACE_MS);
   sessions.set(slot, session);
   blobKeys.set(session.blobKey, session);
   return session;
@@ -254,7 +255,11 @@ function handleInSession(ws: WebSocket, client: Client, session: Session, msg: C
     case "lock_release":
       session.release(client, msg.key);
       break;
+    case "ping":
+      send(ws, { t: "pong", ts: typeof msg.ts === "number" ? msg.ts : 0 });
+      break;
     case "bye":
+      session.remove(ws, true);
       ws.close(1000, "bye");
       break;
     default:

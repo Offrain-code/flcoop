@@ -49,6 +49,7 @@ export type ClientMsg =
   | { t: "op"; op: Op }
   | { t: "lock_acquire"; key: UnitKey }
   | { t: "lock_release"; key: UnitKey }
+  | { t: "ping"; ts: number }
   | { t: "bye" };
 
 // ---- server -> client ----
@@ -63,6 +64,7 @@ export type ServerMsg =
   | { t: "lock_released"; key: UnitKey }
   | { t: "project_swap"; flp: string; epoch: number } // members: show resync notice, reload
   | { t: "presence"; peers: PeerInfo[] }
+  | { t: "pong"; ts: number }
   | { t: "leader_left" } // session is ending
   // codes: bad_json, bad_password, bad_owner, owner_required, no_session, full, in_use, id_in_use, session_full,
   // bad_request, too_many_attempts, too_many_connections, data_limit, cooldown (+retry_in ms), idle / time_up
