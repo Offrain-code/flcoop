@@ -3199,7 +3199,7 @@ static DWORD WINAPI lhost_boot_thread(LPVOID p) {
     char *pw = (char *)p;
     char pubUrl[300], err[256];
     net_status(NET_CONNECTING, "Iniciando servidor local + tunel...");
-    if (!flim_lhost_start(pubUrl, sizeof(pubUrl), err, sizeof(err))) {
+    if (!flim_lhost_start(g_hinst, pubUrl, sizeof(pubUrl), err, sizeof(err))) {
         net_status(NET_ERR, "%s", err);
         net_alert("Host local falhou: %s", err);
     } else {

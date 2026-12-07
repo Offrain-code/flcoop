@@ -2,8 +2,10 @@
 #pragma once
 #include <windows.h>
 #include <dwmapi.h>
+#include <uxtheme.h>
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "uxtheme.lib")
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
@@ -21,11 +23,24 @@
 static HBRUSH g_flimDarkBg = NULL;
 static HBRUSH g_flimDarkEdit = NULL;
 
+static BOOL CALLBACK flim_dark_child_cb(HWND c, LPARAM lp) {
+    wchar_t cls[32];
+    (void)lp;
+    if (GetClassNameW(c, cls, 32) && _wcsicmp(cls, L"Button") == 0) {
+        LONG st = GetWindowLongW(c, GWL_STYLE) & BS_TYPEMASK;
+        if (st == BS_AUTOCHECKBOX || st == BS_CHECKBOX || st == BS_AUTORADIOBUTTON || st == BS_RADIOBUTTON) {
+            SetWindowTheme(c, L"", L""); // allow WM_CTLCOLORSTATIC/BTN light text on dark bg
+        }
+    }
+    return TRUE;
+}
+
 static void flim_dark_init(HWND dlg) {
     BOOL dark = TRUE;
     DwmSetWindowAttribute(dlg, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
     if (!g_flimDarkBg)   g_flimDarkBg   = CreateSolidBrush(FLIM_CLR_BG);
     if (!g_flimDarkEdit) g_flimDarkEdit = CreateSolidBrush(FLIM_CLR_SURFACE);
+    EnumChildWindows(dlg, flim_dark_child_cb, 0);
 }
 
 static INT_PTR flim_dark_ctlcolor(UINT m, WPARAM wp) {

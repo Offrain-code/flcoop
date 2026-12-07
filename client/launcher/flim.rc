@@ -1,3 +1,4 @@
+#pragma code_page(65001)
 #include <windows.h>
 #include "../common/flim_res.h"
 #include "../common/flim_version.h"
@@ -14,9 +15,9 @@ BEGIN
     EDITTEXT        IDC_FLDIR, 10, 23, 224, 14, ES_AUTOHSCROLL
     PUSHBUTTON      "Procurar", IDC_BROWSE, 240, 23, 50, 14
     LTEXT           "", IDC_FLINFO, 10, 40, 280, 10
-    LTEXT           "Seu nome na sess\x00E3o:", -1, 10, 60, 280, 10
+    LTEXT           "Seu nome na sessão:", -1, 10, 60, 280, 10
     EDITTEXT        IDC_NAME, 10, 73, 140, 14, ES_AUTOHSCROLL
-    LTEXT           "Letras, n\x00FAmeros, espa\x00E7o, - _ .\nAt\x00E9 24 caracteres.", -1, 156, 72, 134, 20
+    LTEXT           "Letras, números, espaço, - _ .\nAté 24 caracteres.", -1, 156, 72, 134, 20
     LTEXT           "Use flim.exe --setup para alterar depois.", -1, 10, 104, 280, 10
     DEFPUSHBUTTON   "Iniciar", IDOK, 184, 126, 56, 16
     PUSHBUTTON      "Cancelar", IDCANCEL, 244, 126, 46, 16

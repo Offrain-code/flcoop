@@ -39,16 +39,16 @@ static int flim_file_exists(const wchar_t *p) {
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-static void flim_exe_dir(wchar_t *out, int cap) {
+static void flim_exe_dir(HMODULE mod, wchar_t *out, int cap) {
     out[0] = 0;
-    if (!GetModuleFileNameW(NULL, out, cap)) return;
+    if (!GetModuleFileNameW(mod, out, cap)) return;
     wchar_t *s = wcsrchr(out, L'\\');
     if (s) *s = 0;
 }
 
-static int flim_lhost_find_server(wchar_t *outDir, int cap) {
+static int flim_lhost_find_server(HMODULE mod, wchar_t *outDir, int cap) {
     wchar_t exeDir[MAX_PATH * 2], probe[MAX_PATH * 2];
-    flim_exe_dir(exeDir, MAX_PATH * 2);
+    flim_exe_dir(mod, exeDir, MAX_PATH * 2);
 
     // 1) <exeDir>\server\dist\server.js
     swprintf_s(probe, MAX_PATH * 2, L"%s\\server\\dist\\server.js", exeDir);
@@ -72,9 +72,9 @@ static int flim_lhost_find_server(wchar_t *outDir, int cap) {
     return 0;
 }
 
-static int flim_lhost_find_cloudflared(wchar_t *outPath, int cap) {
+static int flim_lhost_find_cloudflared(HMODULE mod, wchar_t *outPath, int cap) {
     wchar_t exeDir[MAX_PATH * 2], appdata[MAX_PATH], probe[MAX_PATH * 2];
-    flim_exe_dir(exeDir, MAX_PATH * 2);
+    flim_exe_dir(mod, exeDir, MAX_PATH * 2);
 
     swprintf_s(probe, MAX_PATH * 2, L"%s\\cloudflared.exe", exeDir);
     if (flim_file_exists(probe)) { wcscpy_s(outPath, cap, probe); return 1; }
@@ -98,13 +98,13 @@ static int flim_lhost_find_cloudflared(wchar_t *outPath, int cap) {
 
 // Start local node server (127.0.0.1:8080) + cloudflared tunnel; blocks up to ~15s until URL is ready.
 // Returns 1 on success with outPublicUrl = "https://xxxx.trycloudflare.com".
-static int flim_lhost_start(char *outPublicUrl, int urlCap, char *outErr, int errCap) {
+static int flim_lhost_start(HMODULE mod, char *outPublicUrl, int urlCap, char *outErr, int errCap) {
     wchar_t srvDir[MAX_PATH * 2], cfPath[MAX_PATH * 2], nodePath[MAX_PATH * 2];
     flim_lhost_stop();
     outPublicUrl[0] = 0;
     outErr[0] = 0;
 
-    if (!flim_lhost_find_server(srvDir, MAX_PATH * 2)) {
+    if (!flim_lhost_find_server(mod, srvDir, MAX_PATH * 2)) {
         strcpy_s(outErr, errCap, "server/dist/server.js nao encontrado.");
         return 0;
     }
@@ -112,7 +112,7 @@ static int flim_lhost_start(char *outPublicUrl, int urlCap, char *outErr, int er
         strcpy_s(outErr, errCap, "node.exe nao encontrado no PATH.");
         return 0;
     }
-    if (!flim_lhost_find_cloudflared(cfPath, MAX_PATH * 2)) {
+    if (!flim_lhost_find_cloudflared(mod, cfPath, MAX_PATH * 2)) {
         strcpy_s(outErr, errCap, "cloudflared.exe nao encontrado.");
         return 0;
     }
