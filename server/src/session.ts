@@ -35,6 +35,7 @@ const sha = (v: string) => crypto.createHash("sha256").update(v, "utf8").digest(
 export class Session {
   readonly code: string;
   readonly blobKey = crypto.randomBytes(32).toString("hex"); // sample store access (blobs.ts)
+  readonly leaderResumeToken = crypto.randomBytes(32).toString("hex"); // secret token to reclaim leadership in grace period
   leaderId: string;
   lastActive = Date.now(); // any message from any member; idle sessions are closed
   readonly endsAt: number | null; // time limit (null = none)
@@ -118,9 +119,11 @@ export class Session {
     return undefined;
   }
 
-  add(client: Client): void {
-    // Leader returning within grace period reclaims leadership cleanly.
-    if (client.user.id === this.leaderId && this.leaderGraceTimer) {
+  add(client: Client, resumeToken?: string): void {
+    // Leader returning within grace period must present the secret resume token.
+    if (client.user.id === this.leaderId && this.leaderGraceTimer && resumeToken &&
+        resumeToken.length === this.leaderResumeToken.length &&
+        crypto.timingSafeEqual(Buffer.from(resumeToken, "utf8"), Buffer.from(this.leaderResumeToken, "utf8"))) {
       clearTimeout(this.leaderGraceTimer);
       this.leaderGraceTimer = null;
       client.role = "leader";
@@ -129,6 +132,7 @@ export class Session {
     send(client.ws, {
       t: "welcome", session: this.code, role: client.role, you: client.user, peers: this.peers(), blob: this.blobKey,
       ends_in: this.endsAt === null ? 0 : Math.max(1, this.endsAt - Date.now()), notes: this.notesMode,
+      ...(client.role === "leader" ? { resume: this.leaderResumeToken } : {}),
     });
     send(client.ws, { t: "snapshot", flp: this.flp, epoch: this.epoch });
     send(client.ws, { t: "lock_state", locks: [...this.locks].map(([key, l]) => ({ key, owner: l.owner })) });

@@ -1,17 +1,21 @@
-// Integrated local host manager: spawns local flim-server (Node.js) + cloudflared Quick Tunnel
-// invisibly inside a Windows Job Object (KILL_ON_JOB_CLOSE) so closing FL Studio or disconnecting
-// cleanly terminates both processes with zero zombies.
+// Integrated local host manager: spawns local flim-server (standalone flim-server.exe or Node.js)
+// + cloudflared Quick Tunnel invisibly inside a Windows Job Object (KILL_ON_JOB_CLOSE).
+// Hardened: binds 127.0.0.1 only, uses ephemeral random FLIM_PASSWORD, auto-downloads cloudflared if absent.
 #pragma once
 #include <windows.h>
+#include <winhttp.h>
+#include <bcrypt.h>
 #include <shlobj.h>
 #include <stdio.h>
 #include <string.h>
 #pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "bcrypt.lib")
 
 static HANDLE g_lhostJob = NULL;
 static HANDLE g_lhostDrainTh = NULL;
 static HANDLE g_lhostPipeRd = NULL;
 static char   g_lhostPublicUrl[300] = "";
+static char   g_lhostOwnerKey[65] = "";
 static int    g_lhostPort = 0;
 
 static int flim_pick_free_port(void) {
@@ -24,7 +28,7 @@ static int flim_pick_free_port(void) {
         ZeroMemory(&addr, sizeof(addr));
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = 0; // let OS pick a guaranteed free port
+        addr.sin_port = 0;
         if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
             int len = sizeof(addr);
             if (getsockname(s, (struct sockaddr *)&addr, &len) == 0)
@@ -34,6 +38,13 @@ static int flim_pick_free_port(void) {
     }
     WSACleanup();
     return port;
+}
+
+static void flim_gen_ephemeral_key(char outHex[65]) {
+    unsigned char raw[16];
+    BCryptGenRandom(NULL, raw, sizeof(raw), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    for (int i = 0; i < 16; i++) sprintf_s(outHex + i * 2, 3, "%02x", raw[i]);
+    outHex[32] = 0;
 }
 
 static DWORD WINAPI lhost_drain_thread(LPVOID p) {
@@ -47,7 +58,7 @@ static DWORD WINAPI lhost_drain_thread(LPVOID p) {
 
 static void flim_lhost_stop(void) {
     if (g_lhostJob) {
-        CloseHandle(g_lhostJob); // KILL_ON_JOB_CLOSE terminates node + cloudflared immediately
+        CloseHandle(g_lhostJob);
         g_lhostJob = NULL;
     }
     if (g_lhostDrainTh) {
@@ -56,6 +67,7 @@ static void flim_lhost_stop(void) {
     }
     g_lhostPipeRd = NULL;
     g_lhostPublicUrl[0] = 0;
+    SecureZeroMemory(g_lhostOwnerKey, sizeof(g_lhostOwnerKey));
 }
 
 static int flim_file_exists(const wchar_t *p) {
@@ -70,15 +82,26 @@ static void flim_exe_dir(HMODULE mod, wchar_t *out, int cap) {
     if (s) *s = 0;
 }
 
+// Find standalone flim-server.exe first (zero Node.js needed).
+static int flim_lhost_find_standalone_server(HMODULE mod, wchar_t *outExe, int cap) {
+    wchar_t exeDir[MAX_PATH * 2], appdata[MAX_PATH], probe[MAX_PATH * 2];
+    flim_exe_dir(mod, exeDir, MAX_PATH * 2);
+    swprintf_s(probe, MAX_PATH * 2, L"%s\\flim-server.exe", exeDir);
+    if (flim_file_exists(probe)) { wcscpy_s(outExe, cap, probe); return 1; }
+    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, appdata))) {
+        swprintf_s(probe, MAX_PATH * 2, L"%s\\flim\\flim-server.exe", appdata);
+        if (flim_file_exists(probe)) { wcscpy_s(outExe, cap, probe); return 1; }
+    }
+    return 0;
+}
+
 static int flim_lhost_find_server(HMODULE mod, wchar_t *outDir, int cap) {
     wchar_t exeDir[MAX_PATH * 2], probe[MAX_PATH * 2];
     flim_exe_dir(mod, exeDir, MAX_PATH * 2);
 
-    // 1) <exeDir>\server\dist\server.js
     swprintf_s(probe, MAX_PATH * 2, L"%s\\server\\dist\\server.js", exeDir);
     if (flim_file_exists(probe)) { swprintf_s(outDir, cap, L"%s\\server", exeDir); return 1; }
 
-    // 2) Monorepo dev layout: <exeDir>\..\..\server\dist\server.js
     swprintf_s(probe, MAX_PATH * 2, L"%s\\..\\..\\server\\dist\\server.js", exeDir);
     if (flim_file_exists(probe)) {
         wchar_t rel[MAX_PATH * 2];
@@ -87,12 +110,75 @@ static int flim_lhost_find_server(HMODULE mod, wchar_t *outDir, int cap) {
         return 1;
     }
 
-    // 3) Fallback: %USERPROFILE%\flim-server\server\dist\server.js
     wchar_t prof[MAX_PATH];
     if (GetEnvironmentVariableW(L"USERPROFILE", prof, MAX_PATH)) {
         swprintf_s(probe, MAX_PATH * 2, L"%s\\flim-server\\server\\dist\\server.js", prof);
         if (flim_file_exists(probe)) { swprintf_s(outDir, cap, L"%s\\flim-server\\server", prof); return 1; }
     }
+    return 0;
+}
+
+// Download official cloudflared-windows-amd64.exe over HTTPS into %APPDATA%\flim\cloudflared.exe.
+static int flim_download_cloudflared(wchar_t *outPath, int cap) {
+    wchar_t appdata[MAX_PATH], dir[MAX_PATH * 2], tmp[MAX_PATH * 2];
+    if (FAILED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, appdata))) return 0;
+    swprintf_s(dir, MAX_PATH * 2, L"%s\\flim", appdata);
+    CreateDirectoryW(dir, NULL);
+    swprintf_s(outPath, cap, L"%s\\cloudflared.exe", dir);
+    swprintf_s(tmp, MAX_PATH * 2, L"%s\\cloudflared.exe.new", dir);
+
+    HINTERNET ses = WinHttpOpen(L"flim-lhost/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) return 0;
+    WinHttpSetTimeouts(ses, 5000, 10000, 10000, 60000);
+    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    WinHttpSetOption(ses, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+
+    HINTERNET con = WinHttpConnect(ses, L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    HINTERNET req = con ? WinHttpOpenRequest(con, L"GET",
+        L"/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe",
+        NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : NULL;
+    HANDLE hf = INVALID_HANDLE_VALUE;
+    DWORD status = 0, stSz = sizeof(status), avail = 0, rd = 0, total = 0;
+    int ok = 0;
+
+    if (req && WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, NULL, 0, 0, 0) &&
+        WinHttpReceiveResponse(req, NULL) &&
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                            WINHTTP_HEADER_NAME_BY_INDEX, &status, &stSz, WINHTTP_NO_HEADER_INDEX) && status == 200) {
+        hf = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) {
+            char buf[32768];
+            int ioOk = 1;
+            while (ioOk && WinHttpQueryDataAvailable(req, &avail) && avail > 0) {
+                while (avail > 0) {
+                    DWORD ch = avail > sizeof(buf) ? (DWORD)sizeof(buf) : avail;
+                    DWORD wr = 0;
+                    if (!WinHttpReadData(req, buf, ch, &rd) || rd == 0 || !WriteFile(hf, buf, rd, &wr, NULL) || wr != rd) {
+                        ioOk = 0; break;
+                    }
+                    total += rd; avail -= rd;
+                }
+            }
+            CloseHandle(hf); hf = INVALID_HANDLE_VALUE;
+            // Verify PE header ('MZ') and minimum realistic size (>= 1 MB).
+            if (ioOk && total >= 1024 * 1024) {
+                HANDLE vr = CreateFileW(tmp, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+                char hdr[2] = { 0, 0 }; DWORD hrd = 0;
+                if (vr != INVALID_HANDLE_VALUE) {
+                    if (ReadFile(vr, hdr, 2, &hrd, NULL) && hrd == 2 && hdr[0] == 'M' && hdr[1] == 'Z') ok = 1;
+                    CloseHandle(vr);
+                }
+            }
+        }
+    }
+    if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+    if (req) WinHttpCloseHandle(req);
+    if (con) WinHttpCloseHandle(con);
+    WinHttpCloseHandle(ses);
+
+    if (ok && MoveFileExW(tmp, outPath, MOVEFILE_REPLACE_EXISTING)) return 1;
+    DeleteFileW(tmp);
     return 0;
 }
 
@@ -108,8 +194,6 @@ static int flim_lhost_find_cloudflared(HMODULE mod, wchar_t *outPath, int cap) {
         if (flim_file_exists(probe)) { wcscpy_s(outPath, cap, probe); return 1; }
     }
 
-    if (SearchPathW(NULL, L"cloudflared.exe", NULL, cap, outPath, NULL) > 0) return 1;
-
     const wchar_t *stdPaths[] = {
         L"C:\\Program Files (x86)\\cloudflared\\cloudflared.exe",
         L"C:\\Program Files\\cloudflared\\cloudflared.exe"
@@ -117,31 +201,36 @@ static int flim_lhost_find_cloudflared(HMODULE mod, wchar_t *outPath, int cap) {
     for (int i = 0; i < 2; i++) {
         if (flim_file_exists(stdPaths[i])) { wcscpy_s(outPath, cap, stdPaths[i]); return 1; }
     }
-    return 0;
+    if (SearchPathW(NULL, L"cloudflared.exe", NULL, cap, outPath, NULL) > 0) return 1;
+    return flim_download_cloudflared(outPath, cap);
 }
 
-// Start local node server (127.0.0.1:8080) + cloudflared tunnel; blocks up to ~15s until URL is ready.
-// Returns 1 on success with outPublicUrl = "https://xxxx.trycloudflare.com".
+// Start local server (127.0.0.1:<freePort> + ephemeral FLIM_PASSWORD) + cloudflared tunnel.
 static int flim_lhost_start(HMODULE mod, char *outPublicUrl, int urlCap, char *outErr, int errCap) {
-    wchar_t srvDir[MAX_PATH * 2], cfPath[MAX_PATH * 2], nodePath[MAX_PATH * 2];
+    wchar_t standaloneExe[MAX_PATH * 2] = L"", srvDir[MAX_PATH * 2] = L"", cfPath[MAX_PATH * 2], nodePath[MAX_PATH * 2] = L"";
+    int useStandalone = 0;
     flim_lhost_stop();
     outPublicUrl[0] = 0;
     outErr[0] = 0;
 
-    if (!flim_lhost_find_server(mod, srvDir, MAX_PATH * 2)) {
-        strcpy_s(outErr, errCap, "server/dist/server.js nao encontrado.");
-        return 0;
-    }
-    if (SearchPathW(NULL, L"node.exe", NULL, MAX_PATH * 2, nodePath, NULL) == 0) {
-        strcpy_s(outErr, errCap, "node.exe nao encontrado no PATH.");
-        return 0;
+    if (flim_lhost_find_standalone_server(mod, standaloneExe, MAX_PATH * 2)) {
+        useStandalone = 1;
+        flim_exe_dir(mod, srvDir, MAX_PATH * 2);
+    } else {
+        if (!flim_lhost_find_server(mod, srvDir, MAX_PATH * 2)) {
+            strcpy_s(outErr, errCap, "flim-server.exe / server/dist/server.js nao encontrado.");
+            return 0;
+        }
+        if (SearchPathW(NULL, L"node.exe", NULL, MAX_PATH * 2, nodePath, NULL) == 0) {
+            strcpy_s(outErr, errCap, "node.exe nao encontrado (e sem flim-server.exe).");
+            return 0;
+        }
     }
     if (!flim_lhost_find_cloudflared(mod, cfPath, MAX_PATH * 2)) {
-        strcpy_s(outErr, errCap, "cloudflared.exe nao encontrado.");
+        strcpy_s(outErr, errCap, "Falha ao localizar ou baixar cloudflared.exe.");
         return 0;
     }
 
-    // Create Job Object so children die automatically when FL closes or we disconnect.
     g_lhostJob = CreateJobObjectW(NULL, NULL);
     if (g_lhostJob) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
@@ -150,19 +239,27 @@ static int flim_lhost_start(HMODULE mod, char *outPublicUrl, int urlCap, char *o
         SetInformationJobObject(g_lhostJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
     }
 
-    // 1) Launch node dist/server.js on a free ephemeral port (hidden)
+    // 1) Launch local server bound ONLY to 127.0.0.1 with ephemeral random FLIM_PASSWORD
     g_lhostPort = flim_pick_free_port();
+    flim_gen_ephemeral_key(g_lhostOwnerKey);
     {
-        wchar_t cmd[MAX_PATH * 3], portW[16];
+        wchar_t cmd[MAX_PATH * 3], portW[16], keyW[65];
         STARTUPINFOW si; PROCESS_INFORMATION pi;
         ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
         ZeroMemory(&pi, sizeof(pi));
         swprintf_s(portW, 16, L"%d", g_lhostPort);
+        MultiByteToWideChar(CP_UTF8, 0, g_lhostOwnerKey, -1, keyW, 65);
         SetEnvironmentVariableW(L"PORT", portW);
-        swprintf_s(cmd, MAX_PATH * 3, L"\"%s\" dist\\server.js", nodePath);
-        if (!CreateProcessW(nodePath, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, srvDir, &si, &pi)) {
+        SetEnvironmentVariableW(L"FLIM_HOST", L"127.0.0.1");
+        SetEnvironmentVariableW(L"FLIM_PASSWORD", keyW);
+        if (useStandalone) swprintf_s(cmd, MAX_PATH * 3, L"\"%s\"", standaloneExe);
+        else               swprintf_s(cmd, MAX_PATH * 3, L"\"%s\" dist\\server.js", nodePath);
+        BOOL started = CreateProcessW(useStandalone ? standaloneExe : nodePath, cmd, NULL, NULL, FALSE,
+                                      CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, srvDir, &si, &pi);
+        SetEnvironmentVariableW(L"FLIM_PASSWORD", NULL);
+        if (!started) {
             flim_lhost_stop();
-            strcpy_s(outErr, errCap, "Falha ao iniciar node server.js.");
+            strcpy_s(outErr, errCap, "Falha ao iniciar servidor local.");
             return 0;
         }
         if (g_lhostJob) AssignProcessToJobObject(g_lhostJob, pi.hProcess);
@@ -171,7 +268,7 @@ static int flim_lhost_start(HMODULE mod, char *outPublicUrl, int urlCap, char *o
         CloseHandle(pi.hProcess);
     }
 
-    // 2) Launch cloudflared tunnel --url http://127.0.0.1:<port> with stderr piped
+    // 2) Launch cloudflared tunnel --url http://127.0.0.1:<port>
     HANDLE rd = NULL, wr = NULL;
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
     if (!CreatePipe(&rd, &wr, &sa, 0)) {
@@ -202,9 +299,8 @@ static int flim_lhost_start(HMODULE mod, char *outPublicUrl, int urlCap, char *o
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }
-    CloseHandle(wr); // parent doesn't write
+    CloseHandle(wr);
 
-    // Read pipe up to 15s waiting for https://xxxx.trycloudflare.com
     char acc[16384];
     int accLen = 0;
     DWORD deadline = GetTickCount() + 15000;
@@ -246,7 +342,6 @@ static int flim_lhost_start(HMODULE mod, char *outPublicUrl, int urlCap, char *o
         return 0;
     }
 
-    // Keep draining cloudflared output in background so it never stalls.
     g_lhostPipeRd = rd;
     g_lhostDrainTh = CreateThread(NULL, 0, lhost_drain_thread, rd, 0, NULL);
     return 1;

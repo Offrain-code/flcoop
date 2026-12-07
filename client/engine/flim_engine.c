@@ -2674,6 +2674,7 @@ static char g_netRoot[300];        // the server alone ("host[:port]")
 static NetUrl g_netUrl;            // the server of the current connection
 static char g_netErr[160];         // why the server ended the current connection, if it said so
 static char g_session[4];          // our session's slot ("03") once welcomed
+static char g_resumeToken[80];     // leader's secret token to reclaim leadership within grace period
 static char g_hostPw[256];         // hosting: the session password, until the welcome
 static char g_hostedText[700];     // hosting: session + link + password, for the "you're hosting" dialog
 static char g_alert[400];          // message box text (g_netTextLock)
@@ -3209,7 +3210,7 @@ static DWORD WINAPI lhost_boot_thread(LPVOID p) {
     } else {
         char localUrl[64];
         sprintf_s(localUrl, sizeof(localUrl), "ws://127.0.0.1:%d", g_lhostPort);
-        net_connect(localUrl, pw, 1, "");
+        net_connect(localUrl, pw, 1, g_lhostOwnerKey);
     }
     SecureZeroMemory(pw, 256);
     free(pw);
@@ -6432,6 +6433,12 @@ static void handle_msg(const char *m) {
             }
             sprintf_s(g_netShown, sizeof(g_netShown), "%s/%s", g_netRoot, g_session);
             if (b) samples_key(b + 8);
+            const char *rt = strstr(m, "\"resume\":\"");
+            if (rt) {
+                int ri = 0; rt += 10;
+                while (rt[ri] && rt[ri] != '"' && ri < (int)sizeof(g_resumeToken) - 1) { g_resumeToken[ri] = rt[ri]; ri++; }
+                g_resumeToken[ri] = 0;
+            }
         }
         {   // time limit: counted down in the bar; members get the note now, the host in the hosted dialog
             uint32_t ms = 0;
@@ -7640,8 +7647,8 @@ static DWORD WINAPI netThread(LPVOID p) {
         logmsg("hosting on %s%s as %s (%s)", u.shown, r->owner[0] ? " (owner: session 00)" : "", g_myName, g_myId);
     } else {
         sprintf_s(hello, sizeof(hello),
-            "{\"t\":\"join\",\"session\":\"%s\",\"password\":\"%s\",\"caps\":[\"notes.merge\"],\"user\":{\"id\":\"%s\",\"name\":\"%s\"}}",
-            sess, pw, g_myId, name);
+            "{\"t\":\"join\",\"session\":\"%s\",\"password\":\"%s\",\"caps\":[\"notes.merge\"]%s%s%s,\"user\":{\"id\":\"%s\",\"name\":\"%s\"}}",
+            sess, pw, g_resumeToken[0] ? ",\"resume\":\"" : "", g_resumeToken, g_resumeToken[0] ? "\"" : "", g_myId, name);
         logmsg("joining session %s on %s as %s (%s)", sess, u.shown, g_myName, g_myId);
     }
     ws_send(hello);
@@ -7742,6 +7749,7 @@ static void net_disconnect(void) {
     }
     LeaveCriticalSection(&g_sendLock);
     net_reset();
+    SecureZeroMemory(g_resumeToken, sizeof(g_resumeToken));
     net_status(NET_OFF, "Not connected");
 }
 

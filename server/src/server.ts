@@ -7,6 +7,7 @@ import { CAP_NOTES_MERGE, ClientMsg, NotesMode, PING_INTERVAL_MS, UserInfo } fro
 import { Client, Session, send } from "./session";
 
 const PORT = Number(process.env.PORT ?? 8080);
+const HOST = process.env.FLIM_HOST || "0.0.0.0";
 const DEBUG = process.env.FLIM_DEBUG === "1";
 const MAX_PAYLOAD = 64 * 1024 * 1024; // 64 MB — an .flp snapshot in base64
 
@@ -99,7 +100,11 @@ function addFail(ip: string): void {
 }
 
 function clientIp(req: http.IncomingMessage): string {
-  return String(req.headers["fly-client-ip"] ?? req.socket.remoteAddress ?? "?");
+  const remote = req.socket.remoteAddress ?? "?";
+  if (PUBLIC && req.headers["fly-client-ip"]) return String(req.headers["fly-client-ip"]);
+  const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
+  if (isLoopback && req.headers["cf-connecting-ip"]) return String(req.headers["cf-connecting-ip"]);
+  return remote;
 }
 
 // What a browser sees when someone opens a session link.
@@ -229,7 +234,7 @@ function handlePreSession(ws: WebSocket, conn: Conn, msg: ClientMsg): void {
   conn.client = client;
   conn.session = session;
   session.touch();
-  session.add(client);
+  session.add(client, typeof msg.resume === "string" ? msg.resume : undefined);
   console.log(`[${slot}] ${user.name} joined; peers=${session.size}`);
 }
 
@@ -370,7 +375,7 @@ wss.on("close", () => {
   clearInterval(sweep);
 });
 
-httpServer.listen(PORT, () => {
+httpServer.listen(PORT, HOST, () => {
   console.log(
     PUBLIC
       ? `flim-server listening on :${PORT} (public: slots ${OWNER_SLOT}, ${PUBLIC_SLOTS.join(" ")}; ` +

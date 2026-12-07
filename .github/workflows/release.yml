@@ -43,6 +43,33 @@ jobs:
           rc /nologo /fo client\out\flim.res client\launcher\flim.rc
           cl /nologo /O2 /W3 client\launcher\flim.c client\out\flim.res /Fe:client\out\flim.exe /Fo:client\out\ /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib winhttp.lib
 
+      - name: Setup Node.js for standalone flim-server.exe
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build standalone flim-server.exe (Node SEA)
+        shell: pwsh
+        run: |
+          Push-Location server
+          npm ci
+          npx esbuild src/server.ts --bundle --platform=node --target=node22 --outfile=dist/bundle.cjs
+          '{"main":"dist/bundle.cjs","output":"dist/sea-prep.blob","disableExperimentalSEAWarning":true}' | Set-Content -Encoding ASCII sea-config.json
+          node --experimental-sea-config sea-config.json
+          Copy-Item (Get-Command node).Source ..\client\out\flim-server.exe
+          npx postject ..\client\out\flim-server.exe NODE_SEA_BLOB dist/sea-prep.blob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2
+          Pop-Location
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $files = @("flim.exe", "flim_engine.dll", "flim-server.exe")
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Algorithm SHA256 "client/out/$f").Hash.ToLower()
+            "$h  $f"
+          }
+          $lines -join "`n" | Set-Content -Encoding ASCII client/out/SHA256SUMS.txt
+
       - name: Extract changelog section
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
@@ -69,3 +96,5 @@ jobs:
           files: |
             client/out/flim.exe
             client/out/flim_engine.dll
+            client/out/flim-server.exe
+            client/out/SHA256SUMS.txt
