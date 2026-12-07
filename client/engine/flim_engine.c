@@ -2607,11 +2607,15 @@ enum { NET_OFF, NET_CONNECTING, NET_ON, NET_ERR };
 #define HOST_W_REF      60
 #define ROOMS_W_REF     66
 static HWND     g_netBar = NULL, g_netRow = NULL;
-static int      g_btnHover = 0, g_btnDown = 0, g_btnW = BTN_W_REF;   // hover / down: 1 Connect/Menu, 2 Host
-static int      g_btnX = 0;        // the button starts after the badge ("[flim]")
+static int      g_btnHover = 0, g_btnDown = 0, g_btnW = BTN_W_REF;   // 1 Connect/Exit, 2 Host, 4 Collapse/Expand
+static int      g_btnX = 0;
 static int      g_hostX = 0, g_hostW = HOST_W_REF;
-static int      g_roomsX = 0, g_roomsW = ROOMS_W_REF;   // kept for tooltip compat; Rooms lives in popup menu
-static int      g_barMode = 0;     // 0 = normal, 1 = compact (no badge), 2 = ultra-compact ([flim] menu)
+static int      g_colX = 0, g_colW = 22;
+static int      g_hudCollapsed = 0;
+static int      g_hudOffX = -1, g_hudOffY = -1; // offset from g_mainForm top-left (-1 = default bottom-right)
+static int      g_hudDragging = 0;
+static POINT    g_hudDragStart;
+static int      g_hudDragOrigX = 0, g_hudDragOrigY = 0;
 static HDC      g_barMemDC = NULL;
 static HBITMAP  g_barMemBmp = NULL;
 static int      g_barMemW = 0, g_barMemH = 0;
@@ -2673,14 +2677,16 @@ static char g_alert[400];          // message box text (g_netTextLock)
 static int  g_alertInfo;           // ... shown as information, not a warning
 static volatile LONG g_hosting = 0;  // this connection hosts (vs joins)
 
-static int bar_host_shown(void) { int st = g_netState; return g_barMode < 2 && !(st == NET_ON || st == NET_CONNECTING); }
-// Which button is at x: 1 = Connect / Disconnect / Menu, 2 = Host, 0 = none.
+static int bar_host_shown(void) { int st = g_netState; return !g_hudCollapsed && !(st == NET_ON || st == NET_CONNECTING); }
+// Which button is at x: 1 = Connect / Disconnect, 2 = Host, 4 = Collapse/Expand, 0 = drag/status.
 static int bar_btn_at(int x) {
+    if (x >= g_colX && x < g_colX + g_colW) return 4;
+    if (g_hudCollapsed) return 0;
     if (x >= g_btnX && x < g_btnX + g_btnW) return 1;
     if (bar_host_shown() && x >= g_hostX && x < g_hostX + g_hostW) return 2;
     return 0;
 }
-static int bar_btns_end(void) { return bar_host_shown() ? g_hostX + g_hostW : g_btnX + g_btnW; }
+static int bar_btns_end(void) { return g_hudCollapsed ? g_colX : (bar_host_shown() ? g_hostX + g_hostW : g_btnX + g_btnW); }
 
 // Any thread: a message box on FL's main thread.
 static void net_alert_v(int info, const char *fmt, va_list ap) {
@@ -2729,7 +2735,7 @@ static void bar_paint(HWND h) {
     int W = rc.right, H = rc.bottom, st = g_netState;
     if (W <= 0 || H <= 0) { EndPaint(h, &ps); return; }
 
-    // Cached offscreen backbuffer: only reallocate when bar dimensions change.
+    // Cached offscreen backbuffer: only reallocate when HUD dimensions change.
     if (!g_barMemDC || !g_barMemBmp || g_barMemW != W || g_barMemH != H) {
         if (g_barMemBmp) DeleteObject(g_barMemBmp);
         if (!g_barMemDC) g_barMemDC = CreateCompatibleDC(dc);
@@ -2739,14 +2745,10 @@ static void bar_paint(HWND h) {
     HDC mem = g_barMemDC;
     HGDIOBJ oldBmp = SelectObject(mem, g_barMemBmp), oldFont;
 
-    // Fill with FL's toolbar bg, then draw crisp monochrome ASCII container.
+    // Monochrome ASCII container with crisp 1px border.
     {
-        HBRUSH outer = CreateSolidBrush(g_toolbarBg);
-        FillRect(mem, &rc, outer);
-        DeleteObject(outer);
-
         HBRUSH bg = CreateSolidBrush(FLIM_CLR_BG);
-        HPEN border = CreatePen(PS_SOLID, 1, FLIM_CLR_BORDER);
+        HPEN border = CreatePen(PS_SOLID, 1, st == NET_ON ? FLIM_CLR_BORDERHI : FLIM_CLR_BORDER);
         HGDIOBJ ob = SelectObject(mem, bg), op = SelectObject(mem, border);
         Rectangle(mem, 0, 0, W, H);
         SelectObject(mem, ob); SelectObject(mem, op);
@@ -2768,15 +2770,21 @@ static void bar_paint(HWND h) {
     SetBkMode(mem, TRANSPARENT);
     oldFont = SelectObject(mem, g_barFont);
 
-    if (g_barMode == 0) {   // Normal mode: monochrome ASCII brand badge "[flim]"
-        RECT vr = { 6, 0, g_btnX - 4, H };
-        SetTextColor(mem, FLIM_CLR_FG);
-        DrawTextW(mem, L"[flim]", -1, &vr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    // Drag grip "::" on the left
+    {
+        RECT gr = { 4, 0, 22, H };
+        SetTextColor(mem, FLIM_CLR_MUTED);
+        DrawTextW(mem, L"::", -1, &gr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
-    {   // Buttons (sharp monochrome ASCII boxes)
+    if (g_hudCollapsed) {
+        RECT vr = { 22, 0, g_colX - 2, H };
+        SetTextColor(mem, FLIM_CLR_FG);
+        const wchar_t *tag = st == NET_ON ? L"[*flim]" : st == NET_CONNECTING ? L"[~flim]" : L"[flim]";
+        DrawTextW(mem, tag, -1, &vr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    } else {
         int b, on = (st == NET_ON || st == NET_CONNECTING);
-        int maxB = g_barMode == 2 ? 1 : (on ? 1 : 2);
+        int maxB = on ? 1 : 2;
         for (b = 1; b <= maxB; b++) {
             int bx = b == 1 ? g_btnX : g_hostX;
             int bw = b == 1 ? g_btnW : g_hostW;
@@ -2785,27 +2793,18 @@ static void bar_paint(HWND h) {
             HBRUSH fb = CreateSolidBrush(face);
             HPEN pen = CreatePen(PS_SOLID, 1, bdr);
             HGDIOBJ ob = SelectObject(mem, fb), op = SelectObject(mem, pen);
-            RECT br = { bx, 2, bx + bw, H - 2 };
+            RECT br = { bx, 3, bx + bw, H - 3 };
             Rectangle(mem, br.left, br.top, br.right, br.bottom);
             SelectObject(mem, ob); SelectObject(mem, op); DeleteObject(fb); DeleteObject(pen);
             SetTextColor(mem, FLIM_CLR_FG);
             if (g_btnDown == b) OffsetRect(&br, 0, 1);
-            const wchar_t *lbl;
-            if (g_barMode == 2) {
-                lbl = st == NET_ON ? L"[* flim]" : st == NET_CONNECTING ? L"[~ flim]" : L"[flim]";
-            } else if (b == 2) {
-                lbl = L"HOST";
-            } else {
-                lbl = on ? (g_barMode == 1 ? L"SAIR" : L"DESCONECTAR") : L"CONECTAR";
-            }
-            DrawTextW(mem, lbl, -1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            DrawTextW(mem, b == 2 ? L"HOST" : (on ? L"SAIR" : L"CONECTAR"), -1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
-    }
 
-    if (g_barMode < 2) {   // ASCII status + optional countdown timer
+        // ASCII status + optional countdown timer
         int x = bar_btns_end() + 8;
         RECT tr;
-        {   // timer at the right end (with a tooltip)
+        {
             wchar_t tt[48];
             int cool, last;
             RECT rr = { 0, 0, 0, 0 };
@@ -2813,7 +2812,7 @@ static void bar_paint(HWND h) {
                 SIZE sz;
                 SelectObject(mem, g_verFont);
                 GetTextExtentPoint32W(mem, tt, (int)wcslen(tt), &sz);
-                SetRect(&rr, W - sz.cx - 8, 0, W - 8, H);
+                SetRect(&rr, g_colX - sz.cx - 8, 0, g_colX - 6, H);
                 SetTextColor(mem, (cool || last) ? FLIM_CLR_FG : FLIM_CLR_MUTED);
                 DrawTextW(mem, tt, -1, &rr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
                 SelectObject(mem, g_barFont);
@@ -2827,7 +2826,7 @@ static void bar_paint(HWND h) {
                 }
             }
         }
-        int rightLim = g_timerRc.right ? g_timerRc.left - 8 : W - 6;
+        int rightLim = g_timerRc.right ? g_timerRc.left - 6 : g_colX - 6;
         if (rightLim > x + 16) {
             const wchar_t *sym = st == NET_ON ? L"[*] " : st == NET_CONNECTING ? L"[~] " : st == NET_ERR ? L"[!] " : L"[.] ";
             wchar_t line[300];
@@ -2838,7 +2837,23 @@ static void bar_paint(HWND h) {
             SetRect(&tr, x, 0, rightLim, H);
             SetTextColor(mem, (st == NET_ON || st == NET_ERR) ? FLIM_CLR_FG : FLIM_CLR_MUTED);
             DrawTextW(mem, line, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SelectObject(mem, g_barFont);
         }
+    }
+
+    // Collapse / Expand button ("-" / "+") at far right
+    {
+        COLORREF face = g_btnDown == 4 ? FLIM_CLR_PRESS : g_btnHover == 4 ? FLIM_CLR_HOVER : FLIM_CLR_SURFACE;
+        COLORREF bdr  = g_btnHover == 4 ? FLIM_CLR_BORDERHI : FLIM_CLR_BORDER;
+        HBRUSH fb = CreateSolidBrush(face);
+        HPEN pen = CreatePen(PS_SOLID, 1, bdr);
+        HGDIOBJ ob = SelectObject(mem, fb), op = SelectObject(mem, pen);
+        RECT cr = { g_colX, 3, g_colX + g_colW, H - 3 };
+        Rectangle(mem, cr.left, cr.top, cr.right, cr.bottom);
+        SelectObject(mem, ob); SelectObject(mem, op); DeleteObject(fb); DeleteObject(pen);
+        SetTextColor(mem, FLIM_CLR_FG);
+        if (g_btnDown == 4) OffsetRect(&cr, 0, 1);
+        DrawTextW(mem, g_hudCollapsed ? L"+" : L"-", -1, &cr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
     BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
@@ -2847,73 +2862,55 @@ static void bar_paint(HWND h) {
     EndPaint(h, &ps);
 }
 
-// Responsive 3-tier layout: strictly stays inside FL's flexible gap and NEVER overlaps
-// FL Studio's minimize/maximize/close window controls on square or narrow windows.
+static void hud_save_prefs(void) {
+    wchar_t buf[32];
+    swprintf_s(buf, 32, L"%d", g_hudOffX); flimcfg_set(L"hud_x", buf);
+    swprintf_s(buf, 32, L"%d", g_hudOffY); flimcfg_set(L"hud_y", buf);
+    flimcfg_set(L"hud_collapsed", g_hudCollapsed ? L"1" : L"0");
+}
+
+// Floating draggable & collapsible HUD anchored relative to FL Studio's main window.
 static void bar_layout(void) {
-    RECT rr, sr, cur;
-    HWND spl;
-    int rowH, h, w, right, minX, x;
-    if (!g_netBar || !IsWindow(g_netRow)) return;
-    GetClientRect(g_netRow, &rr);
-    rowH = rr.bottom > 0 ? rr.bottom : 41;
-    h = rowH * BAR_H_REF / 41; if (h < 18) h = 18;
-
-    // Reserve safe right margin for FL Studio's window caption buttons (~120 px) as fallback.
-    right = rr.right - 120;
-    minX = rr.right / 2;
-    spl = FindWindowExW(g_netRow, NULL, L"TQuickEditToolbarPanel", L"Splitter_1");
-    if (spl && IsWindowVisible(spl)) {
-        GetWindowRect(spl, &sr);
-        MapWindowPoints(NULL, g_netRow, (POINT *)&sr, 2);
-        right = sr.right - 6;
-        minX = sr.left + 4;
-        // Clamp against any visible sibling panels on either side (meters on left, window controls on right).
-        for (HWND c = GetWindow(g_netRow, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) {
-            RECT cr;
-            if (c == spl || c == g_netBar || !IsWindowVisible(c)) continue;
-            GetWindowRect(c, &cr);
-            MapWindowPoints(NULL, g_netRow, (POINT *)&cr, 2);
-            int mid = sr.left + (sr.right - sr.left) / 2;
-            if (cr.left < mid && cr.right > minX - 4 && cr.right < right)
-                minX = cr.right + 4;
-            else if (cr.left >= mid && cr.left < right && cr.left > minX)
-                right = cr.left - 6;
-        }
-    }
-
-    w = right - minX;
-    if (w < 48) {
+    RECT flRc, cur;
+    int h = 28, w, x, y, flW, flH;
+    if (!g_netBar || !g_mainForm || !IsWindow(g_mainForm) || g_hudDragging) return;
+    if (IsIconic(g_mainForm) || !IsWindowVisible(g_mainForm)) {
         if (IsWindowVisible(g_netBar)) ShowWindow(g_netBar, SW_HIDE);
         return;
     }
     if (!IsWindowVisible(g_netBar)) ShowWindow(g_netBar, SW_SHOWNOACTIVATE);
 
-    // Choose responsive tier strictly within `w` (never overflow `right`).
-    if (w >= 260) {
-        g_barMode = 0;
-        g_btnX = h * 58 / BAR_H_REF;
-        g_btnW = h * 86 / BAR_H_REF;
-        g_hostX = g_btnX + g_btnW + 4;
-        g_hostW = h * 52 / BAR_H_REF;
-    } else if (w >= 140) {
-        g_barMode = 1;
-        g_btnX = 4;
-        g_btnW = h * 72 / BAR_H_REF;
-        g_hostX = g_btnX + g_btnW + 4;
-        g_hostW = h * 46 / BAR_H_REF;
-        if (g_hostX + g_hostW + 4 > w) g_hostW = w - g_hostX - 4;
-    } else {
-        g_barMode = 2;
-        g_btnX = 2;
-        g_btnW = w - 4;
-        g_hostX = 0; g_hostW = 0;
-    }
+    GetWindowRect(g_mainForm, &flRc);
+    flW = flRc.right - flRc.left;
+    flH = flRc.bottom - flRc.top;
 
-    x = minX;
+    w = g_hudCollapsed ? 104 : 360;
+    if (!g_hudCollapsed && w > flW - 32) w = flW - 32;
+    if (w < 104) w = 104;
+
+    g_colW = 22;
+    g_colX = w - g_colW - 4;
+    g_btnX = 24;
+    g_btnW = (g_netState == NET_ON || g_netState == NET_CONNECTING) ? 54 : 76;
+    g_hostX = g_btnX + g_btnW + 4;
+    g_hostW = 48;
+
+    // Default position: bottom-right inside FL Studio (far from top toolbar).
+    if (g_hudOffX < 0 || g_hudOffY < 0) {
+        g_hudOffX = flW - w - 18;
+        g_hudOffY = flH - h - 26;
+    }
+    // Clamp inside FL Studio bounds so it never gets lost on resize.
+    if (g_hudOffX > flW - w - 8) g_hudOffX = flW - w - 8;
+    if (g_hudOffY > flH - h - 8) g_hudOffY = flH - h - 8;
+    if (g_hudOffX < 8) g_hudOffX = 8;
+    if (g_hudOffY < 8) g_hudOffY = 8;
+
+    x = flRc.left + g_hudOffX;
+    y = flRc.top + g_hudOffY;
     GetWindowRect(g_netBar, &cur);
-    MapWindowPoints(NULL, g_netRow, (POINT *)&cur, 2);
-    if (cur.left != x || cur.right - cur.left != w || cur.bottom - cur.top != h) {
-        SetWindowPos(g_netBar, HWND_TOP, x, (rowH - h) / 2, w, h, SWP_NOACTIVATE);
+    if (cur.left != x || cur.top != y || cur.right - cur.left != w || cur.bottom - cur.top != h) {
+        SetWindowPos(g_netBar, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         InvalidateRect(g_netBar, NULL, FALSE);
     }
 }
@@ -3337,15 +3334,28 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_SETCURSOR: {
         POINT p; GetCursorPos(&p); ScreenToClient(h, &p);
-        SetCursor(LoadCursor(NULL, bar_btn_at(p.x) || (p.x >= bar_btns_end() && g_hostedText[0] && g_netState == NET_ON)
-                                   ? IDC_HAND : IDC_ARROW));
+        int b = bar_btn_at(p.x);
+        SetCursor(LoadCursor(NULL, b ? IDC_HAND : IDC_SIZEALL));
         return TRUE;
     }
     case WM_MOUSEMOVE: {
+        if (g_hudDragging) {
+            POINT pt; GetCursorPos(&pt);
+            RECT flRc, cur;
+            GetWindowRect(g_mainForm, &flRc);
+            GetWindowRect(h, &cur);
+            int w = cur.right - cur.left, hh = cur.bottom - cur.top;
+            int nx = g_hudDragOrigX + (pt.x - g_hudDragStart.x);
+            int ny = g_hudDragOrigY + (pt.y - g_hudDragStart.y);
+            g_hudOffX = nx - flRc.left;
+            g_hudOffY = ny - flRc.top;
+            SetWindowPos(h, NULL, nx, ny, w, hh, SWP_NOZORDER | SWP_NOACTIVATE);
+            return 0;
+        }
         int x = (short)LOWORD(lp), on = bar_btn_at(x);
         if (on != g_btnHover) { g_btnHover = on; InvalidateRect(h, NULL, FALSE); }
         if (on) { TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE, h, 0 }; TrackMouseEvent(&t); }
-        else if (x >= bar_btns_end() && g_netState == NET_ON) {
+        else if (!g_hudCollapsed && x >= bar_btns_end() && g_netState == NET_ON) {
             // over the status: what everyone is working on, in FL's hint bar (like FL's own controls)
             static char last[1200];
             char where[1200];
@@ -3357,23 +3367,37 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_MOUSELEAVE: g_btnHover = 0; InvalidateRect(h, NULL, FALSE); return 0;
     case WM_LBUTTONDOWN: {
         int x = (short)LOWORD(lp), b = bar_btn_at(x);
-        if (b) { g_btnDown = b; SetCapture(h); InvalidateRect(h, NULL, FALSE); }
-        else if (x >= bar_btns_end() && g_hostedText[0] && g_netState == NET_ON) PostMessageW(h, WM_FLIM_HOSTED, 0, 0);
+        if (b) {
+            g_btnDown = b; SetCapture(h); InvalidateRect(h, NULL, FALSE);
+        } else {
+            // Start dragging the floating HUD
+            RECT wr; GetWindowRect(h, &wr);
+            GetCursorPos(&g_hudDragStart);
+            g_hudDragOrigX = wr.left; g_hudDragOrigY = wr.top;
+            g_hudDragging = 1;
+            SetCapture(h);
+        }
         return 0;
     }
     case WM_RBUTTONUP:
         bar_show_menu(h);
         return 0;
     case WM_LBUTTONUP:
+        if (g_hudDragging) {
+            g_hudDragging = 0;
+            ReleaseCapture();
+            hud_save_prefs();
+            return 0;
+        }
         if (g_btnDown) {
             RECT rc; POINT p = { (short)LOWORD(lp), (short)HIWORD(lp) };
             int b = g_btnDown;
             GetClientRect(h, &rc);
             g_btnDown = 0; g_btnHover = 0; ReleaseCapture(); InvalidateRect(h, NULL, FALSE);
             if (PtInRect(&rc, p) && bar_btn_at(p.x) == b) {
-                if (g_barMode == 2) bar_show_menu(h);
+                if (b == 4) { g_hudCollapsed = !g_hudCollapsed; hud_save_prefs(); bar_layout(); InvalidateRect(h, NULL, FALSE); }
                 else if (b == 1) bar_clicked(h);
-                else host_clicked(h, GetKeyState(VK_CONTROL) < 0);
+                else if (b == 2) host_clicked(h, GetKeyState(VK_CONTROL) < 0);
             }
         }
         return 0;
@@ -3388,37 +3412,23 @@ static BOOL CALLBACK find_toolbar_row(HWND h, LPARAM lp) {
 
 // Main thread only.
 static void ui_create(void) {
-    HWND row = NULL;
+    wchar_t v[32];
     if (g_netBar || !g_mainForm) return;
-    EnumChildWindows(g_mainForm, find_toolbar_row, (LPARAM)&row);   // the first row (FILE EDIT ...)
-    if (!row) { logmsg("UI: toolbar row not found"); return; }
-    g_netRow = row;
-    {   // sample the toolbar colour near the right end of the row (PrintWindow works even when FL is covered)
-        RECT rr; GetClientRect(row, &rr);
-        HDC dc = GetDC(row), full = CreateCompatibleDC(dc);
-        HBITMAP fullBmp = CreateCompatibleBitmap(dc, rr.right, rr.bottom);
-        HGDIOBJ of = SelectObject(full, fullBmp);
-        HWND spl = FindWindowExW(row, NULL, L"TQuickEditToolbarPanel", L"Splitter_1");
-        int sx = rr.right - 120;
-        COLORREF c;
-        if (spl) { RECT sr; GetWindowRect(spl, &sr); MapWindowPoints(NULL, row, (POINT *)&sr, 2); sx = sr.right - 20; }
-        PrintWindow(row, full, PW_CLIENTONLY | 2 /* PW_RENDERFULLCONTENT */);
-        c = GetPixel(full, sx, rr.bottom / 2);
-        if (c != CLR_INVALID) g_toolbarBg = c;
-        SelectObject(full, of); DeleteObject(fullBmp); DeleteDC(full);
-        ReleaseDC(row, dc);
-    }
+    flimcfg_get(L"hud_x", v, 32); if (v[0]) g_hudOffX = _wtoi(v);
+    flimcfg_get(L"hud_y", v, 32); if (v[0]) g_hudOffY = _wtoi(v);
+    flimcfg_get(L"hud_collapsed", v, 32); if (v[0]) g_hudCollapsed = (v[0] == L'1');
+
     WNDCLASSW wc; memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc = bar_proc;
     wc.hInstance = g_hinst;
     wc.lpszClassName = L"FlimNetBar";
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     RegisterClassW(&wc);
-    g_netBar = CreateWindowExW(0, L"FlimNetBar", L"flim", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
-                               0, 0, 1, 1, row, NULL, g_hinst, NULL);
+    g_netBar = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"FlimNetBar", L"flim",
+                               WS_POPUP | WS_VISIBLE, 0, 0, 1, 1, g_mainForm, NULL, g_hinst, NULL);
     if (!g_netBar) { logmsg("UI: CreateWindow failed %lu", GetLastError()); return; }
     bar_layout();
-    SetTimer(g_netBar, 1, 250, NULL);        // follow FL's window resizes snappily
+    SetTimer(g_netBar, 1, 120, NULL);        // follow FL's window moves/resizes smoothly
     SetTimer(g_netBar, CUR_TIMER, CUR_TIMER_MS, NULL);   // other people's arrows follow our scroll / zoom
     {   // tooltip over the timer (its rect follows the paint)
         INITCOMMONCONTROLSEX ic = { sizeof(ic), ICC_WIN95_CLASSES };
@@ -3441,8 +3451,8 @@ static void ui_create(void) {
     if (g_alert[0]) PostMessageW(g_netBar, WM_FLIM_ALERT, 0, 0);
     {
         RECT b; GetWindowRect(g_netBar, &b);
-        logmsg("UI net bar %p in toolbar row %p at %ld,%ld %ldx%ld (bg %06lx)", (void *)g_netBar, (void *)row,
-               b.left, b.top, b.right - b.left, b.bottom - b.top, (unsigned long)g_toolbarBg);
+        logmsg("UI floating HUD %p owned by %p at %ld,%ld %ldx%ld", (void *)g_netBar, (void *)g_mainForm,
+               b.left, b.top, b.right - b.left, b.bottom - b.top);
     }
 }
 
