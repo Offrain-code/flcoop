@@ -2,9 +2,26 @@ import crypto from "crypto";
 import { WebSocket } from "ws";
 import { addWsEgress } from "./egress";
 import {
-  CoopChatMessage, CoopClaim, CoopHistoryItem, CoopMissingVstReport, CoopPollView, CoopStamp,
+  CoopChatMessage, CoopClaim, CoopHistoryItem, CoopInviteView, CoopMissingVstReport, CoopPollView, CoopStamp, CoopStickyNote,
   LOCK_TTL_MS, NotesMode, Op, PeerInfo, Role, ServerMsg, UnitKey, UserInfo,
 } from "./protocol";
+
+interface InternalInvite {
+  code: string; // normalized 6-char uppercase (e.g. "A7K9M2")
+  oneTime: boolean;
+  expiresAt: number;
+}
+
+const INVITE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+function normalizeInviteCode(v: unknown): string {
+  return String(v ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 12);
+}
+function genInviteCode(): string {
+  const bytes = crypto.randomBytes(6);
+  let out = "";
+  for (let i = 0; i < 6; i++) out += INVITE_ALPHABET[bytes[i] % INVITE_ALPHABET.length];
+  return out;
+}
 
 interface InternalStamp {
   id: number;
@@ -97,7 +114,7 @@ const sha = (v: string) => crypto.createHash("sha256").update(v, "utf8").digest(
 export class Session {
   readonly code: string;
   readonly blobKey = crypto.randomBytes(32).toString("hex"); // sample store access (blobs.ts)
-  readonly leaderResumeToken = crypto.randomBytes(32).toString("hex"); // secret token to reclaim leadership in grace period
+  leaderResumeToken = crypto.randomBytes(32).toString("hex"); // secret token to reclaim leadership in grace period
   leaderId: string;
   lastActive = Date.now(); // any message from any member; idle sessions are closed
   readonly endsAt: number | null; // time limit (null = none)
@@ -120,6 +137,8 @@ export class Session {
   private chat: CoopChatMessage[] = [];
   private history: InternalHistory[] = [];
   private stamps: InternalStamp[] = [];
+  private notes: CoopStickyNote[] = [];
+  private invites = new Map<string, InternalInvite>();
   private claims = new Map<string, CoopClaim>();
   private missingVsts = new Map<string, CoopMissingVstReport>();
   private leaveMarks = new Map<string, LeaveMark>();
@@ -141,6 +160,19 @@ export class Session {
 
   passwordOk(given: unknown): boolean {
     return crypto.timingSafeEqual(sha(typeof given === "string" ? given : ""), this.pwHash);
+  }
+
+  consumeInvite(rawCode: unknown): boolean {
+    const code = normalizeInviteCode(rawCode);
+    if (!code) return false;
+    const inv = this.invites.get(code);
+    if (!inv) return false;
+    if (Date.now() >= inv.expiresAt) {
+      this.invites.delete(code);
+      return false;
+    }
+    if (inv.oneTime) this.invites.delete(code);
+    return true;
   }
 
   hasUser(id: string): boolean {
@@ -245,7 +277,7 @@ export class Session {
     }
   }
 
-  add(client: Client, resumeToken?: string, clientVer = ""): void {
+  add(client: Client, resumeToken?: string, clientVer = "", viaInvite = false): void {
     // Leader returning within grace period must present the secret resume token.
     if (client.user.id === this.leaderId && this.leaderGraceTimer && resumeToken &&
         resumeToken.length === this.leaderResumeToken.length &&
@@ -256,7 +288,8 @@ export class Session {
     }
     this.clients.add(client);
     const catchup = this.buildCatchup(client.user.id);
-    this.pushHistory(client.user.name, client.user.color ?? "", client.role === "leader" ? "abriu a sessao" : "entrou na sessao");
+    const joinText = client.role === "leader" ? "abriu a sessao" : (viaInvite ? "entrou por convite curto" : "entrou na sessao");
+    this.pushHistory(client.user.name, client.user.color ?? "", joinText);
     const mismatch = Boolean(this.hostVersion && clientVer && this.hostVersion !== clientVer);
     send(client.ws, {
       t: "welcome", session: this.code, role: client.role, you: client.user, peers: this.peers(), blob: this.blobKey,
@@ -292,6 +325,7 @@ export class Session {
     this.epoch += 1;
     this.locks.clear();
     this.stamps.length = 0;
+    this.notes.length = 0;
     this.claims.clear();
     this.missingVsts.clear();
     this.pushHistory(from.user.name, from.user.color ?? "", "trocou o projeto (.flp)");
@@ -354,6 +388,12 @@ export class Session {
     const beforeStamps = this.stamps.length;
     this.stamps = this.stamps.filter((s) => s.expiresAt > now);
     if (this.stamps.length !== beforeStamps) coopChanged = true;
+    for (const [code, inv] of this.invites) {
+      if (now >= inv.expiresAt) {
+        this.invites.delete(code);
+        coopChanged = true;
+      }
+    }
     if (coopChanged) this.broadcastCoopState();
   }
 
@@ -506,6 +546,23 @@ export class Session {
     }));
   }
 
+  private inviteViews(): CoopInviteView[] {
+    const now = Date.now();
+    const out: CoopInviteView[] = [];
+    for (const [code, inv] of this.invites) {
+      if (now >= inv.expiresAt) {
+        this.invites.delete(code);
+        continue;
+      }
+      out.push({
+        code,
+        oneTime: inv.oneTime,
+        leftSec: Math.max(1, Math.ceil((inv.expiresAt - now) / 1000)),
+      });
+    }
+    return out;
+  }
+
   private historyViews(): CoopHistoryItem[] {
     return this.history.map(({ id, by, color, text, time, at }) => ({ id, by, color, text, time, at }));
   }
@@ -519,6 +576,8 @@ export class Session {
       stamps: this.stampViews(),
       claims: [...this.claims.values()],
       missingVsts: [...this.missingVsts.values()],
+      notes: this.notes,
+      invites: client.user.id === this.leaderId ? this.inviteViews() : [],
       catchup,
       totalOps: this.totalEditOps,
       startedAt: this.startedAt,
@@ -542,6 +601,12 @@ export class Session {
       "## Chat",
       ...(this.chat.length ? this.chat.map((m) => `- [${m.time}] **${m.by}:** ${m.text}`) : ["- (vazio)"]),
       "",
+      ...(this.notes.length
+        ? ["## Notas na Grade", ...this.notes.map((n) => {
+            const loc = n.w === "pl" ? `Playlist c.${Math.max(1, Math.floor(n.x / 384) + 1)}` : `Pattern ${n.p}`;
+            return `- [${n.time}] (${loc}) **${n.by}:** ${n.text}`;
+          }), ""]
+        : []),
     ];
     return lines.join("\n");
   }
@@ -579,6 +644,12 @@ export class Session {
             if (st.fromId === from.user.id) {
               st.by = from.user.name;
               st.color = from.user.color ?? "";
+            }
+          }
+          for (const nt of this.notes) {
+            if (nt.fromId === from.user.id) {
+              nt.by = from.user.name;
+              nt.color = from.user.color ?? "";
             }
           }
           for (const cl of this.claims.values()) {
@@ -698,6 +769,145 @@ export class Session {
           color: from.user.color ?? "",
           text,
         }, from);
+        return;
+      }
+
+      case "fx.follow": {
+        const w = data.w === "pl" ? "pl" : (data.w === "pr" ? "pr" : "");
+        const p = Number(data.p);
+        const x = Number(data.x);
+        const y = Number(data.y);
+        const bar = Number.isFinite(Number(data.bar)) ? Math.max(1, Math.round(Number(data.bar))) : Math.max(1, Math.floor((Number.isFinite(x) ? x : 0) / 384) + 1);
+        if (!w || !Number.isFinite(p) || !Number.isFinite(x) || !Number.isFinite(y)) return;
+        this.broadcast({
+          t: "coop_fx",
+          kind: "follow",
+          fromId: from.user.id,
+          by: from.user.name,
+          color: from.user.color ?? "",
+          w,
+          p: Math.round(p),
+          x: Math.round(x),
+          y: Math.round(y),
+          bar,
+        }, from);
+        return;
+      }
+
+      case "note.add": {
+        const w = data.w === "pl" ? "pl" : (data.w === "pr" ? "pr" : "");
+        const p = Number(data.p);
+        const x = Number(data.x);
+        const y = Number(data.y);
+        const text = cleanText(data.text, 120);
+        if (!w || !text || !Number.isFinite(p) || !Number.isFinite(x) || !Number.isFinite(y)) return;
+        const now = Date.now();
+        const rx = Math.round(x);
+        const rp = Math.round(p);
+        this.notes.push({
+          id: this.nextCoopId++,
+          fromId: from.user.id,
+          by: from.user.name,
+          color: from.user.color ?? "",
+          w,
+          p: rp,
+          x: rx,
+          y: Math.round(y),
+          text,
+          time: fmtHHMM(now),
+        });
+        if (this.notes.length > 32) this.notes.shift();
+        const loc = w === "pl" ? `Playlist c.${Math.max(1, Math.floor(rx / 384) + 1)}` : `Pattern ${rp}`;
+        this.pushHistory(from.user.name, from.user.color ?? "", `fixou nota em ${loc}: "${text}"`);
+        this.broadcastCoopState();
+        return;
+      }
+
+      case "note.del": {
+        const noteId = Number(data.id);
+        const idx = this.notes.findIndex((n) => n.id === noteId);
+        if (idx < 0) return;
+        const n = this.notes[idx];
+        if (from.user.id !== n.fromId && from.user.id !== this.leaderId) return;
+        this.notes.splice(idx, 1);
+        this.broadcastCoopState();
+        return;
+      }
+
+      case "host.transfer": {
+        if (from.user.id !== this.leaderId) {
+          send(from.ws, { t: "error", code: "not_leader", msg: "Only the host can transfer leadership." });
+          return;
+        }
+        const targetId = cleanText(data.targetId, 64);
+        if (!targetId || targetId === from.user.id) return;
+        let target: Client | undefined;
+        for (const c of this.clients) if (c.user.id === targetId) { target = c; break; }
+        if (!target) return;
+        from.role = "member";
+        target.role = "leader";
+        this.leaderId = target.user.id;
+        this.leaderResumeToken = crypto.randomBytes(32).toString("hex");
+        send(target.ws, { t: "role_change", role: "leader", resume: this.leaderResumeToken, by: from.user.name });
+        send(from.ws, { t: "role_change", role: "member", by: from.user.name });
+        this.pushHistory(from.user.name, from.user.color ?? "", `transferiu o host para ${target.user.name}`);
+        this.broadcast({ t: "presence", peers: this.peers() });
+        this.broadcastCoopState();
+        return;
+      }
+
+      case "peer.kick": {
+        if (from.user.id !== this.leaderId) {
+          send(from.ws, { t: "error", code: "not_leader", msg: "Only the host can remove participants." });
+          return;
+        }
+        const targetId = cleanText(data.targetId, 64);
+        if (!targetId || targetId === from.user.id) return;
+        let target: Client | undefined;
+        for (const c of this.clients) if (c.user.id === targetId) { target = c; break; }
+        if (!target) return;
+        this.clients.delete(target);
+        for (const [key, l] of this.locks) {
+          if (l.owner === target.user.id) {
+            this.locks.delete(key);
+            this.broadcast({ t: "lock_released", key });
+          }
+        }
+        this.missingVsts.delete(target.user.id);
+        this.releaseClaimsOf(target.user.id);
+        send(target.ws, { t: "error", code: "kicked", msg: `Voce foi removido da sessao por ${from.user.name}.` });
+        target.ws.close(4004, "kicked");
+        this.pushHistory(from.user.name, from.user.color ?? "", `removeu ${target.user.name} da sessao`);
+        this.broadcast({ t: "presence", peers: this.peers() });
+        this.broadcastCoopState();
+        return;
+      }
+
+      case "invite.create": {
+        if (from.user.id !== this.leaderId) {
+          send(from.ws, { t: "error", code: "not_leader", msg: "Only the host can create invites." });
+          return;
+        }
+        const now = Date.now();
+        for (const [c, inv] of this.invites) if (now >= inv.expiresAt) this.invites.delete(c);
+        if (this.invites.size >= 6) {
+          const oldest = this.invites.keys().next().value;
+          if (oldest) this.invites.delete(oldest);
+        }
+        const oneTime = data.oneTime === undefined ? true : Boolean(data.oneTime);
+        const rawTtl = typeof data.ttlSec === "number" ? Math.round(data.ttlSec) : 300;
+        const ttlSec = Math.max(60, Math.min(3600, rawTtl));
+        let code = genInviteCode();
+        while (this.invites.has(code)) code = genInviteCode();
+        this.invites.set(code, { code, oneTime, expiresAt: now + ttlSec * 1000 });
+        this.sendCoopState(from);
+        return;
+      }
+
+      case "invite.revoke": {
+        if (from.user.id !== this.leaderId) return;
+        const code = normalizeInviteCode(data.code);
+        if (code && this.invites.delete(code)) this.sendCoopState(from);
         return;
       }
 

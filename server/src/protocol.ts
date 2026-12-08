@@ -45,7 +45,7 @@ export type ClientMsg =
   // host: take the first free public slot (01..08) with a new session password. `owner` = the
   // server's owner key (FLIM_OWNER_KEY) asks for the reserved slot 00 instead.
   | { t: "host"; user: UserInfo; password: string; owner?: string; notes?: NotesMode; ver?: string }
-  | { t: "join"; user: UserInfo; session: string; password: string; caps?: string[]; resume?: string; ver?: string } // session = slot id ("03")
+  | { t: "join"; user: UserInfo; session?: string; password?: string; invite?: string; caps?: string[]; resume?: string; ver?: string } // session = slot id ("03") or short invite code (S11)
   | { t: "snapshot"; flp: string } // leader seeds/updates the project blob
   | { t: "project_swap"; flp: string } // leader only; replaces the project
   | { t: "op"; op: Op }
@@ -121,6 +121,25 @@ export interface CoopMissingVstReport {
   plugins: string[];
 }
 
+export interface CoopStickyNote {
+  id: number;
+  fromId: string;
+  by: string;
+  color: string;
+  w: "pr" | "pl";
+  p: number;
+  x: number;
+  y: number;
+  text: string;
+  time: string;
+}
+
+export interface CoopInviteView {
+  code: string;
+  oneTime: boolean;
+  leftSec: number;
+}
+
 // ---- server -> client ----
 export type ServerMsg =
   // blob: this session's key for the sample store (header x-flim-key, see blobs.ts)
@@ -133,8 +152,9 @@ export type ServerMsg =
   | { t: "lock_released"; key: UnitKey }
   | { t: "project_swap"; flp: string; epoch: number } // members: show resync notice, reload
   | { t: "presence"; peers: PeerInfo[] }
-  | { t: "coop_state"; polls: CoopPollView[]; chat: CoopChatMessage[]; history: CoopHistoryItem[]; stamps: CoopStamp[]; claims: CoopClaim[]; missingVsts: CoopMissingVstReport[]; catchup: string; totalOps: number; startedAt: number }
-  | { t: "coop_fx"; kind: "ping" | "cursor_chat"; fromId: string; by: string; color: string; w?: "pr" | "pl"; p?: number; x?: number; y?: number; text?: string }
+  | { t: "role_change"; role: Role; resume?: string; by?: string } // S10 host handover
+  | { t: "coop_state"; polls: CoopPollView[]; chat: CoopChatMessage[]; history: CoopHistoryItem[]; stamps: CoopStamp[]; claims: CoopClaim[]; missingVsts: CoopMissingVstReport[]; notes: CoopStickyNote[]; invites: CoopInviteView[]; catchup: string; totalOps: number; startedAt: number }
+  | { t: "coop_fx"; kind: "ping" | "cursor_chat" | "follow"; fromId: string; by: string; color: string; w?: "pr" | "pl"; p?: number; x?: number; y?: number; bar?: number; text?: string }
   | { t: "coop_export"; format: "md"; filename: string; content: string }
   | { t: "pong"; ts: number }
   | { t: "leader_left" } // session is ending

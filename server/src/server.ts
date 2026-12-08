@@ -124,7 +124,7 @@ const httpServer = http.createServer((req, res) => {
   if (url === "/health" || url === "/") {
     res.writeHead(200, { "content-type": "text/plain" });
     res.end("flim-server ok\n");
-  } else if (req.method === "GET" && slotId(url.slice(1)) && url.length === 3) {
+  } else if (req.method === "GET" && ((slotId(url.slice(1)) && url.length === 3) || /^\/i\/[A-Za-z0-9-]{4,14}$/.test(url))) {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     res.end(LINK_PAGE);
   } else {
@@ -176,7 +176,8 @@ function handlePreSession(ws: WebSocket, conn: Conn, msg: ClientMsg): void {
   }
   const user = sanitizeUser(msg.user);
   const password = typeof msg.password === "string" ? msg.password : "";
-  if (!password || password.length > PW_MAX) {
+  const inviteCode = msg.t === "join" && typeof msg.invite === "string" ? msg.invite.trim() : "";
+  if (!inviteCode && (!password || password.length > PW_MAX)) {
     return refuse(ws, "bad_request", `The session password must be 1 to ${PW_MAX} characters.`);
   }
 
@@ -217,12 +218,30 @@ function handlePreSession(ws: WebSocket, conn: Conn, msg: ClientMsg): void {
     return;
   }
 
-  const slot = slotId(msg.session);
-  const session = slot ? sessions.get(slot) : undefined;
-  if (!slot || !session) return refuse(ws, "no_session", "That session isn't running (check the link).");
+  let slot: string | null = null;
+  let session: Session | undefined;
+  let viaInvite = false;
+  if (inviteCode) {
+    for (const [sCode, sObj] of sessions) {
+      if (sObj.consumeInvite(inviteCode)) {
+        slot = sCode;
+        session = sObj;
+        viaInvite = true;
+        break;
+      }
+    }
+    if (!slot || !session) {
+      addFail(conn.ip);
+      return refuse(ws, "bad_invite", "Convite invalido ou expirado.", 500);
+    }
+  } else {
+    slot = slotId(msg.session);
+    session = slot ? sessions.get(slot) : undefined;
+    if (!slot || !session) return refuse(ws, "no_session", "That session isn't running (check the link).");
+  }
   const cool = slot === OWNER_SLOT ? 0 : cooldownLeft(conn.ip);
   if (cool) return refuse(ws, "cooldown", `Cooldown: you can join again in ${mmss(cool)}.`, 0, cool);
-  if (!session.passwordOk(password)) {
+  if (!viaInvite && !session.passwordOk(password)) {
     addFail(conn.ip);
     console.log(`[${slot}] wrong password from ${user.name} (${conn.ip})`);
     return refuse(ws, "bad_password", "Wrong session password.", 1000);
@@ -240,8 +259,8 @@ function handlePreSession(ws: WebSocket, conn: Conn, msg: ClientMsg): void {
   conn.client = client;
   conn.session = session;
   session.touch();
-  session.add(client, typeof msg.resume === "string" ? msg.resume : undefined, clientVer);
-  console.log(`[${slot}] ${user.name} joined; peers=${session.size}`);
+  session.add(client, typeof msg.resume === "string" ? msg.resume : undefined, clientVer, viaInvite);
+  console.log(`[${slot}] ${user.name} joined${viaInvite ? " (invite)" : ""}; peers=${session.size}`);
 }
 
 function handleInSession(ws: WebSocket, client: Client, session: Session, msg: ClientMsg): void {

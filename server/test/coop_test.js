@@ -172,10 +172,81 @@ function client(name, color) {
   ok(m2State && m2State.claims.length === 0 && m2State.missingVsts.length === 0,
      "Disconnect auto-releases claims and clears stale missing VST reports");
 
-  // 12. Isolation
+  // 12. Phase 3 Step 4: Sticky Notes (note.add / note.del / MD export)
+  h.msgs.length = 0; m2.msgs.length = 0;
+  m2.send({ t: "coop", action: "note.add", data: { w: "pl", p: 0, x: 1536, y: 240, text: "subir riser antes do drop" } });
+  const stNote = await h.waitLast((x) => x.t === "coop_state" && x.notes && x.notes.length === 1);
+  ok(stNote && stNote.notes[0].text === "subir riser antes do drop" && stNote.notes[0].w === "pl" && stNote.notes[0].by === "Alex",
+     "Sticky Note synced to all peers with musical coordinates");
+  const noteId = stNote ? stNote.notes[0].id : 0;
+
+  h.msgs.length = 0;
+  h.send({ t: "coop", action: "export", data: { format: "md" } });
+  const mdWithNote = await h.waitLast((x) => x.t === "coop_export" && x.format === "md");
+  ok(mdWithNote && mdWithNote.content.includes("## Notas na Grade") && mdWithNote.content.includes("subir riser antes do drop"),
+     "Markdown export includes Sticky Notes section");
+
+  m2.msgs.length = 0;
+  h.send({ t: "coop", action: "note.del", data: { id: noteId } });
+  const stNoteDel = await m2.waitLast((x) => x.t === "coop_state" && x.notes && x.notes.length === 0);
+  ok(stNoteDel && stNoteDel.notes.length === 0, "Host can remove a Sticky Note");
+
+  // 13. U6 Follow / Bring all to me (fx.follow)
+  m2.msgs.length = 0;
+  h.send({ t: "coop", action: "fx.follow", data: { w: "pl", p: 0, x: 3072, y: 310, bar: 9 } });
+  const fxFollow = await m2.waitLast((x) => x.t === "coop_fx" && x.kind === "follow");
+  ok(fxFollow && fxFollow.by === "Leo" && fxFollow.w === "pl" && fxFollow.bar === 9 && fxFollow.x === 3072,
+     "U6: fx.follow broadcasts location + bar to peers");
+
+  // 14. S11 One-time short invite code (leader only, no password needed, consumed on use)
+  h.msgs.length = 0; m2.msgs.length = 0;
+  h.send({ t: "coop", action: "invite.create", data: { oneTime: true, ttlSec: 120 } });
+  const stInv = await h.waitLast((x) => x.t === "coop_state" && x.invites && x.invites.length === 1);
+  const invCode = stInv && stInv.invites[0] ? stInv.invites[0].code : "";
+  ok(invCode.length === 6 && stInv.invites[0].oneTime === true, "S11: host generated 6-char one-time invite code");
+
+  m2.msgs.length = 0;
+  m2.send({ t: "coop", action: "sync" });
+  const m2Sync = await m2.waitLast((x) => x.t === "coop_state");
+  ok(m2Sync && Array.isArray(m2Sync.invites) && m2Sync.invites.length === 0,
+     "S11: non-host members cannot see active invite codes");
+
+  const g1 = client("Guest1", "#AA66FF"); await g1.open;
+  g1.send({ t: "join", user: g1.user, invite: invCode, ver: "26.12.08" });
+  const g1w = await g1.waitLast((x) => x.t === "welcome");
+  ok(g1w && g1w.session === "01" && g1w.role === "member", "S11: guest joined via short invite without password");
+
+  // Second use of the same one-time code must fail with bad_invite
+  const g2 = client("Guest2", "#FF66AA"); await g2.open;
+  g2.send({ t: "join", user: g2.user, invite: invCode, ver: "26.12.08" });
+  const g2Err = await g2.waitLast((x) => x.t === "error");
+  ok(g2Err && g2Err.code === "bad_invite", "S11: one-time invite is consumed after first join");
+  g2.ws.close();
+
+  // 15. S10 Host handover + Kick
+  h.msgs.length = 0; m2.msgs.length = 0;
+  h.send({ t: "coop", action: "host.transfer", data: { targetId: m2.user.id } });
+  const m2Role = await m2.waitLast((x) => x.t === "role_change" && x.role === "leader");
+  const hRole = await h.waitLast((x) => x.t === "role_change" && x.role === "member");
+  ok(m2Role && typeof m2Role.resume === "string" && m2Role.resume.length > 10 && hRole && hRole.role === "member",
+     "S10: host.transfer promotes target to leader with resume token and demotes old host");
+
+  // Old host can no longer kick; new host (m2) can kick Guest1
+  h.msgs.length = 0;
+  h.send({ t: "coop", action: "peer.kick", data: { targetId: g1.user.id } });
+  const notLeaderErr = await h.waitLast((x) => x.t === "error" && x.code === "not_leader");
+  ok(Boolean(notLeaderErr), "S10: former host rejected on peer.kick after handover");
+
+  g1.msgs.length = 0; h.msgs.length = 0;
+  m2.send({ t: "coop", action: "peer.kick", data: { targetId: g1.user.id } });
+  const kickedErr = await g1.waitLast((x) => x.t === "error" && x.code === "kicked");
+  const presAfterKick = await h.waitLast((x) => x.t === "presence" && !x.peers.some((p) => p.id === g1.user.id));
+  ok(Boolean(kickedErr) && Boolean(presAfterKick), "S10: new host kicked Guest1 and room presence updated");
+
+  // 16. Isolation
   ok(h2.msgs.length === 0, "Session 02 received zero leaks from Session 01");
 
-  h.ws.close(); m2.ws.close(); h2.ws.close();
+  h.ws.close(); m2.ws.close(); g1.ws.close(); h2.ws.close();
   srv.kill();
   console.log(failed ? `${failed} FAILED` : "all coop tests passed");
   process.exit(failed ? 1 : 0);

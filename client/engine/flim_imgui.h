@@ -18,6 +18,8 @@ extern "C" {
 #define FLIM_ACT_CURSOR_CHAT     7
 #define FLIM_ACT_CLAIM_CUR       8
 #define FLIM_ACT_STAMP_MENU      9
+#define FLIM_ACT_STICKY_NOTE     10
+#define FLIM_ACT_FOLLOW_ME       11
 
 typedef struct {
     int pl;        // 0 = piano roll, 1 = playlist
@@ -30,6 +32,17 @@ typedef struct {
 } FlimStampDraw;
 
 typedef struct {
+    int id;
+    int pl;        // 0 = piano roll, 1 = playlist
+    int p;         // pattern or arrangement index
+    int x, y;      // song-space coordinates
+    COLORREF color;
+    char text[128];
+    char by[32];
+    char time[12];
+} FlimNoteDraw;
+
+typedef struct {
     int netState;           // 0=off, 1=connecting, 2=on
     int isLeader;
     int collapsed;          // 1 = 104x28 compact pill
@@ -40,6 +53,8 @@ typedef struct {
     const char *peersJson;  // latest welcome/presence JSON (includes peer colors)
     const char *myName;
     const char *myId;
+    const char *baseLinkUrl; // e.g. "https://flim.fly.dev" for short invite links (S11)
+    const char *followBanner; // U6 temporary follow notice
     COLORREF   *myColorRgb; // RGB chosen by local user (synced to all peers)
     // U9 Lag-aware nudge
     int *lagNudgeActive;
@@ -52,10 +67,12 @@ typedef struct {
     char *hkChat;
     char *hkStamp;
     char *hkClaim;
+    char *hkNote;
+    char *hkFollow;
     // Non-modal callbacks (safe during frame)
     void (*on_ws_send)(const char *json);
     void (*on_apply_profile)(const char *newNameUtf8, COLORREF newRgb);
-    void (*on_save_hotkeys)(char hud, char chat, char stamp, char claim);
+    void (*on_save_hotkeys)(char hud, char chat, char stamp, char claim, char note, char follow);
 } FlimImGuiCtx;
 
 int  flim_imgui_init(HWND hwnd, int w, int h);
@@ -67,6 +84,7 @@ void flim_imgui_on_coop_state(const char *json);
 void flim_imgui_on_coop_export(const char *json);
 void flim_imgui_reset_state(void);
 int  flim_imgui_get_stamps(FlimStampDraw *out, int maxOut);
+int  flim_imgui_get_notes(FlimNoteDraw *out, int maxOut);
 
 #ifdef __cplusplus
 }

@@ -673,12 +673,48 @@ static void url_root(NetUrl *u) {
     wcscpy_s(u->path, 512, L"/");
 }
 
-// A session link: server address + "/NN" (the slot, e.g. https://flim.fly.dev/03).
-static int parse_link(const char *in, NetUrl *u, char sess[4]) {
+// A session link: server address + "/NN" (slot) OR "/i/<CODE>" (short invite S11)
+// OR a bare short invite code like "A7K-9M2" (uses last saved server address).
+static int parse_invite_code(const wchar_t *p, char out[16]) {
+    int o = 0;
+    while (*p && o < 12) {
+        wchar_t c = *p++;
+        if (c == L'-' || c == L' ') continue;
+        if (c == L'/' && !*p) break;
+        if (c >= L'a' && c <= L'z') c = (wchar_t)(c - L'a' + L'A');
+        if ((c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9')) out[o++] = (char)c;
+        else return 0;
+    }
+    out[o] = 0;
+    return (o >= 4 && o <= 12) ? 1 : 0;
+}
+
+static int parse_link(const char *in, NetUrl *u, char sess[4], char invite[16]) {
     const wchar_t *p;
     int n = 0;
+    sess[0] = 0;
+    if (invite) invite[0] = 0;
+    // Bare short code (e.g. "A7K-9M2" or "A7K9M2") -> resolve server from saved join_link / host_url
+    if (invite && in && !strchr(in, '/') && !strchr(in, ':') && !strchr(in, '.')) {
+        wchar_t wcode[32] = L"";
+        MultiByteToWideChar(CP_UTF8, 0, in, -1, wcode, 32);
+        if (parse_invite_code(wcode, invite)) {
+            wchar_t savedW[512] = L"";
+            char savedA[512] = "";
+            flimcfg_get(L"join_link", savedW, 512);
+            if (!savedW[0]) flimcfg_get(L"host_url", savedW, 512);
+            if (!savedW[0]) wcscpy_s(savedW, 512, L"https://flim.fly.dev");
+            WideCharToMultiByte(CP_UTF8, 0, savedW, -1, savedA, sizeof(savedA), NULL, NULL);
+            if (parse_url(savedA, u)) { url_root(u); return 1; }
+            invite[0] = 0;
+        }
+    }
     if (!parse_url(in, u)) return 0;
     p = u->path[0] == L'/' ? u->path + 1 : u->path;
+    if (invite && (p[0] == L'i' || p[0] == L'I') && p[1] == L'/') {
+        if (parse_invite_code(p + 2, invite)) { url_root(u); return 1; }
+        return 0;
+    }
     while (p[n] >= L'0' && p[n] <= L'9') n++;
     if (n < 1 || n > 2 || (p[n] && !(p[n] == L'/' && !p[n + 1]))) return 0;
     sprintf_s(sess, 4, "%02d", _wtoi(p));
@@ -2751,16 +2787,20 @@ static void fx_trigger_ping(void);
 static void fx_open_cursor_chat(void);
 static void fx_open_stamp_picker(void);
 static void fx_toggle_claim(void);
+static void fx_open_sticky_note(void);
+static void fx_trigger_follow(void);
 static void on_coop_fx(const char *m);
 static void e6_check_flp_vsts(const unsigned char *d, size_t n);
 
 static void cb_imgui_ws_send(const char *json) { if (json && json[0]) ws_send(json); }
 
-static void cb_imgui_save_hotkeys(char hud, char chat, char stamp, char claim) {
-    if (hud   >= 'A' && hud   <= 'Z') g_hkHud   = hud;
-    if (chat  >= 'A' && chat  <= 'Z') g_hkChat  = chat;
-    if (stamp >= 'A' && stamp <= 'Z') g_hkStamp = stamp;
-    if (claim >= 'A' && claim <= 'Z') g_hkClaim = claim;
+static void cb_imgui_save_hotkeys(char hud, char chat, char stamp, char claim, char note, char follow) {
+    if (hud    >= 'A' && hud    <= 'Z') g_hkHud    = hud;
+    if (chat   >= 'A' && chat   <= 'Z') g_hkChat   = chat;
+    if (stamp  >= 'A' && stamp  <= 'Z') g_hkStamp  = stamp;
+    if (claim  >= 'A' && claim  <= 'Z') g_hkClaim  = claim;
+    if (note   >= 'A' && note   <= 'Z') g_hkNote   = note;
+    if (follow >= 'A' && follow <= 'Z') g_hkFollow = follow;
     hk_save_prefs();
 }
 
@@ -2790,11 +2830,19 @@ static void bar_render_imgui(HWND h) {
     char stUtf8[192] = "";
     char peersCopy[4096] = "";
     char vstCopy[512] = "";
+    char followCopy[160] = "";
+    char baseLink[320] = "";
+    ULONGLONG now64 = GetTickCount64();
     EnterCriticalSection(&g_netTextLock);
     WideCharToMultiByte(CP_UTF8, 0, g_netText, -1, stUtf8, sizeof(stUtf8), NULL, NULL);
     strncpy_s(peersCopy, sizeof(peersCopy), g_peersJson, _TRUNCATE);
     strncpy_s(vstCopy, sizeof(vstCopy), g_localMissingVsts, _TRUNCATE);
+    if (g_followBanner[0] && now64 < g_followBannerUntil)
+        strncpy_s(followCopy, sizeof(followCopy), g_followBanner, _TRUNCATE);
+    else g_followBanner[0] = 0;
     LeaveCriticalSection(&g_netTextLock);
+    if (g_lhostPublicUrl[0]) strncpy_s(baseLink, sizeof(baseLink), g_lhostPublicUrl, _TRUNCATE);
+    else if (g_netUrl.shown[0]) sprintf_s(baseLink, sizeof(baseLink), "%s://%s", g_netUrl.secure ? "https" : "ws", g_netUrl.shown);
 
     FlimImGuiCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -2808,6 +2856,8 @@ static void bar_render_imgui(HWND h) {
     ctx.peersJson = peersCopy;
     ctx.myName = g_myName;
     ctx.myId = g_myId;
+    ctx.baseLinkUrl = baseLink;
+    ctx.followBanner = followCopy;
     ctx.myColorRgb = &g_myColorRgb;
     ctx.lagNudgeActive = &g_lagNudgeActive;
     ctx.lagNudgeDismissed = &g_lagNudgeDismissed;
@@ -2817,6 +2867,8 @@ static void bar_render_imgui(HWND h) {
     ctx.hkChat = &g_hkChat;
     ctx.hkStamp = &g_hkStamp;
     ctx.hkClaim = &g_hkClaim;
+    ctx.hkNote = &g_hkNote;
+    ctx.hkFollow = &g_hkFollow;
     ctx.on_ws_send = cb_imgui_ws_send;
     ctx.on_apply_profile = cb_imgui_apply_profile;
     ctx.on_save_hotkeys = cb_imgui_save_hotkeys;
@@ -3103,27 +3155,29 @@ static INT_PTR CALLBACK connect_proc(HWND dlg, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_COMMAND && LOWORD(wp) == IDOK) {
         wchar_t w[512];
         NetUrl u;
-        char sess[4];
+        char sess[4], invite[16];
         int remember = IsDlgButtonChecked(dlg, IDC_REMEMBER) == BST_CHECKED;
         dlg_text8(dlg, IDC_URL, g_dlgUrl, sizeof(g_dlgUrl));
-        if (!parse_link(g_dlgUrl, &u, sess)) {
-            MessageBoxW(dlg, L"That doesn't look like a session link.\n\n"
-                        L"It's the server with the session number, as the host got it, e.g.\n"
-                        L"  https://flim.fly.dev/03", L"flim", MB_OK | MB_ICONWARNING);
+        if (!parse_link(g_dlgUrl, &u, sess, invite)) {
+            MessageBoxW(dlg, L"That doesn't look like a session link or short invite.\n\n"
+                        L"Use the session link (e.g. https://flim.fly.dev/03), an invite link (/i/ABC123), or a 6-char invite code (ABC-123).",
+                        L"flim", MB_OK | MB_ICONWARNING);
             SetFocus(GetDlgItem(dlg, IDC_URL));
             return TRUE;
         }
-        if (!GetWindowTextLengthW(GetDlgItem(dlg, IDC_PASSWORD))) {
-            MessageBoxW(dlg, L"Enter the session password (the host has it).", L"flim", MB_OK | MB_ICONWARNING);
+        if (!invite[0] && !GetWindowTextLengthW(GetDlgItem(dlg, IDC_PASSWORD))) {
+            MessageBoxW(dlg, L"Enter the session password (or use a one-time invite link/code).", L"flim", MB_OK | MB_ICONWARNING);
             SetFocus(GetDlgItem(dlg, IDC_PASSWORD));
             return TRUE;
         }
         if (!dlg_take_name(dlg)) return TRUE;
         dlg_text8(dlg, IDC_PASSWORD, g_dlgPw, sizeof(g_dlgPw));
         GetDlgItemTextW(dlg, IDC_URL, w, 512);
-        flimcfg_set(L"join_link", w);
-        flimcfg_set(L"remember_pw", remember ? L"1" : L"0");
-        flimcfg_set_secret(L"join_pw", remember ? g_dlgPw : NULL);
+        if (!invite[0]) {
+            flimcfg_set(L"join_link", w);
+            flimcfg_set(L"remember_pw", remember ? L"1" : L"0");
+            flimcfg_set_secret(L"join_pw", remember ? g_dlgPw : NULL);
+        }
         EndDialog(dlg, IDOK);
         return TRUE;
     }
@@ -3547,6 +3601,10 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             fx_toggle_claim();
         } else if (act == FLIM_ACT_STAMP_MENU) {
             fx_open_stamp_picker();
+        } else if (act == FLIM_ACT_STICKY_NOTE) {
+            fx_open_sticky_note();
+        } else if (act == FLIM_ACT_FOLLOW_ME) {
+            fx_trigger_follow();
         }
         InvalidateRect(h, NULL, FALSE);
         return 0;
@@ -3596,15 +3654,17 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if (wp == CUR_TIMER) {
             if (g_netState == NET_ON) { cursor_update(); glow_update(); fx_update(); }
             {   // 60Hz hotkey polling (responsive, zero conflict with FL Studio)
-                static int prevHud = 0, prevPing = 0, prevChat = 0, prevStamp = 0, prevClaim = 0;
+                static int prevHud = 0, prevPing = 0, prevChat = 0, prevStamp = 0, prevClaim = 0, prevNote = 0, prevFollow = 0;
                 int ctrlAlt = (GetAsyncKeyState(VK_CONTROL) < 0) && (GetAsyncKeyState(VK_MENU) < 0);
                 HWND fg = GetForegroundWindow();
                 int flActive = (fg == g_mainForm || fg == h);
-                int dHud   = ctrlAlt && (GetAsyncKeyState((int)(unsigned char)g_hkHud)   < 0);
-                int dPing  = ctrlAlt && (GetAsyncKeyState(VK_LBUTTON) < 0);
-                int dChat  = ctrlAlt && (GetAsyncKeyState((int)(unsigned char)g_hkChat)  < 0);
-                int dStamp = ctrlAlt && (GetAsyncKeyState((int)(unsigned char)g_hkStamp) < 0);
-                int dClaim = ctrlAlt && (GetAsyncKeyState((int)(unsigned char)g_hkClaim) < 0);
+                int dHud    = ctrlAlt && (GetAsyncKeyState((int)(unsigned char)g_hkHud)    < 0);
+                int dPing   = ctrlAlt && (GetAsyncKeyState(VK_LBUTTON) < 0);
+                int dChat   = ctrlAlt && (GetAsyncKeyState((int)(unsigned char)g_hkChat)   < 0);
+                int dStamp  = ctrlAlt && (GetAsyncKeyState((int)(unsigned char)g_hkStamp)  < 0);
+                int dClaim  = ctrlAlt && (GetAsyncKeyState((int)(unsigned char)g_hkClaim)  < 0);
+                int dNote   = ctrlAlt && (GetAsyncKeyState((int)(unsigned char)g_hkNote)   < 0);
+                int dFollow = ctrlAlt && (GetAsyncKeyState((int)(unsigned char)g_hkFollow) < 0);
                 if (flActive) {
                     if (dHud && !prevHud) {
                         if (g_hudCollapsed) g_hudCollapsed = 0;
@@ -3612,13 +3672,16 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                         bar_layout(); InvalidateRect(h, NULL, FALSE);
                     }
                     if (g_netState == NET_ON) {
-                        if (dPing  && !prevPing)  fx_trigger_ping();
-                        if (dChat  && !prevChat)  fx_open_cursor_chat();
-                        if (dStamp && !prevStamp) fx_open_stamp_picker();
-                        if (dClaim && !prevClaim) fx_toggle_claim();
+                        if (dPing   && !prevPing)   fx_trigger_ping();
+                        if (dChat   && !prevChat)   fx_open_cursor_chat();
+                        if (dStamp  && !prevStamp)  fx_open_stamp_picker();
+                        if (dClaim  && !prevClaim)  fx_toggle_claim();
+                        if (dNote   && !prevNote)   fx_open_sticky_note();
+                        if (dFollow && !prevFollow) fx_trigger_follow();
                     }
                 }
-                prevHud = dHud; prevPing = dPing; prevChat = dChat; prevStamp = dStamp; prevClaim = dClaim;
+                prevHud = dHud; prevPing = dPing; prevChat = dChat; prevStamp = dStamp;
+                prevClaim = dClaim; prevNote = dNote; prevFollow = dFollow;
             }
             if (g_imguiReady && IsWindowVisible(h) && !g_hudDragging) {
                 POINT pt; RECT wr;
@@ -5491,6 +5554,8 @@ static void glow_update(void) {
 
 typedef struct {
     int pl, ctx, x, y;
+    int follow;
+    DWORD dur;
     COLORREF c;
     DWORD at;
     char by[32];
@@ -5518,6 +5583,8 @@ static HWND         g_qchatWnd = NULL, g_qchatEdit = NULL;
 static WNDPROC      g_qchatOrigEditProc = NULL;
 static HFONT        g_qchatFont = NULL;
 static HBRUSH       g_qchatBgBrush = NULL;
+static int          g_qchatMode = 0; // 0 = Cursor Chat, 1 = Sticky Note
+static int          g_notePl = 0, g_noteCtx = 0, g_noteX = 0, g_noteY = 0;
 
 static HWND         g_stampWnd = NULL;
 static int          g_stampPl = 0, g_stampCtx = 0, g_stampX = 0, g_stampY = 0;
@@ -5553,21 +5620,27 @@ static COLORREF fx_parse_hex(const char *hex, COLORREF fallback) {
     return RGB((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
 }
 
-static void fx_add_ping(int pl, int ctx, int x, int y, const char *by, COLORREF c) {
+static void fx_add_ping_ex(int pl, int ctx, int x, int y, const char *by, COLORREF c, int follow, DWORD dur) {
     DWORD now = GetTickCount();
     int i, k = -1;
     EnterCriticalSection(&g_netTextLock);
-    for (i = 0; i < g_nFxPings; i++) if (now - g_fxPings[i].at >= FX_PING_MS) { k = i; break; }
+    for (i = 0; i < g_nFxPings; i++) if (now - g_fxPings[i].at >= g_fxPings[i].dur) { k = i; break; }
     if (k < 0 && g_nFxPings < FX_PING_MAX) k = g_nFxPings++;
     if (k < 0) k = 0;
     g_fxPings[k].pl = pl;
     g_fxPings[k].ctx = ctx;
     g_fxPings[k].x = x;
     g_fxPings[k].y = y;
+    g_fxPings[k].follow = follow;
+    g_fxPings[k].dur = dur ? dur : FX_PING_MS;
     g_fxPings[k].c = c;
     g_fxPings[k].at = now;
     strncpy_s(g_fxPings[k].by, sizeof(g_fxPings[k].by), by && by[0] ? by : "?", _TRUNCATE);
     LeaveCriticalSection(&g_netTextLock);
+}
+
+static void fx_add_ping(int pl, int ctx, int x, int y, const char *by, COLORREF c) {
+    fx_add_ping_ex(pl, ctx, x, y, by, c, 0, FX_PING_MS);
 }
 
 static void fx_set_cursor_chat(const char *id, const char *by, COLORREF c, const char *text) {
@@ -5607,6 +5680,26 @@ static void on_coop_fx(const char *m) {
         if (fx_jstr(m, "text", txt, sizeof(txt)) && txt[0]) {
             fx_set_cursor_chat(fromId[0] ? fromId : by, by, clr, txt);
         }
+    } else if (strcmp(kind, "follow") == 0) {
+        int p = 0, x = 0, y = 0, bar = 1;
+        if (fx_jstr(m, "w", w, sizeof(w)) && int_after(m, NULL, "\"p\":", &p) &&
+            int_after(m, NULL, "\"x\":", &x) && int_after(m, NULL, "\"y\":", &y)) {
+            int pl = (w[0] == 'p' && w[1] == 'l') ? 1 : 0;
+            EdGeom g;
+            char banner[160];
+            int_after(m, NULL, "\"bar\":", &bar);
+            if (bar < 1) bar = (x >= 0 ? (x / 384) + 1 : 1);
+            fx_add_ping_ex(pl, p, x, y, by, clr, 1, 5000);
+            if (pl) sprintf_s(banner, sizeof(banner), "%s chamou voce -> Playlist c.%d", by, bar);
+            else sprintf_s(banner, sizeof(banner), "%s chamou voce -> Pattern %d (c.%d)", by, p, bar);
+            EnterCriticalSection(&g_netTextLock);
+            strncpy_s(g_followBanner, sizeof(g_followBanner), banner, _TRUNCATE);
+            g_followBannerUntil = GetTickCount64() + 8000;
+            LeaveCriticalSection(&g_netTextLock);
+            fl_hint(banner);
+            if (ed_geom(pl, &g) && g.h && IsWindow(g.h)) BringWindowToTop(g.h);
+            if (g_netBar) PostMessageW(g_netBar, WM_FLIM_STATUS, 0, 0);
+        }
     }
 }
 
@@ -5616,6 +5709,8 @@ static void fx_reset(void) {
     g_nFxCChats = 0;
     g_localMissingVsts[0] = 0;
     g_vstBannerDismissed = 0;
+    g_followBanner[0] = 0;
+    g_followBannerUntil = 0;
     LeaveCriticalSection(&g_netTextLock);
 }
 
@@ -5683,19 +5778,57 @@ static void fx_toggle_claim(void) {
     fl_hint(lbl);
 }
 
-// ---- Quick Cursor Chat Popup (Ctrl+Alt+T) ----
+static void fx_trigger_follow(void) {
+    POINT pt;
+    int pl, ctx = 0, x = 0, y = 0, bar = 1, ok = 0;
+    char msg[256];
+    if (g_netState != NET_ON) return;
+    if (GetCursorPos(&pt)) {
+        for (pl = 0; pl < 2 && !ok; pl++) {
+            if (cur_from_screen(pl, pt, &ctx, &x, &y)) {
+                bar = x >= 0 ? (x / 384) + 1 : 1;
+                ok = 1;
+                break;
+            }
+        }
+    }
+    if (!ok) {
+        int pat = cur_pat();
+        if (pat >= 1) { pl = 0; ctx = pat; x = 0; y = 6000; bar = 1; ok = 1; }
+    }
+    if (!ok) {
+        fl_hint("Aponte na Playlist/Piano Roll ou abra um Pattern para chamar todos");
+        return;
+    }
+    fx_add_ping_ex(pl, ctx, x, y, g_myName, g_myColorRgb, 1, 5000);
+    sprintf_s(msg, sizeof(msg),
+              "{\"t\":\"coop\",\"action\":\"fx.follow\",\"data\":{\"w\":\"%s\",\"p\":%d,\"x\":%d,\"y\":%d,\"bar\":%d}}",
+              pl ? "pl" : "pr", ctx, x, y, bar);
+    ws_send(msg);
+    fl_hint(pl ? "Chamando todos para sua posicao na Playlist..." : "Chamando todos para seu Pattern...");
+}
+
+// ---- Quick Input Popup: Cursor Chat (Ctrl+Alt+T) & Sticky Note (Ctrl+Alt+N) ----
 static void qchat_submit(void) {
-    wchar_t wbuf[96];
-    char u8[160], esc[320], msg[448];
+    wchar_t wbuf[128];
+    char u8[220], esc[440], msg[600];
     if (!g_qchatEdit) return;
-    GetWindowTextW(g_qchatEdit, wbuf, 96);
+    GetWindowTextW(g_qchatEdit, wbuf, 128);
     WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, u8, sizeof(u8), NULL, NULL);
     if (u8[0] && g_netState == NET_ON) {
-        fx_set_cursor_chat("__self__", g_myName, g_myColorRgb, u8);
         json_esc(u8, esc, sizeof(esc));
-        sprintf_s(msg, sizeof(msg),
-                  "{\"t\":\"coop\",\"action\":\"fx.cursor_chat\",\"data\":{\"text\":\"%s\"}}", esc);
-        ws_send(msg);
+        if (g_qchatMode == 1) {
+            sprintf_s(msg, sizeof(msg),
+                      "{\"t\":\"coop\",\"action\":\"note.add\",\"data\":{\"w\":\"%s\",\"p\":%d,\"x\":%d,\"y\":%d,\"text\":\"%s\"}}",
+                      g_notePl ? "pl" : "pr", g_noteCtx, g_noteX, g_noteY, esc);
+            ws_send(msg);
+            fl_hint("Sticky Note fixada na grade!");
+        } else {
+            fx_set_cursor_chat("__self__", g_myName, g_myColorRgb, u8);
+            sprintf_s(msg, sizeof(msg),
+                      "{\"t\":\"coop\",\"action\":\"fx.cursor_chat\",\"data\":{\"text\":\"%s\"}}", esc);
+            ws_send(msg);
+        }
     }
     if (g_qchatWnd) { DestroyWindow(g_qchatWnd); g_qchatWnd = NULL; }
     if (g_mainForm) SetForegroundWindow(g_mainForm);
@@ -5747,11 +5880,12 @@ static LRESULT CALLBACK qchat_wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, m, wp, lp);
 }
 
-static void fx_open_cursor_chat(void) {
+static void fx_open_quick_input(int mode, const wchar_t *cue, int limit) {
     static int reg = 0;
     POINT pt;
-    int x, y, w = 292, h = 34;
+    int x, y, w = 310, h = 34;
     if (g_netState != NET_ON || !g_mainForm) return;
+    g_qchatMode = mode;
     if (g_qchatWnd) { DestroyWindow(g_qchatWnd); g_qchatWnd = NULL; }
     if (!reg) {
         WNDCLASSW wc; memset(&wc, 0, sizeof(wc));
@@ -5773,11 +5907,33 @@ static void fx_open_cursor_chat(void) {
     g_qchatEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
                                   6, 7, w - 12, 20, g_qchatWnd, (HMENU)1, g_hinst, NULL);
     SendMessageW(g_qchatEdit, WM_SETFONT, (WPARAM)g_qchatFont, TRUE);
-    SendMessageW(g_qchatEdit, EM_LIMITTEXT, 80, 0);
-    SendMessageW(g_qchatEdit, EM_SETCUEBANNER, TRUE, (LPARAM)L"Cursor Chat (Enter envia, Esc sai)");
+    SendMessageW(g_qchatEdit, EM_LIMITTEXT, limit, 0);
+    SendMessageW(g_qchatEdit, EM_SETCUEBANNER, TRUE, (LPARAM)cue);
     g_qchatOrigEditProc = (WNDPROC)SetWindowLongPtrW(g_qchatEdit, GWLP_WNDPROC, (LONG_PTR)qchat_edit_proc);
     SetForegroundWindow(g_qchatWnd);
     SetFocus(g_qchatEdit);
+}
+
+static void fx_open_cursor_chat(void) {
+    fx_open_quick_input(0, L"Cursor Chat (Enter envia, Esc sai)", 80);
+}
+
+static void fx_open_sticky_note(void) {
+    POINT pt;
+    int pl, ctx = 0, x = 0, y = 0, ok = 0;
+    if (g_netState != NET_ON || !g_mainForm) return;
+    GetCursorPos(&pt);
+    for (pl = 0; pl < 2 && !ok; pl++) {
+        if (cur_from_screen(pl, pt, &ctx, &x, &y)) {
+            g_notePl = pl; g_noteCtx = ctx; g_noteX = x; g_noteY = y;
+            ok = 1;
+        }
+    }
+    if (!ok) {
+        fl_hint("Posicione o mouse na Playlist ou Piano Roll para fixar uma Sticky Note");
+        return;
+    }
+    fx_open_quick_input(1, L"Sticky Note na grade (Enter fixa, Esc sai)", 120);
 }
 
 // ---- Reaction Stamp Picker Popup (Ctrl+Alt+R, U5) ----
@@ -5932,13 +6088,13 @@ static LRESULT CALLBACK fx_wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         FillRect(mem, &rc, keyBr);
         DeleteObject(keyBr);
 
-        // 1. Visual Pings
+        // 1. Visual Pings & U6 Follow beacons
         EnterCriticalSection(&g_netTextLock);
         for (i = 0; i < g_nFxPings; i++) {
             FxPing *pg = &g_fxPings[i];
             DWORD dt = now - pg->at;
             int sx, sy;
-            if (pg->pl != pl || pg->ctx != ctx || dt >= FX_PING_MS) continue;
+            if (pg->pl != pl || pg->ctx != ctx || dt >= pg->dur) continue;
             sx = (int)(pg->x / g.tpp) - g.hs;
             if (!pl) sy = (int)(((double)g.topkey - pg->y / 100.0) * g.keyh) - g.vs;
             else {
@@ -5946,9 +6102,19 @@ static LRESULT CALLBACK fx_wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 if (t < 1 || t > PL_TRK_MAX || !trk_rows(g.arr, t, &top, &hh)) continue;
                 sy = top - g.vs + hh * (pg->y % 100) / 100;
             }
+            if (pg->follow && (sx < 10 || sx > W - 10)) {
+                int edgeX = sx < 10 ? 74 : (W - 74);
+                int edgeY = sy < 28 ? 28 : (sy > H - 14 ? H - 14 : sy);
+                char lbl[64];
+                wchar_t wlbl[64];
+                sprintf_s(lbl, sizeof(lbl), sx < 10 ? "<- [SIGA] %s" : "[SIGA] %s ->", pg->by);
+                MultiByteToWideChar(CP_UTF8, 0, lbl, -1, wlbl, 64);
+                fx_draw_pill(mem, font, edgeX, edgeY, wlbl, pg->c, pg->c);
+                continue;
+            }
             if (sx < -40 || sy < -40 || sx > W + 40 || sy > H + 40) continue;
             {
-                double frac = (double)dt / (double)FX_PING_MS;
+                double frac = (double)dt / (double)pg->dur;
                 double pulse = (double)(dt % 850) / 850.0;
                 int r1 = 8 + (int)(pulse * 34.0);
                 int r2 = 4 + (int)(((double)((dt + 425) % 850) / 850.0) * 28.0);
@@ -5965,14 +6131,48 @@ static LRESULT CALLBACK fx_wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 SelectObject(mem, op); SelectObject(mem, ob);
                 DeleteObject(pen); DeleteObject(dotBr);
 
-                wchar_t wlbl[48];
-                char lbl[48];
-                sprintf_s(lbl, sizeof(lbl), "[!] %s", pg->by);
-                MultiByteToWideChar(CP_UTF8, 0, lbl, -1, wlbl, 48);
+                wchar_t wlbl[64];
+                char lbl[64];
+                sprintf_s(lbl, sizeof(lbl), pg->follow ? "[SIGA] %s" : "[!] %s", pg->by);
+                MultiByteToWideChar(CP_UTF8, 0, lbl, -1, wlbl, 64);
                 fx_draw_pill(mem, font, sx, sy - 16, wlbl, pg->c, pg->c);
             }
         }
         LeaveCriticalSection(&g_netTextLock);
+
+        // 1b. Sticky Notes anchored on grid (Ctrl+Alt+N)
+        {
+            FlimNoteDraw notes[32];
+            int nNotes = flim_imgui_get_notes(notes, 32);
+            for (i = 0; i < nNotes; i++) {
+                FlimNoteDraw *nt = &notes[i];
+                int sx, sy;
+                if (nt->pl != pl || nt->p != ctx) continue;
+                sx = (int)(nt->x / g.tpp) - g.hs;
+                if (!pl) sy = (int)(((double)g.topkey - nt->y / 100.0) * g.keyh) - g.vs;
+                else {
+                    int t = nt->y / 100, top, hh;
+                    if (t < 1 || t > PL_TRK_MAX || !trk_rows(g.arr, t, &top, &hh)) continue;
+                    sy = top - g.vs + hh * (nt->y % 100) / 100;
+                }
+                if (sx < -120 || sy < -30 || sx > W + 120 || sy > H + 30) continue;
+                {
+                    HPEN pen = CreatePen(PS_SOLID, 2, nt->color);
+                    HBRUSH dotBr = CreateSolidBrush(nt->color);
+                    HGDIOBJ op = SelectObject(mem, pen), ob = SelectObject(mem, dotBr);
+                    MoveToEx(mem, sx, sy, NULL); LineTo(mem, sx, sy - 12);
+                    Ellipse(mem, sx - 3, sy - 3, sx + 4, sy + 4);
+                    SelectObject(mem, op); SelectObject(mem, ob);
+                    DeleteObject(pen); DeleteObject(dotBr);
+
+                    char lbl[180];
+                    wchar_t wlbl[180];
+                    sprintf_s(lbl, sizeof(lbl), "[NOTA] %s (%s)", nt->text, nt->by);
+                    MultiByteToWideChar(CP_UTF8, 0, lbl, -1, wlbl, 180);
+                    fx_draw_pill(mem, font, sx, sy - 12, wlbl, nt->color, RGB(0xF5, 0xF5, 0xF5));
+                }
+            }
+        }
 
         // 2. U5 Reaction Stamps (30s TTL synced from server)
         nStamps = flim_imgui_get_stamps(stamps, 24);
@@ -6088,7 +6288,7 @@ static void fx_paint_ed(int pl, DWORD now) {
 
     EnterCriticalSection(&g_netTextLock);
     for (i = 0; i < g_nFxPings && !any; i++)
-        if (g_fxPings[i].pl == pl && g_fxPings[i].ctx == ctx && now - g_fxPings[i].at < FX_PING_MS) any = 1;
+        if (g_fxPings[i].pl == pl && g_fxPings[i].ctx == ctx && now - g_fxPings[i].at < g_fxPings[i].dur) any = 1;
     for (i = 0; i < g_nFxCChats && !any; i++)
         if (now - g_fxCChats[i].at < FX_CCHAT_MS) any = 1;
     LeaveCriticalSection(&g_netTextLock);
@@ -6096,6 +6296,11 @@ static void fx_paint_ed(int pl, DWORD now) {
     if (!any) {
         nStamps = flim_imgui_get_stamps(stamps, 24);
         for (i = 0; i < nStamps; i++) if (stamps[i].pl == pl && stamps[i].p == ctx) { any = 1; break; }
+    }
+    if (!any) {
+        FlimNoteDraw notes[32];
+        int nNotes = flim_imgui_get_notes(notes, 32);
+        for (i = 0; i < nNotes; i++) if (notes[i].pl == pl && notes[i].p == ctx) { any = 1; break; }
     }
 
     if (!any || !ed_geom(pl, &g) || g_netState != NET_ON || !g_mainForm || IsIconic(g_mainForm)) {
@@ -7183,6 +7388,8 @@ static const struct { const char *code, *status, *alert; } k_netErrors[] = {
       "It resets at midnight UTC.\n\nTry again tomorrow." },
     { "too_many_connections", "Too many connections", "Too many flim connections from your network right now." },
     { "bad_request", "Bad session password", "The session password must be 1 to 128 characters." },
+    { "bad_invite", "Convite invalido ou expirado", "Esse convite curto ja foi usado, expirou ou nao existe." },
+    { "kicked", "Removido da sessao", "Voce foi removido da sessao pelo host." },
     { "idle", "Session closed: 5 minutes idle",
       "The session was closed after 5 minutes without activity.\n\nHost again to start a new one." },
 };
@@ -7379,6 +7586,23 @@ static void handle_msg(const char *m) {
         InterlockedExchange(&g_focusResend, 1);           // a newcomer: tell them where we are
         logmsg("server: %.300s", m);
         net_show_connected(m);
+    } else if (strstr(m, "\"t\":\"role_change\"")) {
+        int newLeader = strstr(m, "\"role\":\"leader\"") != NULL;
+        InterlockedExchange(&g_isLeader, newLeader ? 1 : 0);
+        if (newLeader) {
+            const char *rt = strstr(m, "\"resume\":\"");
+            if (rt) {
+                int ri = 0; rt += 10;
+                while (rt[ri] && rt[ri] != '"' && ri < (int)sizeof(g_resumeToken) - 1) { g_resumeToken[ri] = rt[ri]; ri++; }
+                g_resumeToken[ri] = 0;
+            }
+            fl_hint("Voce agora e o HOST da sessao!");
+        } else {
+            g_resumeToken[0] = 0;
+            fl_hint("Host transferido para outro participante.");
+        }
+        net_show_connected(g_peersJson);
+        if (g_netBar) PostMessageW(g_netBar, WM_FLIM_STATUS, 0, 0);
     } else if (strstr(m, "\"t\":\"coop_state\"")) {
         flim_imgui_on_coop_state(m);
         if (g_netBar) PostMessageW(g_netBar, WM_FLIM_STATUS, 0, 0);
@@ -8744,11 +8968,11 @@ static DWORD WINAPI netThread(LPVOID p) {
     NetReq *r = (NetReq *)p;
     NetUrl u;
     NetConn c;
-    char err[200], name[2 * sizeof(g_myName)], pw[600], own[600], hello[2048], sess[4] = "";
+    char err[200], name[2 * sizeof(g_myName)], pw[600], own[600], hello[2048], sess[4] = "", invite[16] = "";
     unsigned char *buf = NULL;
     DWORD cap = 0, len = 0;
 
-    if (r->host ? !parse_url(r->url, &u) : !parse_link(r->url, &u, sess)) {
+    if (r->host ? !parse_url(r->url, &u) : !parse_link(r->url, &u, sess, invite)) {
         net_status(NET_ERR, r->host ? "Bad server address" : "Bad session link");
         goto done;
     }
@@ -8777,6 +9001,7 @@ static DWORD WINAPI netThread(LPVOID p) {
     LeaveCriticalSection(&g_sendLock);
     samples_connected(&u);
     if (r->host) net_status(NET_CONNECTING, "Hosting on %s...", u.shown);
+    else if (invite[0]) net_status(NET_CONNECTING, "Joining %s (invite %s)...", u.shown, invite);
     else net_status(NET_CONNECTING, "Joining %s/%s...", u.shown, sess);
 
     json_esc(g_myName, name, sizeof(name));
@@ -8788,6 +9013,11 @@ static DWORD WINAPI netThread(LPVOID p) {
             pw, own[0] ? ",\"owner\":\"" : "", own, own[0] ? "\"" : "", g_hostMerge ? "merge" : "lock", FLIM_VERSION, g_myId, name, g_myColorHex);
         SecureZeroMemory(own, sizeof(own));
         logmsg("hosting on %s%s as %s (%s)", u.shown, r->owner[0] ? " (owner: session 00)" : "", g_myName, g_myId);
+    } else if (invite[0]) {
+        sprintf_s(hello, sizeof(hello),
+            "{\"t\":\"join\",\"invite\":\"%s\",\"ver\":\"%s\",\"caps\":[\"notes.merge\"],\"user\":{\"id\":\"%s\",\"name\":\"%s\",\"color\":\"%s\"}}",
+            invite, FLIM_VERSION, g_myId, name, g_myColorHex);
+        logmsg("joining via short invite on %s as %s (%s)", u.shown, g_myName, g_myId);
     } else {
         sprintf_s(hello, sizeof(hello),
             "{\"t\":\"join\",\"session\":\"%s\",\"password\":\"%s\",\"ver\":\"%s\",\"caps\":[\"notes.merge\"]%s%s%s,\"user\":{\"id\":\"%s\",\"name\":\"%s\",\"color\":\"%s\"}}",

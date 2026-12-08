@@ -100,6 +100,26 @@ struct OvMissingVst {
     std::vector<std::string> plugins;
 };
 
+struct OvStickyNote {
+    int id = 0;
+    std::string fromId;
+    std::string by;
+    std::string color;
+    std::string w;
+    int p = 0;
+    int x = 0;
+    int y = 0;
+    std::string text;
+    std::string time;
+};
+
+struct OvInvite {
+    std::string code;
+    bool oneTime = true;
+    int leftSec = 0;
+    ULONGLONG receivedAt = 0;
+};
+
 struct OvState {
     std::vector<OvPoll>        polls;
     std::vector<OvChatMsg>     chat;
@@ -107,6 +127,8 @@ struct OvState {
     std::vector<OvStamp>       stamps;
     std::vector<OvClaim>       claims;
     std::vector<OvMissingVst>  missingVsts;
+    std::vector<OvStickyNote>  notes;
+    std::vector<OvInvite>      invites;
     std::string catchup;
     int totalOps = 0;
     std::string notice;
@@ -134,10 +156,12 @@ static float g_profCol[3]       = { 0.24f, 0.78f, 1.0f };
 static std::string g_profSavedMsg;
 static ULONGLONG   g_profSavedUntil = 0;
 
-// Hotkey remapping capture in ATALHOS tab (-1 = none, 0=HUD, 1=Chat, 2=Stamp, 3=Claim)
+// Hotkey remapping capture in ATALHOS tab (-1 = none, 0=HUD, 1=Chat, 2=Stamp, 3=Claim, 4=Note, 5=Follow)
 static int         g_hkCapturing    = -1;
 static std::string g_hkSavedMsg;
 static ULONGLONG   g_hkSavedUntil   = 0;
+static std::string g_invCopiedMsg;
+static ULONGLONG   g_invCopiedUntil = 0;
 
 // ---------------- Color helpers ----------------
 static COLORREF parse_hex_colorref(const std::string &hex, COLORREF fallback) {
@@ -489,6 +513,26 @@ extern "C" int flim_imgui_get_stamps(FlimStampDraw *out, int maxOut) {
     return n;
 }
 
+extern "C" int flim_imgui_get_notes(FlimNoteDraw *out, int maxOut) {
+    if (!out || maxOut <= 0) return 0;
+    std::lock_guard<std::mutex> lk(g_ovMtx);
+    int n = 0;
+    for (const auto &nt : g_ov.notes) {
+        if (n >= maxOut) break;
+        FlimNoteDraw &d = out[n++];
+        d.id = nt.id;
+        d.pl = (nt.w == "pl") ? 1 : 0;
+        d.p = nt.p;
+        d.x = nt.x;
+        d.y = nt.y;
+        d.color = parse_hex_colorref(nt.color, RGB(0xF5, 0xD7, 0x6E));
+        strncpy_s(d.text, sizeof(d.text), nt.text.c_str(), _TRUNCATE);
+        strncpy_s(d.by, sizeof(d.by), nt.by.c_str(), _TRUNCATE);
+        strncpy_s(d.time, sizeof(d.time), nt.time.c_str(), _TRUNCATE);
+    }
+    return n;
+}
+
 // ---------------- Parse server coop_state JSON ----------------
 extern "C" void flim_imgui_on_coop_state(const char *json) {
     if (!json) return;
@@ -705,6 +749,59 @@ extern "C" void flim_imgui_on_coop_state(const char *json) {
                 } else skip_jval(p);
                 skip_ws(p); if (*p == ',') p++;
             }
+        } else if (key == "notes" && *p == '[') {
+            p++;
+            while (*p) {
+                skip_ws(p); if (*p == ']') { p++; break; }
+                if (*p == '{') {
+                    p++;
+                    OvStickyNote nt;
+                    while (*p) {
+                        skip_ws(p); if (*p == '}') { p++; break; }
+                        std::string k; if (!parse_jstr(p, k)) break;
+                        skip_ws(p); if (*p == ':') p++;
+                        skip_ws(p);
+                        if (k == "id") parse_jint(p, nt.id);
+                        else if (k == "fromId") parse_jstr(p, nt.fromId);
+                        else if (k == "by") parse_jstr(p, nt.by);
+                        else if (k == "color") parse_jstr(p, nt.color);
+                        else if (k == "w") parse_jstr(p, nt.w);
+                        else if (k == "p") parse_jint(p, nt.p);
+                        else if (k == "x") parse_jint(p, nt.x);
+                        else if (k == "y") parse_jint(p, nt.y);
+                        else if (k == "text") parse_jstr(p, nt.text);
+                        else if (k == "time") parse_jstr(p, nt.time);
+                        else skip_jval(p);
+                        skip_ws(p); if (*p == ',') p++;
+                    }
+                    if (!nt.text.empty()) next.notes.push_back(std::move(nt));
+                } else skip_jval(p);
+                skip_ws(p); if (*p == ',') p++;
+            }
+        } else if (key == "invites" && *p == '[') {
+            ULONGLONG now64 = GetTickCount64();
+            p++;
+            while (*p) {
+                skip_ws(p); if (*p == ']') { p++; break; }
+                if (*p == '{') {
+                    p++;
+                    OvInvite iv;
+                    iv.receivedAt = now64;
+                    while (*p) {
+                        skip_ws(p); if (*p == '}') { p++; break; }
+                        std::string k; if (!parse_jstr(p, k)) break;
+                        skip_ws(p); if (*p == ':') p++;
+                        skip_ws(p);
+                        if (k == "code") parse_jstr(p, iv.code);
+                        else if (k == "oneTime") parse_jbool(p, iv.oneTime);
+                        else if (k == "leftSec") parse_jint(p, iv.leftSec);
+                        else skip_jval(p);
+                        skip_ws(p); if (*p == ',') p++;
+                    }
+                    if (!iv.code.empty()) next.invites.push_back(std::move(iv));
+                } else skip_jval(p);
+                skip_ws(p); if (*p == ',') p++;
+            }
         } else {
             skip_jval(p);
         }
@@ -851,6 +948,15 @@ extern "C" int flim_imgui_render(const FlimImGuiCtx *ctx) {
     if (ctx->expanded && !ctx->collapsed) {
         ImGui::Separator();
 
+        // U6 Follow banner
+        if (ctx->followBanner && ctx->followBanner[0]) {
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.10f, 0.16f, 0.22f, 1.0f));
+            ImGui::BeginChild("##u6_follow", ImVec2(0, 26), true, ImGuiWindowFlags_NoScrollbar);
+            ImGui::TextColored(ImVec4(0.55f, 0.88f, 1.0f, 1.0f), "[SIGA] %s", ctx->followBanner);
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+        }
+
         // U9 Lag-aware nudge banner
         if (ctx->lagNudgeActive && *ctx->lagNudgeActive) {
             ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.18f, 0.14f, 0.08f, 1.0f));
@@ -939,15 +1045,109 @@ extern "C" int flim_imgui_render(const FlimImGuiCtx *ctx) {
                 ImGui::Spacing();
                 auto peers = parse_peers_json(ctx->peersJson);
                 if (ctx->netState == 2 && !peers.empty()) {
-                    for (const auto &pr : peers) {
+                    for (size_t pi = 0; pi < peers.size(); pi++) {
+                        const auto &pr = peers[pi];
                         ImVec4 col = parse_hex_color(pr.color, ImVec4(0.90f, 0.92f, 0.95f, 1.0f));
                         bool isMe = (ctx->myId && pr.id == ctx->myId);
+                        ImGui::PushID((int)pi + 200);
                         ImGui::TextColored(col, "  %s %s", pr.role == "leader" ? "[*]" : "[.]", pr.name.c_str());
                         ImGui::SameLine();
                         ImGui::TextDisabled(pr.role == "leader" ? (isMe ? "(host / voce)" : "(host)") : (isMe ? "(voce)" : "(membro)"));
+                        if (ctx->isLeader && !isMe) {
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Passar host")) {
+                                send_coop(ctx, "{\"t\":\"coop\",\"action\":\"host.transfer\",\"data\":{\"targetId\":\"" +
+                                          json_escape(pr.id.c_str()) + "\"}}");
+                            }
+                            ImGui::SameLine(0, 4);
+                            if (ImGui::SmallButton("Remover")) {
+                                send_coop(ctx, "{\"t\":\"coop\",\"action\":\"peer.kick\",\"data\":{\"targetId\":\"" +
+                                          json_escape(pr.id.c_str()) + "\"}}");
+                            }
+                        }
+                        ImGui::PopID();
                     }
                 } else {
                     ImGui::TextDisabled("  (nenhum participante na sala)");
+                }
+
+                // S11 Short one-time invites (host only) + U6 quick trigger
+                if (ctx->netState == 2) {
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    if (ImGui::SmallButton("Trazer todos para mim")) deferredAct = FLIM_ACT_FOLLOW_ME;
+                    if (ctx->isLeader) {
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Gerar convite curto (uso unico)")) {
+                            send_coop(ctx, "{\"t\":\"coop\",\"action\":\"invite.create\",\"data\":{\"oneTime\":true,\"ttlSec\":300}}");
+                        }
+                        if (!g_invCopiedMsg.empty() && GetTickCount64() < g_invCopiedUntil) {
+                            ImGui::SameLine();
+                            ImGui::TextColored(ImVec4(0.45f, 0.90f, 0.55f, 1.0f), "%s", g_invCopiedMsg.c_str());
+                        }
+                        ULONGLONG now64 = GetTickCount64();
+                        for (size_t ii = 0; ii < st.invites.size(); ii++) {
+                            const auto &iv = st.invites[ii];
+                            int rem = iv.leftSec - (int)((now64 >= iv.receivedAt) ? ((now64 - iv.receivedAt) / 1000) : 0);
+                            if (rem <= 0) continue;
+                            std::string disp = iv.code.size() == 6 ? (iv.code.substr(0, 3) + "-" + iv.code.substr(3)) : iv.code;
+                            ImGui::PushID((int)ii + 600);
+                            ImGui::Text("  [CONVITE] %s", disp.c_str());
+                            ImGui::SameLine();
+                            ImGui::TextDisabled("(%ds)", rem);
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("Copiar link")) {
+                                std::string full = (ctx->baseLinkUrl && ctx->baseLinkUrl[0])
+                                    ? (std::string(ctx->baseLinkUrl) + "/i/" + iv.code)
+                                    : disp;
+                                copy_utf8_to_clipboard(full);
+                                g_invCopiedMsg = "Link copiado!";
+                                g_invCopiedUntil = GetTickCount64() + 3000;
+                            }
+                            ImGui::SameLine(0, 4);
+                            if (ImGui::SmallButton("Copiar cod")) {
+                                copy_utf8_to_clipboard(disp);
+                                g_invCopiedMsg = "Codigo copiado!";
+                                g_invCopiedUntil = GetTickCount64() + 3000;
+                            }
+                            ImGui::SameLine(0, 4);
+                            if (ImGui::SmallButton("x")) {
+                                send_coop(ctx, "{\"t\":\"coop\",\"action\":\"invite.revoke\",\"data\":{\"code\":\"" +
+                                          json_escape(iv.code.c_str()) + "\"}}");
+                            }
+                            ImGui::PopID();
+                        }
+                    }
+                }
+
+                // Sticky Notes on grid (Ctrl+Alt+N)
+                if (ctx->netState == 2 && !st.notes.empty()) {
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    char hkN = (ctx->hkNote && *ctx->hkNote) ? *ctx->hkNote : 'N';
+                    ImGui::TextDisabled("NOTAS NA GRADE (Ctrl+Alt+%c):", hkN);
+                    for (int ni = (int)st.notes.size() - 1; ni >= 0; ni--) {
+                        const auto &nt = st.notes[ni];
+                        ImGui::PushID(nt.id + 1200);
+                        char loc[32];
+                        if (nt.w == "pl") snprintf(loc, sizeof(loc), "PL c.%d", nt.x >= 0 ? (nt.x / 384 + 1) : 1);
+                        else snprintf(loc, sizeof(loc), "Pat %d", nt.p);
+                        ImVec4 ncol = parse_hex_color(nt.color, ImVec4(0.95f, 0.85f, 0.45f, 1.0f));
+                        ImGui::TextDisabled("  [%s]", loc);
+                        ImGui::SameLine();
+                        ImGui::TextColored(ncol, "%s:", nt.by.c_str());
+                        ImGui::SameLine();
+                        ImGui::TextUnformatted(nt.text.c_str());
+                        bool canDel = ctx->isLeader || (ctx->myId && nt.fromId == ctx->myId);
+                        if (canDel) {
+                            ImGui::SameLine();
+                            if (ImGui::SmallButton("x")) {
+                                send_coop(ctx, "{\"t\":\"coop\",\"action\":\"note.del\",\"data\":{\"id\":" +
+                                          std::to_string(nt.id) + "}}");
+                            }
+                        }
+                        ImGui::PopID();
+                    }
                 }
 
                 // U7 Active claims + contention queue
@@ -1218,31 +1418,35 @@ extern "C" int flim_imgui_render(const FlimImGuiCtx *ctx) {
             if (ImGui::BeginTabItem("ATALHOS")) {
                 ImGui::BeginChild("##tab_hk", ImVec2(0, -18), false);
 
-                char hHud   = (ctx->hkHud   && *ctx->hkHud)   ? *ctx->hkHud   : 'O';
-                char hChat  = (ctx->hkChat  && *ctx->hkChat)  ? *ctx->hkChat  : 'T';
-                char hStamp = (ctx->hkStamp && *ctx->hkStamp) ? *ctx->hkStamp : 'R';
-                char hClaim = (ctx->hkClaim && *ctx->hkClaim) ? *ctx->hkClaim : 'K';
+                char hHud    = (ctx->hkHud    && *ctx->hkHud)    ? *ctx->hkHud    : 'O';
+                char hChat   = (ctx->hkChat   && *ctx->hkChat)   ? *ctx->hkChat   : 'T';
+                char hStamp  = (ctx->hkStamp  && *ctx->hkStamp)  ? *ctx->hkStamp  : 'R';
+                char hClaim  = (ctx->hkClaim  && *ctx->hkClaim)  ? *ctx->hkClaim  : 'K';
+                char hNote   = (ctx->hkNote   && *ctx->hkNote)   ? *ctx->hkNote   : 'N';
+                char hFollow = (ctx->hkFollow && *ctx->hkFollow) ? *ctx->hkFollow : 'F';
 
                 // Capture A-Z when user clicked "Alterar" on a shortcut row
-                if (g_hkCapturing >= 0) {
+                if (g_hkCapturing >= 0 && g_hkCapturing < 6) {
                     if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
                         g_hkCapturing = -1;
                     } else {
                         for (int k = 0; k < 26; k++) {
                             if (ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_A + k))) {
                                 char picked = (char)('A' + k);
-                                char *slots[4] = { &hHud, &hChat, &hStamp, &hClaim };
+                                char *slots[6] = { &hHud, &hChat, &hStamp, &hClaim, &hNote, &hFollow };
                                 char oldVal = *slots[g_hkCapturing];
                                 // Swap if another flim shortcut already uses this key
-                                for (int s = 0; s < 4; s++) {
+                                for (int s = 0; s < 6; s++) {
                                     if (s != g_hkCapturing && *slots[s] == picked) *slots[s] = oldVal;
                                 }
                                 *slots[g_hkCapturing] = picked;
-                                if (ctx->hkHud)   *ctx->hkHud   = hHud;
-                                if (ctx->hkChat)  *ctx->hkChat  = hChat;
-                                if (ctx->hkStamp) *ctx->hkStamp = hStamp;
-                                if (ctx->hkClaim) *ctx->hkClaim = hClaim;
-                                if (ctx->on_save_hotkeys) ctx->on_save_hotkeys(hHud, hChat, hStamp, hClaim);
+                                if (ctx->hkHud)    *ctx->hkHud    = hHud;
+                                if (ctx->hkChat)   *ctx->hkChat   = hChat;
+                                if (ctx->hkStamp)  *ctx->hkStamp  = hStamp;
+                                if (ctx->hkClaim)  *ctx->hkClaim  = hClaim;
+                                if (ctx->hkNote)   *ctx->hkNote   = hNote;
+                                if (ctx->hkFollow) *ctx->hkFollow = hFollow;
+                                if (ctx->on_save_hotkeys) ctx->on_save_hotkeys(hHud, hChat, hStamp, hClaim, hNote, hFollow);
                                 g_hkCapturing = -1;
                                 g_hkSavedMsg = "Atalho salvo em flim.ini!";
                                 g_hkSavedUntil = GetTickCount64() + 3000;
@@ -1297,29 +1501,35 @@ extern "C" int flim_imgui_render(const FlimImGuiCtx *ctx) {
                         ImGui::PopID();
                     };
 
-                    char bHud[24], bChat[24], bStamp[24], bClaim[24];
-                    snprintf(bHud,   sizeof(bHud),   "Ctrl+Alt+%c", hHud);
-                    snprintf(bChat,  sizeof(bChat),  "Ctrl+Alt+%c", hChat);
-                    snprintf(bStamp, sizeof(bStamp), "Ctrl+Alt+%c", hStamp);
-                    snprintf(bClaim, sizeof(bClaim), "Ctrl+Alt+%c", hClaim);
+                    char bHud[24], bChat[24], bStamp[24], bClaim[24], bNote[24], bFollow[24];
+                    snprintf(bHud,    sizeof(bHud),    "Ctrl+Alt+%c", hHud);
+                    snprintf(bChat,   sizeof(bChat),   "Ctrl+Alt+%c", hChat);
+                    snprintf(bStamp,  sizeof(bStamp),  "Ctrl+Alt+%c", hStamp);
+                    snprintf(bClaim,  sizeof(bClaim),  "Ctrl+Alt+%c", hClaim);
+                    snprintf(bNote,   sizeof(bNote),   "Ctrl+Alt+%c", hNote);
+                    snprintf(bFollow, sizeof(bFollow), "Ctrl+Alt+%c", hFollow);
 
                     drawRow(0,  "Expandir / recolher HUD",   bHud,              true,  "Alternar", FLIM_ACT_TOGGLE_EXPAND);
                     drawRow(-1, "Ping visual na grade",      "Ctrl+Alt+Clique", false, nullptr,    FLIM_ACT_NONE);
                     drawRow(1,  "Cursor Chat (flutua 5s)",   bChat,             true,  "Abrir",    FLIM_ACT_CURSOR_CHAT);
                     drawRow(2,  "Reaction Stamp (30s)",      bStamp,            true,  "Reagir",   FLIM_ACT_STAMP_MENU);
                     drawRow(3,  "Claim (pattern/compasso)",  bClaim,            true,  "Marcar",   FLIM_ACT_CLAIM_CUR);
+                    drawRow(4,  "Sticky Note na grade",      bNote,             true,  "Fixar",    FLIM_ACT_STICKY_NOTE);
+                    drawRow(5,  "Trazer todos para mim",     bFollow,           true,  "Chamar",   FLIM_ACT_FOLLOW_ME);
 
                     ImGui::EndTable();
                 }
 
                 ImGui::Spacing();
-                if (ImGui::SmallButton("Restaurar padrao (O, T, R, K)")) {
+                if (ImGui::SmallButton("Restaurar padrao (O, T, R, K, N, F)")) {
                     g_hkCapturing = -1;
-                    if (ctx->hkHud)   *ctx->hkHud   = 'O';
-                    if (ctx->hkChat)  *ctx->hkChat  = 'T';
-                    if (ctx->hkStamp) *ctx->hkStamp = 'R';
-                    if (ctx->hkClaim) *ctx->hkClaim = 'K';
-                    if (ctx->on_save_hotkeys) ctx->on_save_hotkeys('O', 'T', 'R', 'K');
+                    if (ctx->hkHud)    *ctx->hkHud    = 'O';
+                    if (ctx->hkChat)   *ctx->hkChat   = 'T';
+                    if (ctx->hkStamp)  *ctx->hkStamp  = 'R';
+                    if (ctx->hkClaim)  *ctx->hkClaim  = 'K';
+                    if (ctx->hkNote)   *ctx->hkNote   = 'N';
+                    if (ctx->hkFollow) *ctx->hkFollow = 'F';
+                    if (ctx->on_save_hotkeys) ctx->on_save_hotkeys('O', 'T', 'R', 'K', 'N', 'F');
                     g_hkSavedMsg = "Atalhos restaurados para o padrao!";
                     g_hkSavedUntil = GetTickCount64() + 3000;
                 }
@@ -1346,8 +1556,10 @@ extern "C" int flim_imgui_render(const FlimImGuiCtx *ctx) {
         char fChat = (ctx->hkChat && *ctx->hkChat) ? *ctx->hkChat : 'T';
         char fStamp = (ctx->hkStamp && *ctx->hkStamp) ? *ctx->hkStamp : 'R';
         char fClaim = (ctx->hkClaim && *ctx->hkClaim) ? *ctx->hkClaim : 'K';
-        ImGui::TextDisabled("Ctrl+Alt+%c: HUD | Clique: Ping | %c: CursorChat | %c: Stamp | %c: Claim",
-                            fHud, fChat, fStamp, fClaim);
+        char fNote = (ctx->hkNote && *ctx->hkNote) ? *ctx->hkNote : 'N';
+        char fFollow = (ctx->hkFollow && *ctx->hkFollow) ? *ctx->hkFollow : 'F';
+        ImGui::TextDisabled("Ctrl+Alt+%c:HUD | Clique:Ping | %c:Chat | %c:Stamp | %c:Claim | %c:Nota | %c:Seguir",
+                            fHud, fChat, fStamp, fClaim, fNote, fFollow);
     }
 
     ImGui::End();
