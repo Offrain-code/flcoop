@@ -184,14 +184,7 @@ function client(name, color) {
   const stNoteDel = await m2.waitLast((x) => x.t === "coop_state" && x.notes && x.notes.length === 0);
   ok(stNoteDel && stNoteDel.notes.length === 0, "Host can remove a Sticky Note");
 
-  // 13. U6 Follow / Bring all to me (fx.follow)
-  m2.msgs.length = 0;
-  h.send({ t: "coop", action: "fx.follow", data: { w: "pl", p: 0, x: 3072, y: 310, bar: 9 } });
-  const fxFollow = await m2.waitLast((x) => x.t === "coop_fx" && x.kind === "follow");
-  ok(fxFollow && fxFollow.by === "Leo" && fxFollow.w === "pl" && fxFollow.bar === 9 && fxFollow.x === 3072,
-     "U6: fx.follow broadcasts location + bar to peers");
-
-  // 14. S11 One-time short invite code (leader only, no password needed, consumed on use)
+  // 13. S11 One-time short invite code (leader only, no password needed, consumed on use)
   h.msgs.length = 0; m2.msgs.length = 0;
   h.send({ t: "coop", action: "invite.create", data: { oneTime: true, ttlSec: 120 } });
   const stInv = await h.waitLast((x) => x.t === "coop_state" && x.invites && x.invites.length === 1);

@@ -1,5 +1,19 @@
 # Changelog
 
+## v26.12.08.1
+
+### Redesign da HUD (ImKit 4.2.0 Monocromático) & 5 Abas
+- **Visual monocromático moderno (`flim_imgui.cpp`):** fonte Segoe UI (regular, bold e títulos), paleta grafite escura (`#161618` / `#202024`, zero violeta), cards arredondados e barra de **5 abas em pílula**: `STATUS`, `CHAT`, `VOTACAO`, `HISTORICO` e `CONFIG` (unificando `PERSONALIZAR` e `ATALHOS`).
+- **2 estados claros na HUD (`flim_engine.c`, `flim_imgui.cpp`):** removido o 3º estado intermediário confuso; agora a HUD alterna entre **Recolhida** (`420 × 38 px`) e **Expandida** (`600 × 520 px`) com botão explícito `Expandir` / `Recolher` ou `Ctrl+Alt+O`.
+- **Arraste pela barra inteira (`flim_engine.c`, `flim_imgui.cpp`):** toda a faixa livre do cabeçalho agora arrasta a HUD nativamente via `HTCAPTION`, preservando cliques nos botões.
+- **Seletor de cor grande (`CONFIG`):** anel HSV grande com triângulo interno (`ImGuiColorEditFlags_PickerHueWheel`), preview em tempo real, código hex e botão único **`Aplicar`** (sem "Aplicar para todos").
+
+### Melhorias & Correções
+- **Timer da votação em tempo real (`flim_imgui.cpp`):** contagem regressiva (`Encerrando em Xs`) agora atualiza automaticamente a cada segundo sem precisar clicar, com barras de progresso horizontais clicáveis para votar.
+- **Botão `×` direto na Sticky Note da grade (`flim_engine.c`, `flim_imgui.h`):** ao passar o mouse no pin, o balão permanece aberto ao mover o cursor até o botão `×` clicável (`FlimNoteDel`), permitindo apagar direto na grade sem ir na aba `STATUS` e sem vazar clique para o FL Studio.
+- **Refoco automático no Chat (`flim_imgui.cpp`):** corrigido o foco após enviar mensagem com `Enter` — o cursor volta automaticamente para o campo de texto.
+- **Remoção do `Trazer todos para mim` (`U6`):** removido o botão do `STATUS`, o atalho `Ctrl+Alt+F` e o evento `fx.follow` no client, servidor e testes (`protocol.ts`, `session.ts`, `coop_test.js`).
+
 ## v26.12.08
 
 ### HUD & UI (C++ + Dear ImGui DX11)

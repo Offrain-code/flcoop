@@ -730,28 +730,6 @@ export class Session {
         return;
       }
 
-      case "fx.follow": {
-        const w = data.w === "pl" ? "pl" : (data.w === "pr" ? "pr" : "");
-        const p = Number(data.p);
-        const x = Number(data.x);
-        const y = Number(data.y);
-        const bar = Number.isFinite(Number(data.bar)) ? Math.max(1, Math.round(Number(data.bar))) : Math.max(1, Math.floor((Number.isFinite(x) ? x : 0) / 384) + 1);
-        if (!w || !Number.isFinite(p) || !Number.isFinite(x) || !Number.isFinite(y)) return;
-        this.broadcast({
-          t: "coop_fx",
-          kind: "follow",
-          fromId: from.user.id,
-          by: from.user.name,
-          color: from.user.color ?? "",
-          w,
-          p: Math.round(p),
-          x: Math.round(x),
-          y: Math.round(y),
-          bar,
-        }, from);
-        return;
-      }
-
       case "note.add": {
         const w = data.w === "pl" ? "pl" : (data.w === "pr" ? "pr" : "");
         const p = Number(data.p);

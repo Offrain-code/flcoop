@@ -141,7 +141,7 @@ export type ServerMsg =
   | { t: "presence"; peers: PeerInfo[] }
   | { t: "role_change"; role: Role; resume?: string; by?: string } // S10 host handover
   | { t: "coop_state"; polls: CoopPollView[]; chat: CoopChatMessage[]; history: CoopHistoryItem[]; claims: CoopClaim[]; missingVsts: CoopMissingVstReport[]; notes: CoopStickyNote[]; invites: CoopInviteView[]; catchup: string; totalOps: number; startedAt: number }
-  | { t: "coop_fx"; kind: "ping" | "cursor_chat" | "follow"; fromId: string; by: string; color: string; w?: "pr" | "pl"; p?: number; x?: number; y?: number; bar?: number; text?: string }
+  | { t: "coop_fx"; kind: "ping" | "cursor_chat"; fromId: string; by: string; color: string; w?: "pr" | "pl"; p?: number; x?: number; y?: number; text?: string }
   | { t: "coop_export"; format: "md"; filename: string; content: string }
   | { t: "pong"; ts: number }
   | { t: "leader_left" } // session is ending
