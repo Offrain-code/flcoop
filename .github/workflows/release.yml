@@ -69,12 +69,8 @@ jobs:
       - name: Generate SHA256SUMS.txt
         shell: pwsh
         run: |
-          $files = @("flcoop.exe", "flcoop_engine.dll", "flcoop-server.exe", "flcoop-windows-x64.zip")
-          $lines = foreach ($f in $files) {
-            $h = (Get-FileHash -Algorithm SHA256 "client/out/$f").Hash.ToLower()
-            "$h  $f"
-          }
-          $lines -join "`n" | Set-Content -Encoding ASCII client/out/SHA256SUMS.txt
+          $h = (Get-FileHash -Algorithm SHA256 "client/out/flcoop-windows-x64.zip").Hash.ToLower()
+          "$h  flcoop-windows-x64.zip" | Set-Content -Encoding ASCII client/out/SHA256SUMS.txt
 
       - name: Extract changelog section
         if: startsWith(github.ref, 'refs/tags/v')
@@ -101,7 +97,3 @@ jobs:
           generate_release_notes: true
           files: |
             client/out/flcoop-windows-x64.zip
-            client/out/flcoop.exe
-            client/out/flcoop_engine.dll
-            client/out/flcoop-server.exe
-            client/out/SHA256SUMS.txt
