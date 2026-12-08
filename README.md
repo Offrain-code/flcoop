@@ -14,33 +14,67 @@ samples) is kept in sync over the internet. It works a bit like [Drawpile](https
 
 ---
 
-## ! PUBLIC TEST !
+## Self-Hosted Only (Local Host + Automatic Tunnel)
 
-**Try flim with a friend right now, no server needed.** There is a public test server at
-**`flim.fly.dev`** with 8 session slots.
+This fork (**`Offrain-code/flim`**, based on `fckwader/flim`) is **100% self-hosted** — there is no public server, **no 15-minute time limit**, and **no cooldown**.
 
-1. You both need **FL Studio 2025, build 25.2.3.5171** (Help > About) on Windows 10/11. Different
+1. Both participants need **FL Studio 2025, build 25.2.3.5171** (Help > About) on Windows 10/11. Different
    build? See [Other FL Studio builds](#other-fl-studio-builds).
-2. Download `flim-client-win64.zip` from the [latest release](../../releases/latest), unzip it, and run
-   **`flim.exe`**. The first time, it asks for your FL Studio folder and a name.
-3. **One of you hosts:** in FL's top toolbar (next to the CPU / memory meters) click **Host**. The
-   server is already filled in (`flim.fly.dev`) and so is a random session password (change it if you
-   like). Click **Host**. flim shows your **session link** (e.g. `https://flim.fly.dev/03`) and the
-   **password**, with a **Copy** button. Send both to your friend.
-4. **The other joins:** click **Connect**, paste the link, enter the password, click **Connect**. Your
-   friend's FL now loads the host's project, and from then on you're making the same song.
+2. Download the binaries (`flim.exe`, `flim_engine.dll`, `flim-server.exe`) from the [latest release](../../releases/latest)
+   into the same folder and run **`flim.exe`**. On first launch, it checks for updates (verified via `SHA256SUMS.txt`)
+   and asks for your FL Studio folder and display name.
+3. **One-click Local Host:** click **Host** in the floating HUD and leave **Host Local** checked. `flim`
+   automatically starts `flim-server` bound to `127.0.0.1` on a free ephemeral port with a random server password,
+   opens an encrypted Cloudflare tunnel (`cloudflared`, downloaded automatically if absent), and gives you a
+   ready-to-share **`https://...` session link** + password — or generate a **one-time 6-character invite code**
+   in the `STATUS` tab so guests can join without typing the room password.
+4. **Guests join:** click **Connect**, paste the link (or short invite code), and click **Connect**. Your FL
+   loads a safe copy of the host's project and syncs in real time.
 
-Rules of the public test:
-- **Sessions last 15 minutes**, so nobody hogs a slot. The time left is shown at the right end of
-  flim's toolbar. When it runs out, everyone is disconnected, and **you keep all progress in your
-  FL**: save it as usual.
-- After a session's time runs out, everyone who was in it waits a **5-minute cooldown** (shown as
-  `COOLDOWN: mm:ss`) before hosting or joining again.
-- A session where nobody does anything for 5 minutes is closed.
-- If all 8 slots are taken, Host tells you so. Try again a bit later.
-- Up to 8 people per session. If the host leaves, the session ends.
+Want to run a dedicated server on a VPS or LAN machine instead? See [Server](#server) below.
 
-Want no time limit? [Run your own server](#server): it's one `npm start`, and it has no limits.
+---
+
+## Floating HUD (C++ + Dear ImGui DX11) & Coop Tools
+
+`flim` renders a monochrome, draggable, collapsible floating HUD in its own DX11 `WS_POPUP` window (zero hooks
+into FL Studio's renderer). Expand or collapse it anytime with **`Ctrl+Alt+O`** (or the **`[=]`** button):
+
+- **`STATUS`:** live participant list in each user's chosen color, real-time ping, lag nudge (`>150 ms`),
+  reconnect catch-up summary, missing VST alerts (`E6`), active Claims (`U7`), Sticky Notes list (with a
+  `Mostrar pins` toggle), one-time short invites (`S11`), and host controls (`Passar host` / `Remover`, `S10`).
+- **`CHAT`:** global WhatsApp-style room chat with timestamps and author-colored messages (`Enter` to send).
+- **`VOTACAO`:** quick timed polls (`30/45/60s` or manual) with optional blind voting (`S2`); results are
+  logged automatically into `HISTORICO`.
+- **`HISTORICO`:** automatic read-only session timeline (joins/leaves, grouped edits, project swaps, poll
+  results) with Markdown export (`Exportar .md`).
+- **`PERSONALIZAR`:** change your name and pick any color on an FL-style HSV/RGB color wheel (`U13`) — synced
+  to all peers for your cursor, label, status, and chat messages (saved in `flim.ini`).
+- **`ATALHOS`:** view, trigger, and remap (`A–Z`) the 5 `Ctrl+Alt+<key>` shortcuts:
+  - `Ctrl+Alt+O` — Expand / collapse HUD
+  - `Ctrl+Alt+Clique` — Visual ping on the Playlist or Piano Roll grid
+  - `Ctrl+Alt+T` — Ephemeral Cursor Chat bubble (~5.5 s)
+  - `Ctrl+Alt+K` — Claim current Pattern / 4-bar block (with automatic contention queue)
+  - `Ctrl+Alt+N` — Semi-transparent Sticky Note pin anchored on the grid (expands on hover)
+  - `Ctrl+Alt+F` — Follow / bring all participants to your bar/pattern
+
+---
+
+## Security Hardening
+
+- **Auto-updater integrity:** `flim.exe` verifies downloaded binaries against `SHA256SUMS.txt` from GitHub
+  Releases before swapping files (with automatic rollback on failure).
+- **Local Host isolation:** integrated local server binds strictly to `127.0.0.1` on an ephemeral free port
+  with a random per-session `FLIM_PASSWORD`, and sets `FLIM_TRUST_PROXY=cloudflare` only for its own tunnel.
+- **Native TLS support:** `flim-server` supports direct HTTPS/WSS when `FLIM_TLS_CERT` and `FLIM_TLS_KEY` are
+  configured, and logs a warning on startup if bound to a non-loopback address without TLS or a trusted proxy.
+- **Anti-spoofing `clientIp`:** proxy headers (`fly-client-ip`, `cf-connecting-ip`) are ignored by default and
+  require explicit opt-in via `FLIM_TRUST_PROXY=fly|cloudflare` from a loopback/private proxy socket.
+- **Salted `scrypt` passwords & HMAC owner key:** room passwords are hashed with `crypto.scryptSync` + a
+  random 16-byte per-session salt (`timingSafeEqual`); `OWNER_KEY` uses per-process HMAC-SHA256.
+- **Cryptographic client IDs:** client IDs are generated with 128-bit `BCryptGenRandom` (`fl-<32hex>`) instead
+  of `rand()`.
+- **Leader grace period:** 20-second reconnect window protected by a 256-bit `resume` token rotated on handover.
 
 ---
 
@@ -99,9 +133,9 @@ one at the same moment, the leader's change wins.
 
 **Lock or Merge for notes:** whoever hosts picks how notes behave when two people edit the *same*
 instrument in the same pattern at once (the **(i)** next to the choice in the Host dialog explains it):
-- **Lock** (default): one person at a time, as above.
-- **Merge**: both people's notes are kept and combined, nothing is undone. Merge is
+- **Merge** (default): both people's notes are kept and combined, nothing is undone. Merge is
   [cashflowbeatz](https://github.com/cashflowbeatz)'s note merging (a CRDT, `client/common/flim_notes_crdt.h`).
+- **Lock**: one person at a time, as above.
 
 **Fast changes:** when you scroll a knob or the tempo quickly (130 → 131 → … → 140), flim sends the
 latest value instead of every step, and the receiving side skips steps that are already outdated.
@@ -133,32 +167,26 @@ FL draws its mixer and channel rack as one picture, and plugin windows are a clo
 ## Quick start
 
 ### Client
-1. Download `flim-client-win64.zip` from [Releases](../../releases) and unzip it anywhere.
-   Keep `flim.exe` and `flim_engine.dll` in the same folder.
+1. Download `flim.exe`, `flim_engine.dll`, and `flim-server.exe` from [Releases](../../releases) into the
+   same folder.
 2. Double-click **`flim.exe`**. The first time, it asks for:
    - your **FL Studio 2025 folder** (the one that contains `FL64.exe`, usually
      `C:\Program Files (x86)\Image-Line\FL Studio 2025`). It is checked right away.
    - a **name** that the others will see (letters, digits, spaces, `- _ .`, up to 24 characters).
-3. FL Studio opens. In the top toolbar, to the right of the meters:
-
-   `[ Connect ] [ Host ] [ Rooms ]  ● Not connected`
-
-   (**Rooms** opens cashflowbeatz's separate flimrooms app, see [Rooms](#rooms-by-cashflowbeatz).)
-
-4. **To start a session**, click **Host**. Enter the server (e.g. `flim.fly.dev`) and a session
-   password (a random one is filled in; change it if you like), pick **Lock** or **Merge** for notes
-   (see [Lock or Merge](#whats-synced)), click **Host**. flim shows your
-   **session link** (e.g. `https://flim.fly.dev/03`) and the password, with a **Copy** button: send
-   both to the people you want to play with. Click the status text later to see them again.
-   If every session on the server is taken, you're told so; try again later.
-5. **To join**, click **Connect**, paste the session link and enter the password.
-   The status turns green: `Connected to flim.fly.dev/03 · member · 2 people`.
+3. FL Studio opens with the floating **flim HUD** (draggable via `::`, collapsible, and expandable via
+   `Ctrl+Alt+O` or `[=]`).
+4. **To start a session**, click **Host** (with **Host Local** enabled for automatic local server +
+   Cloudflare tunnel, or enter your own self-hosted server address), pick **Merge** or **Lock** for notes,
+   and click **Host**. Send the generated session link + password (or a 6-char one-time invite code from
+   the `STATUS` tab) to your collaborators.
+5. **To join**, click **Connect**, paste the session link (or short invite code) and password if needed.
 6. Make music together. Click **Disconnect** to leave.
 
 ### Server
-Only one person needs to run this.
+For automatic hosting on your own PC, you don't need to run anything manually — just keep `flim-server.exe`
+next to `flim.exe` and use **Host Local**. To run a dedicated server manually:
 ```bash
-git clone https://github.com/fckwader/flim.git
+git clone https://github.com/Offrain-code/flim.git
 cd flim/server
 npm install
 npm run build
@@ -166,9 +194,9 @@ npm start
 ```
 The server listens on port **8080**. Whoever hosts enters its address in the Host dialog:
 - **Same network:** `ws://<your-LAN-IP>:8080`, e.g. `ws://192.168.1.20:8080`.
-- **Over the internet:** forward TCP port 8080 on your router to this PC and use
-  `ws://<your-public-IP>:8080`. Or put the server behind a reverse proxy with HTTPS and use `wss://`
-  (see [Server details](#server-details)).
+- **Over the internet (recommended):** enable native TLS (`FLIM_TLS_CERT` + `FLIM_TLS_KEY`) or place the
+  server behind a TLS reverse proxy (Cloudflare Tunnel, Caddy, nginx) with `FLIM_TRUST_PROXY` and connect
+  over `wss://`.
 - **Just testing on one PC:** `localhost:8080`.
 
 ---
@@ -176,20 +204,16 @@ The server listens on port **8080**. Whoever hosts enters its address in the Hos
 ## Using flim
 
 ### Sessions
-- A server you run yourself holds **one session** (`01`). The public test server `flim.fly.dev`
-  runs up to **8** at once (`01` to `08`). Every session has its own password, and sessions are fully
-  separate: nothing (edits, locks, projects, sample files) crosses from one to another.
-- Whoever **hosts** a session is its **leader**.
+- Every self-hosted server holds **one session (`01`)** with **no time limit** and **no cooldown**.
+- Whoever **hosts** a session is its **leader** (and can hand over leadership to another member or remove
+  a member from the `STATUS` tab).
 - Anyone who joins later is a **member** and gets the leader's current project. It is saved as a copy, e.g.
   `Documents\flim\MySong_flim_1012_2130.flp`, and opened automatically.
 - When the leader opens another project, it is sent to everyone. Your original `.flp` files are never
   saved over: flim always works on `*_flim_MMDD_hhmm.flp` copies.
-- If the leader leaves, the session ends. The members keep their copy of the project.
-- **On `flim.fly.dev` only** (testing, so nobody hogs a slot): sessions last at most **15 minutes**;
-  the time left is shown at the right end of flim's toolbar. When it runs out, everyone is
-  disconnected and keeps their FL project exactly as it is. Everyone who was in it then has a
-  **5-minute cooldown** (shown as `COOLDOWN: mm:ss`) before hosting or joining another session. A
-  session where nobody does anything for **5 minutes** is closed, so its slot is free again.
+- If the leader disconnects briefly, a **20-second grace period** keeps the session alive so the leader can
+  automatically reclaim leadership via `resume` token. If the leader leaves permanently, the session ends and
+  members keep their copy of the project.
 
 ### Samples
 The samples your channels, audio clips and sample-based plugins use are sent along automatically,
@@ -224,7 +248,7 @@ design, its relay and the flim engine it runs are all his. flim only adds the **
 
 flimrooms is a separate Windows app: create or join a room with your name and an 8-digit code. It
 starts its own FL Studio with its own flim and connects through cashflowbeatz's relay (on Cloudflare),
-so the projects and samples of Rooms sessions go through his server, not `flim.fly.dev` or yours.
+so the projects and samples of Rooms sessions go through his server, not yours.
 Rooms sessions and Host / Connect sessions don't mix.
 
 Since flimrooms 0.2.25, samples can go **directly between the people in a room** (an encrypted
@@ -259,22 +283,22 @@ Connect and Host dialogs.
 
 See [`server/README.md`](server/README.md) for the protocol and options.
 
-- **Session:** your server holds one session (`01`), with no time limit. Whoever hosts picks its
-  password; joining needs the session link and that password.
+- **Session:** self-hosted mode holds one session (`01`), with no time limit and no cooldown. Whoever hosts
+  picks its password (hashed with salted `scrypt`); joining needs the session link + password or a one-time
+  6-character invite code.
 - **Server password:** set `FLIM_PASSWORD` and only someone who knows it can host (Ctrl+click
   **Host** to enter it). Without it, anyone who knows the address can host. Wrong passwords are
   rejected after a second; 8 wrong ones from one IP in 10 minutes block that IP for the rest of the
   10 minutes.
 - **Limits:** 8 people per session, 12 connections per IP, and a cap on messages per second per
   connection.
-- **Public mode** (`FLIM_PUBLIC=1`, what `flim.fly.dev` runs): 8 sessions plus the owner's `00`
-  (`FLIM_OWNER_KEY`), 15-minute sessions with a 5-minute cooldown and an idle timeout. See
-  [`server/README.md`](server/README.md).
-- **Port:** 8080 by default; set `PORT` to change it.
-- **Encryption:** the server speaks plain `ws://`. For `wss://`, put it behind any reverse proxy that
-  handles HTTPS and WebSockets (Caddy, nginx, a cloud load balancer, ...) and forward to port 8080.
-  The proxy must pass plain HTTP requests too (sample files use `/blob/...` on the same port) and allow
-  large request bodies.
+- **Port & host:** listens on `0.0.0.0:8080` by default; set `PORT` and `FLIM_HOST` (e.g. `127.0.0.1`) to
+  override.
+- **Encryption & Proxy IP trust:** set `FLIM_TLS_CERT` and `FLIM_TLS_KEY` for native `https`/`wss`, or run
+  behind a TLS reverse proxy (Cloudflare Tunnel, Caddy, nginx) and set `FLIM_TRUST_PROXY=cloudflare` or
+  `FLIM_TRUST_PROXY=fly` so rate-limiting reads the real client IP without accepting forged headers.
+  The proxy must pass HTTP requests too (sample files use `/blob/...` on the same port) and allow large
+  request bodies.
 - **Sample store:** sample files are kept on the server's disk under their SHA-256, in a folder per
   session under `FLIM_BLOB_DIR` (default: the system temp folder), deleted when the session ends.
   `FLIM_BLOB_SESSION_MAX` caps one session (default 2500 MB; its least recently used files go first),
@@ -298,8 +322,9 @@ cd client
 build.bat
 ```
 `build.bat` writes `flim.exe` and `flim_engine.dll` to `client\out\`. If your Build Tools are not in the
-default location, change `VCVARS` at the top of `build.bat`. Both files are plain C, linked statically,
-and use only DLLs that ship with Windows.
+default location, change `VCVARS` at the top of `build.bat`. The engine combines C (`flim_engine.c`) with
+C++ + Dear ImGui DX11 (`flim_imgui.cpp`), linked statically against Windows system libraries (`winhttp`,
+`d3d11`, `dxgi`, `bcrypt`).
 
 ### Developer shortcuts
 These environment variables are read by the engine and skip the Connect / Host dialogs:
@@ -319,18 +344,24 @@ Handy for testing sync on one machine with a local server (`npm start` in `serve
 
 ## Repository layout
 ```
-client/                 the FL side (C, Win32)
-  launcher/flim.c       flim.exe: setup window, starts FL, loads the engine into it
+client/                 the FL side (C / C++ + Dear ImGui DX11, Win32)
+  launcher/flim.c       flim.exe: SHA-256 auto-updater, setup window, starts FL, loads the engine
   engine/flim_engine.c  the engine: edit detection, applying edits, locks, pattern ops, sample transfer,
-                        networking, toolbar UI (status + who is where)
-  common/               settings (flim.ini) and resource IDs shared by both;
+                        networking, 60 FPS grid overlays (cursors, pings, cursor chat, sticky notes)
+  engine/flim_imgui.cpp floating monochrome DX11 Dear ImGui HUD (STATUS, CHAT, VOTACAO, HISTORICO,
+                        PERSONALIZAR, ATALHOS)
+  engine/flim_local_host.h integrated local server + automatic cloudflared tunnel manager
+  common/               settings (flim.ini), dark Win32 dialogs, version & resource IDs;
                         flim_notes_crdt.h = note merging, by cashflowbeatz
+  third_party/imgui/    Dear ImGui (Win32 + DX11 backends)
   build.bat             build script (MSVC)
   restart_test.ps1      dev loop: rebuild and start two connected FLs
   dev/                  reverse-engineering and test tools (not built or shipped)
-server/                 flim-server (Node.js + TypeScript, WebSocket + HTTP)
-  src/                  server.ts (connections, slots, limits), session.ts (ordering, locks), protocol.ts,
-                        blobs.ts (sample file store)
+server/                 flim-server (Node.js + TypeScript, WebSocket + HTTP/HTTPS)
+  src/                  server.ts (TLS, proxy IP trust, limits), session.ts (ordering, locks, salted scrypt,
+                        coop state: chat, polls, history, claims, sticky notes, invites, handover/kick),
+                        protocol.ts, blobs.ts (sample file store)
+  test/                 slots_test.js, coop_test.js, latency_bench.js
   Dockerfile            container image
 ```
 

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v26.12.08
 
 ### HUD & UI (C++ + Dear ImGui DX11)
 - **HUD flutuante em Dear ImGui DX11 (`flim_imgui.cpp`, `flim_imgui.h`, `flim_overlay.h`):** substitui a toolbar antiga por uma barra flutuante monocromática arrastável (drag nativo Win32 via `HTCAPTION`), recolhível (`104 × 28 px`) e expansível (`560 × 400 px`, `Ctrl+Alt+O` ou `[=]`), rodando em swapchain DX11 próprio sem hook no renderer do FL Studio.
