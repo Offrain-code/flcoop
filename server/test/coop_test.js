@@ -1,5 +1,5 @@
-// Phase 3 Step 2 tests: Polls (S2 blind + S15 timed auto-close), Comments/Nominations/Sticky Notes (S6/S16),
-// Decisions (S5), Release Checklist + Locks (U11), Split-Sheet (S7 + CSV), Summary (S8 MD) & Catch-Up (S9).
+// Phase 3 tests: Status/Profile sync (name + color to all peers), Global Chat (WhatsApp style),
+// Polls (S2 blind + S15 timed auto-close), Automatic Activity History, MD Export & Catch-Up (S9).
 const WebSocket = require("ws");
 const os = require("os");
 const path = require("path");
@@ -25,9 +25,9 @@ let failed = 0;
 const ok = (c, what) => { console.log(`${c ? "PASS" : "FAIL"}  ${what}`); if (!c) failed++; };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function client(name) {
+function client(name, color) {
   const ws = new WebSocket(BASE);
-  const c = { ws, name, msgs: [], user: { id: "id-" + name, name } };
+  const c = { ws, name, msgs: [], user: { id: "id-" + name, name, ...(color ? { color } : {}) } };
   ws.on("message", (m) => c.msgs.push(JSON.parse(m.toString())));
   c.open = new Promise((r) => ws.on("open", r));
   c.send = (o) => ws.send(JSON.stringify(o));
@@ -45,108 +45,87 @@ function client(name) {
 (async () => {
   await sleep(1200);
 
-  // 1. Host + Member join and get initial coop_state
-  const h = client("Leo"); await h.open;
+  // 1. Host + Member join with custom colors
+  const h = client("Leo", "#FF5500"); await h.open;
   h.send({ t: "host", user: h.user, password: "p1", ver: "26.12.08" });
   const hw = await h.waitLast((m) => m.t === "welcome");
-  ok(hw && hw.session === "01", "host opened slot 01");
-  const initSt = await h.waitLast((m) => m.t === "coop_state");
-  ok(initSt && Array.isArray(initSt.polls) && Array.isArray(initSt.splits), "initial coop_state received");
+  ok(hw && hw.session === "01" && hw.peers[0].color === "#FF5500", "host opened slot 01 with chosen color");
 
-  const m = client("Alex"); await m.open;
+  const m = client("Alex", "#3DC8FF"); await m.open;
   m.send({ t: "join", user: m.user, session: "01", password: "p1", ver: "26.12.08" });
-  await m.waitLast((m0) => m0.t === "welcome");
-  await m.waitLast((m0) => m0.t === "coop_state");
+  const mw = await m.waitLast((x) => x.t === "welcome");
+  ok(mw && mw.peers.some((p) => p.name === "Leo" && p.color === "#FF5500"), "member sees host's chosen color on join");
 
-  // Second isolated session to verify zero cross-session leakage
-  const h2 = client("Other"); await h2.open;
+  // Second isolated session
+  const h2 = client("Other", "#00FF00"); await h2.open;
   h2.send({ t: "host", user: h2.user, password: "p2", ver: "26.12.08" });
   await h2.waitLast((x) => x.t === "welcome");
   h2.msgs.length = 0;
 
-  // 2. S2 Blind Poll + S15 Auto-close into S5 Decisions
+  // 2. Live profile.update (name + color synced to all peers!)
+  h.msgs.length = 0; m.msgs.length = 0;
+  m.send({ t: "coop", action: "profile.update", data: { name: "AlexBeat", color: "#00FF88" } });
+  const pres = await h.waitLast((x) => x.t === "presence");
+  ok(pres && pres.peers.some((p) => p.id === "id-Alex" && p.name === "AlexBeat" && p.color === "#00FF88"),
+     "profile.update broadcasts new name + color to other peers");
+
+  // 3. Global Chat (WhatsApp style) with author's chosen color
+  h.msgs.length = 0;
+  m.send({ t: "coop", action: "chat.send", data: { text: "salve, sobe o 808 no drop" } });
+  const stChat = await h.waitLast((x) => x.t === "coop_state" && x.chat.length === 1);
+  ok(stChat && stChat.chat[0].by === "AlexBeat" && stChat.chat[0].color === "#00FF88" && stChat.chat[0].text.includes("808"),
+     "global chat delivers message with author's chosen color and timestamp");
+
+  // 4. S2 Blind Poll + S15 Auto-close logged into automatic History
   h.msgs.length = 0; m.msgs.length = 0;
   h.send({ t: "coop", action: "poll.create", data: { question: "Subir 808 +2dB?", options: ["Sim", "Nao"], blind: true, durationSec: 2 } });
   const st1 = await m.waitLast((x) => x.t === "coop_state" && x.polls.length === 1);
-  ok(st1 && st1.polls[0].blind === true && st1.polls[0].counts.length === 0, "S2: blind poll created with hidden counts");
+  ok(st1 && st1.polls[0].blind === true && st1.polls[0].counts.length === 0, "S2: blind poll hides counts");
   const pollId = st1.polls[0].id;
 
-  h.msgs.length = 0; m.msgs.length = 0;
+  h.msgs.length = 0;
   m.send({ t: "coop", action: "poll.vote", data: { pollId, optionIdx: 0 } });
   const stVoted = await h.waitLast((x) => x.t === "coop_state" && x.polls[0].votedCount === 1);
-  ok(stVoted && stVoted.polls[0].counts.length === 0 && stVoted.polls[0].myVote === -1, "S2: host cannot see blind vote tally before close");
+  ok(stVoted && stVoted.polls[0].counts.length === 0, "S2: host cannot see blind tally before close");
 
-  // Wait for S15 2-second timer to auto-close the poll and log into S5 Decisions
   h.msgs.length = 0;
   const stClosed = await h.waitLast((x) => x.t === "coop_state" && x.polls[0].closed === true, 4000);
-  ok(stClosed && stClosed.polls[0].counts[0] === 1 && stClosed.decisions.some((d) => d.text.includes("Subir 808 +2dB?")),
-     "S15->S5: quick poll auto-closed, revealed counts, and logged winner to Decisions");
+  ok(stClosed && stClosed.polls[0].counts[0] === 1 && stClosed.history.some((e) => e.text.includes("Subir 808 +2dB?")),
+     "S15: quick poll auto-closed and logged winner to History");
 
-  // 3. S6 Comments, S16 Nomination & Sticky Note + Resolve
-  h.msgs.length = 0;
-  m.send({ t: "coop", action: "comment.add", data: { text: "Subir riser aqui", kind: "sticky", target: "Pat 2 B:8", pat: 2, tick: 768, y: 4 } });
-  m.send({ t: "coop", action: "comment.add", data: { text: "Revisar mix do drop", kind: "nomination", target: "Drop" } });
-  const stCom = await h.waitLast((x) => x.t === "coop_state" && x.comments.length === 2);
-  ok(stCom && stCom.comments[0].kind === "sticky" && stCom.comments[0].target === "Pat 2 B:8", "Sticky Note saved with musical coordinates");
-  const stickyId = stCom.comments[0].id;
-  h.msgs.length = 0;
-  h.send({ t: "coop", action: "comment.resolve", data: { id: stickyId, resolved: true } });
-  const stRes = await h.waitLast((x) => x.t === "coop_state" && x.comments[0].resolved === true);
-  ok(Boolean(stRes), "Comment/Sticky resolve synced");
-
-  // 4. S5 Manual Decision + U11 Checklist & Leader Lock enforcement
-  h.msgs.length = 0;
-  h.send({ t: "coop", action: "decision.add", data: { text: "BPM fixado em 140" } });
-  h.send({ t: "coop", action: "check.add", data: { label: "Drums mix" } });
-  const stChk = await h.waitLast((x) => x.t === "coop_state" && x.checklist.length === 1);
-  const chkId = stChk.checklist[0].id;
-  h.msgs.length = 0;
-  h.send({ t: "coop", action: "check.toggle", data: { id: chkId, done: true, locked: true } });
-  const stLocked = await h.waitLast((x) => x.t === "coop_state" && x.checklist[0].locked === true && x.checklist[0].done === true);
-  ok(Boolean(stLocked), "U11: leader checked and locked track item");
-
-  // Non-leader attempting to unlock/uncheck a locked item must be ignored
-  m.send({ t: "coop", action: "check.toggle", data: { id: chkId, done: false, locked: false } });
-  await sleep(250);
-  h.msgs.length = 0;
-  h.send({ t: "coop", action: "sync" });
-  const stStillLocked = await h.waitLast((x) => x.t === "coop_state");
-  ok(stStillLocked && stStillLocked.checklist[0].done === true && stStillLocked.checklist[0].locked === true,
-     "U11: member cannot modify leader-locked checklist item");
-
-  // 5. S7 Split-Sheet op counting + CSV export + S8 MD export
+  // 5. Automatic Activity History coalescing (ops grouped cleanly, no spam)
+  h.send({ t: "op", op: { kind: "notes.merge", pat: 1 } });
   h.send({ t: "op", op: { kind: "notes.merge", pat: 1 } });
   h.send({ t: "op", op: { kind: "notes.merge", pat: 1 } });
   h.send({ t: "op", op: { kind: "param.set", id: 1, v: 50 } });
-  m.send({ t: "op", op: { kind: "clip.move", id: 2 } });
-  await sleep(150);
-
+  await sleep(100);
   h.msgs.length = 0;
-  h.send({ t: "coop", action: "export", data: { format: "csv" } });
-  const csvExp = await h.waitLast((x) => x.t === "coop_export" && x.format === "csv");
-  ok(csvExp && csvExp.content.includes("author,ops,notes,params,clips,other,share_pct") && csvExp.content.includes('"Leo",3,2,1,0,0,75') && csvExp.content.includes('"Alex",1,0,0,1,0,25'),
-     "S7: split-sheet counts ops accurately and exports valid CSV");
+  h.send({ t: "coop", action: "sync" });
+  const stHist = await h.waitLast((x) => x.t === "coop_state");
+  ok(stHist && stHist.history.some((e) => e.by === "Leo" && e.text.includes("notas") && e.text.includes("x3")),
+     "History automatically groups consecutive note edits");
 
+  // 6. Markdown History export
   h.msgs.length = 0;
   h.send({ t: "coop", action: "export", data: { format: "md" } });
   const mdExp = await h.waitLast((x) => x.t === "coop_export" && x.format === "md");
-  ok(mdExp && mdExp.content.includes("# flim Session Summary") && mdExp.content.includes("BPM fixado em 140") && mdExp.content.includes("[STICKY] @ Pat 2 B:8"),
-     "S8: Markdown summary includes splits, decisions, checklist, and sticky notes");
+  ok(mdExp && mdExp.content.includes("# flim Session History") && mdExp.content.includes("salve, sobe o 808 no drop"),
+     "Markdown export includes History and Chat");
 
-  // 6. S9 Catch-Up Digest on reconnect
+  // 7. S9 Catch-Up on reconnect
   m.ws.close();
   await sleep(150);
   h.send({ t: "op", op: { kind: "param.set", id: 2, v: 99 } });
-  h.send({ t: "coop", action: "decision.add", data: { text: "Adicionamos vocal chop" } });
+  h.send({ t: "coop", action: "chat.send", data: { text: "mudei o synth" } });
   await sleep(150);
-  const m2 = client("Alex"); await m2.open;
+  const m2 = client("Alex", "#00FF88"); await m2.open;
   m2.send({ t: "join", user: m2.user, session: "01", password: "p1", ver: "26.12.08" });
   const m2State = await m2.waitLast((x) => x.t === "coop_state");
-  ok(m2State && typeof m2State.catchup === "string" && m2State.catchup.includes("+1 ops") && m2State.catchup.includes("+1 decisoes"),
+  ok(m2State && m2State.catchup.includes("+1 edicoes") && m2State.catchup.includes("+1 msgs no chat"),
      "S9: rejoining member receives catch-up digest");
 
-  // 7. Cross-session isolation
-  ok(h2.msgs.length === 0, "Session 02 received zero coop_state leaks from Session 01");
+  // 8. Isolation
+  ok(h2.msgs.length === 0, "Session 02 received zero leaks from Session 01");
 
   h.ws.close(); m2.ws.close(); h2.ws.close();
   srv.kill();

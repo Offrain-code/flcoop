@@ -2737,70 +2737,38 @@ static void net_show_connected(const char *m) {
 
 static char g_peersJson[4096];
 
-// Forward declarations for Dear ImGui HUD callbacks
+// Forward declarations for Dear ImGui HUD deferred actions
 static void bar_clicked(HWND h);
 static void host_clicked(HWND h, int ownerMode);
 static void hud_save_prefs(void);
 static void bar_layout(void);
-static void cursors_repaint_all(void);
 static void bar_show_menu(HWND h);
-static int  cur_from_screen(int pl, POINT s, int *ctx, int *x, int *y);
 
 static void cb_imgui_ws_send(const char *json) { if (json && json[0]) ws_send(json); }
-static void cb_imgui_connect(void) { if (g_netBar) bar_clicked(g_netBar); }
-static void cb_imgui_host(int ctrlHeld) { if (g_netBar) host_clicked(g_netBar, ctrlHeld); }
-static void cb_imgui_toggle_collapse(void) {
-    g_hudCollapsed = !g_hudCollapsed;
-    if (g_hudCollapsed) g_hudExpanded = 0;
-    hud_save_prefs();
-    bar_layout();
-    if (g_netBar) InvalidateRect(g_netBar, NULL, FALSE);
-}
-static void cb_imgui_toggle_expand(void) {
-    if (g_hudCollapsed) g_hudCollapsed = 0;
-    g_hudExpanded = !g_hudExpanded;
-    bar_layout();
-    if (g_netBar) InvalidateRect(g_netBar, NULL, FALSE);
-}
-static void cb_imgui_save_u13(void) { u13_save_prefs(); cursors_repaint_all(); }
-static void cb_imgui_drag_start(void) {
-    if (!g_netBar || g_hudDragging) return;
-    RECT wr; GetWindowRect(g_netBar, &wr);
-    GetCursorPos(&g_hudDragStart);
-    g_hudDragOrigX = wr.left; g_hudDragOrigY = wr.top;
-    g_hudDragging = 1;
-    SetCapture(g_netBar);
-}
-static void cb_imgui_open_menu(void) { if (g_netBar) bar_show_menu(g_netBar); }
-static int cb_imgui_capture_grid(char *targetOut, int targetCap, int *patOut, int *tickOut, int *yOut) {
-    POINT pt; int ctx = -1, x = 0, y = 0;
-    GetCursorPos(&pt);
-    if (cur_from_screen(1, pt, &ctx, &x, &y)) {
-        int bar = (x >= 0 ? x / 384 : 0) + 1;
-        int trk = y / 100;
-        if (targetOut && targetCap > 0) sprintf_s(targetOut, (size_t)targetCap, "PL T%d B:%d", trk, bar);
-        if (patOut) *patOut = ctx;
-        if (tickOut) *tickOut = x;
-        if (yOut) *yOut = y;
-        return 1;
+
+static void cb_imgui_apply_profile(const char *newNameUtf8, COLORREF newRgb) {
+    wchar_t rawW[96], cleanW[FLIM_NAME_MAX + 1];
+    char escName[192], msg[384];
+    g_myColorRgb = newRgb;
+    u13_save_prefs();
+    if (newNameUtf8 && newNameUtf8[0]) {
+        MultiByteToWideChar(CP_UTF8, 0, newNameUtf8, -1, rawW, 96);
+        if (flim_sanitize_name(rawW, cleanW, FLIM_NAME_MAX + 1)) {
+            WideCharToMultiByte(CP_UTF8, 0, cleanW, -1, g_myName, sizeof(g_myName), NULL, NULL);
+            flimcfg_set(L"name", cleanW);
+        }
     }
-    if (cur_from_screen(0, pt, &ctx, &x, &y)) {
-        int bar = (x >= 0 ? x / 384 : 0) + 1;
-        if (targetOut && targetCap > 0) sprintf_s(targetOut, (size_t)targetCap, "Pat %d B:%d", ctx, bar);
-        if (patOut) *patOut = ctx;
-        if (tickOut) *tickOut = x;
-        if (yOut) *yOut = y;
-        return 1;
+    if (g_netState == NET_ON) {
+        json_esc(g_myName, escName, sizeof(escName));
+        sprintf_s(msg, sizeof(msg),
+                  "{\"t\":\"coop\",\"action\":\"profile.update\",\"data\":{\"name\":\"%s\",\"color\":\"%s\"}}",
+                  escName, g_myColorHex);
+        ws_send(msg);
     }
-    if (targetOut && targetCap > 0) strncpy_s(targetOut, (size_t)targetCap, "Geral", _TRUNCATE);
-    if (patOut) *patOut = -1;
-    if (tickOut) *tickOut = 0;
-    if (yOut) *yOut = 0;
-    return 0;
 }
 
 static void bar_render_imgui(HWND h) {
-    if (!g_imguiReady || !h) return;
+    if (!g_imguiReady || !h || g_modalOpen || g_hudDragging) return;
     char stUtf8[192] = "";
     char peersCopy[4096] = "";
     EnterCriticalSection(&g_netTextLock);
@@ -2819,21 +2787,14 @@ static void bar_render_imgui(HWND h) {
     ctx.peersJson = peersCopy;
     ctx.myName = g_myName;
     ctx.myId = g_myId;
-    ctx.curShape = &g_curShape;
-    ctx.curColorAuto = &g_curColorAuto;
-    ctx.curCustomRgb = &g_curCustomRgb;
+    ctx.myColorRgb = &g_myColorRgb;
     ctx.lagNudgeActive = &g_lagNudgeActive;
     ctx.lagNudgeDismissed = &g_lagNudgeDismissed;
     ctx.on_ws_send = cb_imgui_ws_send;
-    ctx.on_connect_click = cb_imgui_connect;
-    ctx.on_host_click = cb_imgui_host;
-    ctx.on_toggle_collapse = cb_imgui_toggle_collapse;
-    ctx.on_toggle_expand = cb_imgui_toggle_expand;
-    ctx.on_save_u13 = cb_imgui_save_u13;
-    ctx.on_drag_start = cb_imgui_drag_start;
-    ctx.on_open_menu = cb_imgui_open_menu;
-    ctx.on_capture_grid_target = cb_imgui_capture_grid;
-    flim_imgui_render(&ctx);
+    ctx.on_apply_profile = cb_imgui_apply_profile;
+
+    int act = flim_imgui_render(&ctx);
+    if (act != FLIM_ACT_NONE) PostMessageW(h, WM_FLIM_UI_ACTION, (WPARAM)act, 0);
 }
 
 static void bar_paint(HWND h) {
@@ -3502,26 +3463,66 @@ static void bar_show_menu(HWND h) {
     }
 }
 
-static void cursors_repaint_all(void);
-
 static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
-    if (g_imguiReady && !g_hudDragging && flim_imgui_wndproc(h, m, wp, lp)) {
-        if (m == WM_LBUTTONDOWN || m == WM_LBUTTONUP || m == WM_MOUSEMOVE || m == WM_MOUSEWHEEL ||
-            m == WM_KEYDOWN || m == WM_KEYUP || m == WM_CHAR) {
-            bar_render_imgui(h);
+    // Native Windows drag when grabbing the "::" handle (top-left 28x28) — smooth & impossible to stick to mouse
+    if (g_imguiReady && m == WM_LBUTTONDOWN) {
+        int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
+        if (y >= 0 && y < 28 && x >= 0 && x < 28) {
+            ReleaseCapture();
+            SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+            return 0;
         }
-        return TRUE;
+    }
+    if (g_imguiReady && !g_hudDragging && !g_modalOpen) {
+        if (flim_imgui_wndproc(h, m, wp, lp)) return TRUE;
     }
     switch (m) {
     case WM_PAINT: bar_paint(h); return 0;
     case WM_ERASEBKGND: return 1;
+    case WM_ENTERSIZEMOVE:
+        g_hudDragging = 1;
+        return 0;
+    case WM_EXITSIZEMOVE: {
+        g_hudDragging = 0;
+        if (g_mainForm && IsWindow(g_mainForm)) {
+            RECT flRc, wr;
+            GetWindowRect(g_mainForm, &flRc);
+            GetWindowRect(h, &wr);
+            g_hudOffX = wr.left - flRc.left;
+            g_hudOffY = wr.top - flRc.top;
+            hud_save_prefs();
+        }
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        g_hudDragging = 0;
+        return 0;
     case WM_FLIM_STATUS: InvalidateRect(h, NULL, FALSE); return 0;
+    case WM_FLIM_UI_ACTION: {
+        int act = (int)wp;
+        if (act == FLIM_ACT_CONNECT) { g_modalOpen = 1; bar_clicked(h); g_modalOpen = 0; }
+        else if (act == FLIM_ACT_HOST) { g_modalOpen = 1; host_clicked(h, 0); g_modalOpen = 0; }
+        else if (act == FLIM_ACT_HOST_CTRL) { g_modalOpen = 1; host_clicked(h, 1); g_modalOpen = 0; }
+        else if (act == FLIM_ACT_OPEN_MENU) { g_modalOpen = 1; bar_show_menu(h); g_modalOpen = 0; }
+        else if (act == FLIM_ACT_TOGGLE_COLLAPSE) {
+            g_hudCollapsed = !g_hudCollapsed;
+            if (g_hudCollapsed) g_hudExpanded = 0;
+            hud_save_prefs();
+            bar_layout();
+        } else if (act == FLIM_ACT_TOGGLE_EXPAND) {
+            if (g_hudCollapsed) g_hudCollapsed = 0;
+            g_hudExpanded = !g_hudExpanded;
+            bar_layout();
+        }
+        InvalidateRect(h, NULL, FALSE);
+        return 0;
+    }
     case WM_FLIM_HOSTED: {
         static int showing = 0;
         if (showing || !g_hostedText[0]) return 0;
-        showing = 1;
+        showing = 1; g_modalOpen = 1;
         DialogBoxParamW(g_hinst, MAKEINTRESOURCEW(IDD_HOSTED), g_mainForm ? g_mainForm : h, hosted_proc, 0);
-        showing = 0;
+        g_modalOpen = 0; showing = 0;
         return 0;
     }
     case WM_FLIM_ALERT: {
@@ -3533,7 +3534,9 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         info = g_alertInfo;
         LeaveCriticalSection(&g_netTextLock);
         if (!w[0]) return 0;
+        g_modalOpen = 1;
         MessageBoxW(g_mainForm ? g_mainForm : h, w, L"flim", MB_OK | (info ? MB_ICONINFORMATION : MB_ICONWARNING));
+        g_modalOpen = 0;
         return 0;
     }
     case WM_NOTIFY:
@@ -3554,9 +3557,10 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if (g_imguiReady) { flim_imgui_shutdown(); g_imguiReady = 0; }
         return 0;
     case WM_TIMER:
+        if (g_modalOpen) return 0;
         if (wp == CUR_TIMER) {
             if (g_netState == NET_ON) { cursor_update(); glow_update(); }
-            if (g_imguiReady && IsWindowVisible(h)) {
+            if (g_imguiReady && IsWindowVisible(h) && !g_hudDragging) {
                 POINT pt; RECT wr;
                 GetCursorPos(&pt); GetWindowRect(h, &wr);
                 if (g_hudExpanded || PtInRect(&wr, pt)) bar_render_imgui(h);
@@ -3577,22 +3581,6 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 }
                 prevOvKey = down;
             }
-            {   // Quick Sticky Note shortcut: Ctrl+Alt+N captures Piano Roll / Playlist coordinate
-                static int prevStickyKey = 0;
-                int down = (GetAsyncKeyState(VK_CONTROL) < 0) && (GetAsyncKeyState(VK_MENU) < 0) && (GetAsyncKeyState('N') < 0);
-                HWND fg = GetForegroundWindow();
-                if (down && !prevStickyKey && (fg == g_mainForm || fg == h)) {
-                    char target[48]; int pat = -1, tick = 0, gy = 0;
-                    cb_imgui_capture_grid(target, sizeof(target), &pat, &tick, &gy);
-                    g_hudCollapsed = 0;
-                    g_hudExpanded = 1;
-                    bar_layout();
-                    flim_imgui_open_sticky_tab(target, pat, tick, gy);
-                    SetForegroundWindow(h);
-                    InvalidateRect(h, NULL, FALSE);
-                }
-                prevStickyKey = down;
-            }
             if (g_netState == NET_ON) {
                 ULONGLONG now64 = GetTickCount64();
                 if (now64 - g_lastPingSent >= 3000) {
@@ -3602,7 +3590,7 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                     ws_send(pm);
                 }
             }
-            if (g_imguiReady && IsWindowVisible(h)) bar_render_imgui(h);
+            if (g_imguiReady && IsWindowVisible(h) && !g_hudDragging) bar_render_imgui(h);
             else if (bar_timer_text(tt, 48, &cool, &last) || g_timerRc.right) InvalidateRect(h, NULL, FALSE);
         }
         return 0;
@@ -3614,6 +3602,7 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return TRUE;
     }
     case WM_MOUSEMOVE: {
+        if (g_imguiReady) { bar_render_imgui(h); return 0; }
         if (g_hudDragging) {
             POINT pt; GetCursorPos(&pt);
             RECT flRc, cur;
@@ -3627,12 +3616,10 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             SetWindowPos(h, NULL, nx, ny, w, hh, SWP_NOZORDER | SWP_NOACTIVATE);
             return 0;
         }
-        if (g_imguiReady) { bar_render_imgui(h); return 0; }
         int x = (short)LOWORD(lp), on = bar_btn_at(x);
         if (on != g_btnHover) { g_btnHover = on; InvalidateRect(h, NULL, FALSE); }
         if (on) { TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE, h, 0 }; TrackMouseEvent(&t); }
         else if (!g_hudCollapsed && x >= bar_btns_end() && g_netState == NET_ON) {
-            // over the status: what everyone is working on, in FL's hint bar (like FL's own controls)
             static char last[1200];
             char where[1200];
             focus_summary(where, sizeof(where), "   |   ");
@@ -3648,7 +3635,6 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if (b) {
             g_btnDown = b; SetCapture(h); InvalidateRect(h, NULL, FALSE);
         } else {
-            // Start dragging the floating HUD
             RECT wr; GetWindowRect(h, &wr);
             GetCursorPos(&g_hudDragStart);
             g_hudDragOrigX = wr.left; g_hudDragOrigY = wr.top;
@@ -3658,9 +3644,17 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_RBUTTONUP:
+        if (g_imguiReady) { bar_render_imgui(h); return 0; }
         bar_show_menu(h);
         return 0;
+    case WM_KEYDOWN:
+    case WM_KEYUP:
+    case WM_CHAR:
+    case WM_MOUSEWHEEL:
+        if (g_imguiReady) { bar_render_imgui(h); return 0; }
+        break;
     case WM_LBUTTONUP:
+        if (g_imguiReady) { bar_render_imgui(h); return 0; }
         if (g_hudDragging) {
             g_hudDragging = 0;
             ReleaseCapture();
@@ -5016,6 +5010,22 @@ static void on_cursor(const char *m) {
 static COLORREF cursor_color(const char *id) {
     static const COLORREF pal[] = { RGB(0xff, 0x8a, 0x3d), RGB(0x3d, 0xc8, 0xff), RGB(0xb4, 0x6c, 0xff), RGB(0x5c, 0xe0, 0x7a),
                                     RGB(0xff, 0x5c, 0x8a), RGB(0xff, 0xd2, 0x3d), RGB(0x3d, 0xff, 0xd8), RGB(0xff, 0x6c, 0xff) };
+    if (id && id[0] && g_peersJson[0]) {
+        char pat[96];
+        sprintf_s(pat, sizeof(pat), "\"id\":\"%s\"", id);
+        const char *p = strstr(g_peersJson, pat);
+        if (p) {
+            const char *end = strchr(p, '}');
+            const char *cp = strstr(p, "\"color\":\"#");
+            if (cp && (!end || cp < end)) {
+                char hx[7];
+                memcpy(hx, cp + 10, 6); hx[6] = 0;
+                char *ep = NULL;
+                unsigned long rgb = strtoul(hx, &ep, 16);
+                if (ep && *ep == 0) return RGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+            }
+        }
+    }
     uint64_t h = fnv_add(1469598103934665603ull, id, strlen(id));
     return pal[h % (sizeof(pal) / sizeof(pal[0]))];
 }
@@ -5023,13 +5033,7 @@ static HFONT cursor_font(int sc) {
     return CreateFontW(-13 * sc / 100, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
 }
 
-static void cursors_repaint_all(void) {
-    EnterCriticalSection(&g_netTextLock);
-    for (int i = 0; i < g_ncur; i++) if (g_cur[i].ov) InvalidateRect(g_cur[i].ov, NULL, FALSE);
-    LeaveCriticalSection(&g_netTextLock);
-}
-
-// Cursor + name label; everything in CUR_KEY is see-through. Supports U13 shape/color/text preferences.
+// Cursor + name label; everything in CUR_KEY is see-through. Uses each peer's synced color.
 static LRESULT CALLBACK cursor_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_NCHITTEST) return HTTRANSPARENT;
     if (m == WM_PAINT) {
@@ -5039,48 +5043,30 @@ static LRESULT CALLBACK cursor_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         SIZE ts;
         wchar_t name[64];
         int sc = (int)(intptr_t)GetPropW(h, L"sc"), n, k;
-        COLORREF baseClr = !g_curColorAuto ? g_curCustomRgb
-                                           : (COLORREF)GetWindowLongPtrW(h, GWLP_USERDATA);
+        COLORREF baseClr = (COLORREF)GetWindowLongPtrW(h, GWLP_USERDATA);
         HBRUSH bk = CreateSolidBrush(CUR_KEY), br = CreateSolidBrush(baseClr);
         HBRUSH pillBr = CreateSolidBrush(RGB(0x14, 0x16, 0x1A));
         HPEN pen = CreatePen(PS_SOLID, 1, RGB(0x20, 0x20, 0x20));
-        HPEN clrPen = CreatePen(PS_SOLID, 2, baseClr);
         HPEN pillPen = CreatePen(PS_SOLID, 1, baseClr);
         HFONT f = cursor_font(sc);
         HGDIOBJ of, op, ob;
+        POINT arrow[7] = { {0, 0}, {0, 16}, {4, 12}, {7, 19}, {10, 18}, {7, 11}, {12, 11} };
         GetClientRect(h, &rc);
         FillRect(dc, &rc, bk);
         op = SelectObject(dc, pen); ob = SelectObject(dc, br); of = SelectObject(dc, f);
-        if (g_curShape == 1) { // Mao (simplified pointer hand)
-            POINT hand[8] = { {4,0}, {7,0}, {7,7}, {13,7}, {13,15}, {4,15}, {1,10}, {4,7} };
-            for (k = 0; k < 8; k++) { hand[k].x = hand[k].x * sc / 100; hand[k].y = hand[k].y * sc / 100; }
-            Polygon(dc, hand, 8);
-        } else if (g_curShape == 2) { // Mira (+)
-            int r = 7 * sc / 100;
-            SelectObject(dc, clrPen);
-            MoveToEx(dc, r, 0, NULL); LineTo(dc, r, r * 2);
-            MoveToEx(dc, 0, r, NULL); LineTo(dc, r * 2, r);
-            SelectObject(dc, pen);
-        } else if (g_curShape == 3) { // Circulo
-            int d = 13 * sc / 100;
-            Ellipse(dc, 0, 0, d, d);
-        } else { // Seta (default)
-            POINT arrow[7] = { {0, 0}, {0, 16}, {4, 12}, {7, 19}, {10, 18}, {7, 11}, {12, 11} };
-            for (k = 0; k < 7; k++) { arrow[k].x = arrow[k].x * sc / 100; arrow[k].y = arrow[k].y * sc / 100; }
-            Polygon(dc, arrow, 7);
-        }
+        for (k = 0; k < 7; k++) { arrow[k].x = arrow[k].x * sc / 100; arrow[k].y = arrow[k].y * sc / 100; }
+        Polygon(dc, arrow, 7);
         n = GetWindowTextW(h, name, 64);
         GetTextExtentPoint32W(dc, name, n, &ts);
         lb.left = 12 * sc / 100; lb.top = 16 * sc / 100;
         lb.right = lb.left + ts.cx + 8 * sc / 100; lb.bottom = lb.top + ts.cy + 2 * sc / 100;
-        // Dark pill with baseClr border & text so cursor and chat/label color stay synced & legible
         SelectObject(dc, pillBr); SelectObject(dc, pillPen);
         RoundRect(dc, lb.left, lb.top, lb.right, lb.bottom, 6 * sc / 100, 6 * sc / 100);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, baseClr);
         TextOutW(dc, lb.left + 4 * sc / 100, lb.top + 1 * sc / 100, name, n);
         SelectObject(dc, of); SelectObject(dc, op); SelectObject(dc, ob);
-        DeleteObject(f); DeleteObject(clrPen); DeleteObject(pillPen); DeleteObject(pillBr); DeleteObject(pen); DeleteObject(br); DeleteObject(bk);
+        DeleteObject(f); DeleteObject(pillPen); DeleteObject(pillBr); DeleteObject(pen); DeleteObject(br); DeleteObject(bk);
         EndPaint(h, &ps);
         return 0;
     }
@@ -5158,6 +5144,12 @@ static void cursor_update(void) {
             strcpy_s(c->name, sizeof(c->name), name);
             if (!(c->ov = cursor_window(c->id, name))) continue;
             c->lastSx = -99999; c->lastSy = -99999;
+        } else {
+            COLORREF wantClr = cursor_color(c->id);
+            if ((COLORREF)GetWindowLongPtrW(c->ov, GWLP_USERDATA) != wantClr) {
+                SetWindowLongPtrW(c->ov, GWLP_USERDATA, (LONG_PTR)wantClr);
+                InvalidateRect(c->ov, NULL, FALSE);
+            }
         }
         if (s.x != c->lastSx || s.y != c->lastSy || !IsWindowVisible(c->ov)) {
             c->lastSx = s.x; c->lastSy = s.y;
@@ -7877,14 +7869,14 @@ static DWORD WINAPI netThread(LPVOID p) {
     if (r->host) {
         json_esc(r->owner, own, sizeof(own));
         sprintf_s(hello, sizeof(hello),
-            "{\"t\":\"host\",\"password\":\"%s\"%s%s%s,\"notes\":\"%s\",\"ver\":\"%s\",\"user\":{\"id\":\"%s\",\"name\":\"%s\"}}",
-            pw, own[0] ? ",\"owner\":\"" : "", own, own[0] ? "\"" : "", g_hostMerge ? "merge" : "lock", FLIM_VERSION, g_myId, name);
+            "{\"t\":\"host\",\"password\":\"%s\"%s%s%s,\"notes\":\"%s\",\"ver\":\"%s\",\"user\":{\"id\":\"%s\",\"name\":\"%s\",\"color\":\"%s\"}}",
+            pw, own[0] ? ",\"owner\":\"" : "", own, own[0] ? "\"" : "", g_hostMerge ? "merge" : "lock", FLIM_VERSION, g_myId, name, g_myColorHex);
         SecureZeroMemory(own, sizeof(own));
         logmsg("hosting on %s%s as %s (%s)", u.shown, r->owner[0] ? " (owner: session 00)" : "", g_myName, g_myId);
     } else {
         sprintf_s(hello, sizeof(hello),
-            "{\"t\":\"join\",\"session\":\"%s\",\"password\":\"%s\",\"ver\":\"%s\",\"caps\":[\"notes.merge\"]%s%s%s,\"user\":{\"id\":\"%s\",\"name\":\"%s\"}}",
-            sess, pw, FLIM_VERSION, g_resumeToken[0] ? ",\"resume\":\"" : "", g_resumeToken, g_resumeToken[0] ? "\"" : "", g_myId, name);
+            "{\"t\":\"join\",\"session\":\"%s\",\"password\":\"%s\",\"ver\":\"%s\",\"caps\":[\"notes.merge\"]%s%s%s,\"user\":{\"id\":\"%s\",\"name\":\"%s\",\"color\":\"%s\"}}",
+            sess, pw, FLIM_VERSION, g_resumeToken[0] ? ",\"resume\":\"" : "", g_resumeToken, g_resumeToken[0] ? "\"" : "", g_myId, name, g_myColorHex);
         logmsg("joining session %s on %s as %s (%s)", sess, u.shown, g_myName, g_myId);
     }
     ws_send(hello);

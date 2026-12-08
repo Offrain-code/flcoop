@@ -2,7 +2,7 @@ import crypto from "crypto";
 import { WebSocket } from "ws";
 import { addWsEgress } from "./egress";
 import {
-  CoopCheckItem, CoopComment, CoopDecision, CoopPollView, CoopSplitEntry,
+  CoopChatMessage, CoopHistoryItem, CoopPollView,
   LOCK_TTL_MS, NotesMode, Op, PeerInfo, Role, ServerMsg, UnitKey, UserInfo,
 } from "./protocol";
 
@@ -19,25 +19,35 @@ interface InternalPoll {
   votes: Map<string, number>; // userId -> optionIdx
 }
 
-interface InternalSplit {
-  id: string;
-  name: string;
-  ops: number;
-  notes: number;
-  params: number;
-  clips: number;
-  other: number;
+interface InternalHistory extends CoopHistoryItem {
+  userId?: string;
+  opGroup?: string;
+  opCount?: number;
 }
 
 interface LeaveMark {
-  seq: number;
-  comments: number;
-  decisions: number;
+  ops: number;
+  chat: number;
+  history: number;
   at: number;
 }
 
 function cleanText(v: unknown, max: number): string {
   return String(v ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max);
+}
+
+function cleanName(v: unknown): string {
+  return String(v ?? "").replace(/[\u0000-\u001f\u007f"\\<>]/g, "").trim().slice(0, 24);
+}
+
+function cleanColor(v: unknown): string {
+  const s = String(v ?? "").trim().replace(/^#/, "");
+  return /^[0-9a-fA-F]{6}$/.test(s) ? `#${s.toUpperCase()}` : "";
+}
+
+function fmtHHMM(ts: number): string {
+  const d = new Date(ts);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
 export interface Client {
@@ -88,16 +98,15 @@ export class Session {
   private onEmpty: () => void;
   private leaderGraceTimer: NodeJS.Timeout | null = null;
   private leaderGraceMs: number;
-  // Phase 3 Step 2: collaborative overlay state (per-session isolated)
+  // Collaborative overlay state (per-session isolated)
   private readonly startedAt = Date.now();
   private nextCoopId = 1;
   private polls: InternalPoll[] = [];
-  private comments: CoopComment[] = [];
-  private decisions: CoopDecision[] = [];
-  private checklist: CoopCheckItem[] = [];
-  private splits = new Map<string, InternalSplit>();
+  private chat: CoopChatMessage[] = [];
+  private history: InternalHistory[] = [];
   private leaveMarks = new Map<string, LeaveMark>();
   private totalEditOps = 0;
+  private lastOpHistoryBroadcast = 0;
 
   constructor(code: string, password: string, leader: Client, endsAt: number | null, onEmpty: () => void,
               notesMode: NotesMode = "lock", leaderGraceMs = 0, hostVersion = "") {
@@ -153,7 +162,12 @@ export class Session {
   }
 
   private peers(): PeerInfo[] {
-    return [...this.clients].map((c) => ({ id: c.user.id, name: c.user.name, role: c.role }));
+    return [...this.clients].map((c) => ({
+      id: c.user.id,
+      name: c.user.name,
+      role: c.role,
+      ...(c.user.color ? { color: c.user.color } : {}),
+    }));
   }
 
   private broadcast(msg: ServerMsg, except?: Client): void {
@@ -168,6 +182,51 @@ export class Session {
     return undefined;
   }
 
+  private pushHistory(by: string, color: string, text: string): void {
+    const now = Date.now();
+    this.history.push({ id: this.nextCoopId++, by, color, text, time: fmtHHMM(now), at: now });
+    if (this.history.length > 80) this.history.shift();
+  }
+
+  private recordEditHistory(user: UserInfo, kind: string): void {
+    this.totalEditOps += 1;
+    let grp = "alteracoes";
+    let verb = "fez alteracoes no projeto";
+    if (kind.startsWith("note")) { grp = "notes"; verb = "editou notas no Piano Roll"; }
+    else if (kind.startsWith("param")) { grp = "params"; verb = "ajustou parametros / mixer"; }
+    else if (kind.startsWith("clip") || kind.startsWith("pl.")) { grp = "clips"; verb = "editou clips na Playlist"; }
+    else if (kind.startsWith("chan") || kind.startsWith("plug")) { grp = "chan"; verb = "alterou canais / plugins"; }
+    else if (kind.startsWith("pat")) { grp = "pat"; verb = "alterou patterns"; }
+
+    const now = Date.now();
+    const last = this.history[this.history.length - 1];
+    if (last && last.userId === user.id && last.opGroup === grp && now - last.at < 20_000) {
+      last.opCount = (last.opCount ?? 1) + 1;
+      last.by = user.name;
+      last.color = user.color ?? "";
+      last.text = `${verb} (x${last.opCount})`;
+      last.at = now;
+      last.time = fmtHHMM(now);
+    } else {
+      this.history.push({
+        id: this.nextCoopId++,
+        by: user.name,
+        color: user.color ?? "",
+        text: verb,
+        time: fmtHHMM(now),
+        at: now,
+        userId: user.id,
+        opGroup: grp,
+        opCount: 1,
+      });
+      if (this.history.length > 80) this.history.shift();
+    }
+    if (now - this.lastOpHistoryBroadcast >= 2500) {
+      this.lastOpHistoryBroadcast = now;
+      this.broadcastCoopState();
+    }
+  }
+
   add(client: Client, resumeToken?: string, clientVer = ""): void {
     // Leader returning within grace period must present the secret resume token.
     if (client.user.id === this.leaderId && this.leaderGraceTimer && resumeToken &&
@@ -178,6 +237,8 @@ export class Session {
       client.role = "leader";
     }
     this.clients.add(client);
+    const catchup = this.buildCatchup(client.user.id);
+    this.pushHistory(client.user.name, client.user.color ?? "", client.role === "leader" ? "abriu a sessao" : "entrou na sessao");
     const mismatch = Boolean(this.hostVersion && clientVer && this.hostVersion !== clientVer);
     send(client.ws, {
       t: "welcome", session: this.code, role: client.role, you: client.user, peers: this.peers(), blob: this.blobKey,
@@ -188,10 +249,9 @@ export class Session {
     });
     send(client.ws, { t: "snapshot", flp: this.flp, epoch: this.epoch });
     send(client.ws, { t: "lock_state", locks: [...this.locks].map(([key, l]) => ({ key, owner: l.owner })) });
-    this.ensureSplit(client.user);
-    const catchup = this.buildCatchup(client.user.id);
     this.sendCoopState(client, catchup);
     this.broadcast({ t: "presence", peers: this.peers() }, client);
+    for (const c of this.clients) if (c !== client) this.sendCoopState(c);
   }
 
   // Leader seeds the initial project blob (host upload).
@@ -201,7 +261,6 @@ export class Session {
       return;
     }
     this.flp = flp;
-    // epoch unchanged for the initial seed; members already got it via welcome/snapshot
     this.broadcast({ t: "snapshot", flp: this.flp, epoch: this.epoch }, from);
   }
 
@@ -214,7 +273,9 @@ export class Session {
     this.flp = flp;
     this.epoch += 1;
     this.locks.clear();
+    this.pushHistory(from.user.name, from.user.color ?? "", "trocou o projeto (.flp)");
     this.broadcast({ t: "project_swap", flp, epoch: this.epoch }, from);
+    this.broadcastCoopState();
   }
 
   relayOp(from: Client, op: Op): void {
@@ -227,8 +288,8 @@ export class Session {
       }
     }
     this.seq += 1;
-    if (op.kind !== "cur" && op.kind !== "focus" && op.kind !== "state.req") {
-      this.recordSplitOp(from.user, op.kind);
+    if (op.kind !== "cur" && op.kind !== "focus" && op.kind !== "state.req" && op.kind !== "state.full") {
+      this.recordEditHistory(from.user, op.kind);
     }
     this.broadcast({ t: "op", seq: this.seq, from: from.user.id, op }, from);
   }
@@ -282,9 +343,9 @@ export class Session {
     const client = this.clientOf(ws);
     if (!client) return;
     this.leaveMarks.set(client.user.id, {
-      seq: this.totalEditOps,
-      comments: this.comments.length,
-      decisions: this.decisions.length,
+      ops: this.totalEditOps,
+      chat: this.chat.length,
+      history: this.history.length,
       at: Date.now(),
     });
     this.clients.delete(client);
@@ -300,7 +361,9 @@ export class Session {
     // leader leaving: immediate close if graceful (bye) or no grace period; otherwise hold room for leaderGraceMs.
     if (client.user.id === this.leaderId) {
       if (!graceful && this.leaderGraceMs > 0 && this.clients.size > 0) {
+        this.pushHistory(client.user.name, client.user.color ?? "", "perdeu conexao (aguardando reconexao)");
         this.broadcast({ t: "presence", peers: this.peers() });
+        this.broadcastCoopState();
         if (this.leaderGraceTimer) clearTimeout(this.leaderGraceTimer);
         this.leaderGraceTimer = setTimeout(() => {
           this.leaderGraceTimer = null;
@@ -321,7 +384,9 @@ export class Session {
       }
       this.clients.clear();
     } else {
+      this.pushHistory(client.user.name, client.user.color ?? "", "saiu da sessao");
       this.broadcast({ t: "presence", peers: this.peers() });
+      this.broadcastCoopState();
     }
 
     if (this.clients.size === 0) {
@@ -335,47 +400,17 @@ export class Session {
     return [...this.clients];
   }
 
-  // ---- Phase 3 Step 2: Collaborative Overlay State (S2, S5, S6, S7, S8, S9, S15, S16, U11, Sticky) ----
-
-  private ensureSplit(user: UserInfo): InternalSplit {
-    let s = this.splits.get(user.id);
-    if (!s) {
-      s = { id: user.id, name: user.name, ops: 0, notes: 0, params: 0, clips: 0, other: 0 };
-      this.splits.set(user.id, s);
-    } else {
-      s.name = user.name;
-    }
-    return s;
-  }
-
-  private recordSplitOp(user: UserInfo, kind: string): void {
-    const s = this.ensureSplit(user);
-    s.ops += 1;
-    this.totalEditOps += 1;
-    if (kind.startsWith("note")) s.notes += 1;
-    else if (kind.startsWith("param")) s.params += 1;
-    else if (kind.startsWith("clip") || kind.startsWith("pl.")) s.clips += 1;
-    else s.other += 1;
-  }
+  // ---- Collaborative Overlay State (Status, Chat, Votacao, Historico, Personalizar) ----
 
   private buildCatchup(userId: string): string {
     const mark = this.leaveMarks.get(userId);
     if (!mark) return "";
     this.leaveMarks.delete(userId);
-    const dOps = Math.max(0, this.totalEditOps - mark.seq);
-    const dCom = Math.max(0, this.comments.length - mark.comments);
-    const dDec = Math.max(0, this.decisions.length - mark.decisions);
-    if (dOps === 0 && dCom === 0 && dDec === 0) return "";
-    return `Enquanto fora: +${dOps} ops, +${dCom} comentarios, +${dDec} decisoes`;
-  }
-
-  private splitViews(): CoopSplitEntry[] {
-    const list = [...this.splits.values()].sort((a, b) => b.ops - a.ops);
-    const total = list.reduce((acc, x) => acc + x.ops, 0);
-    return list.map((x) => ({
-      id: x.id, name: x.name, ops: x.ops, notes: x.notes, params: x.params, clips: x.clips, other: x.other,
-      pct: total > 0 ? Math.round((x.ops * 100) / total) : 0,
-    }));
+    const dOps = Math.max(0, this.totalEditOps - mark.ops);
+    const dChat = Math.max(0, this.chat.length - mark.chat);
+    const dHist = Math.max(0, this.history.length - mark.history);
+    if (dOps === 0 && dChat === 0 && dHist === 0) return "";
+    return `Enquanto fora: +${dOps} edicoes, +${dChat} msgs no chat, +${dHist} eventos`;
   }
 
   private pollViewsFor(userId: string): CoopPollView[] {
@@ -407,23 +442,19 @@ export class Session {
     let bestIdx = 0;
     for (let i = 1; i < counts.length; i++) if (counts[i] > counts[bestIdx]) bestIdx = i;
     const winner = p.votes.size > 0 ? `${p.options[bestIdx]} (${counts[bestIdx]}/${p.votes.size})` : "sem votos";
-    this.decisions.push({
-      id: this.nextCoopId++,
-      by: p.by,
-      text: `[VOTACAO] ${p.question} -> ${winner}`,
-      at: Date.now(),
-    });
-    if (this.decisions.length > 40) this.decisions.shift();
+    this.pushHistory(p.by, "", `votacao "${p.question}" -> ${winner}`);
+  }
+
+  private historyViews(): CoopHistoryItem[] {
+    return this.history.map(({ id, by, color, text, time, at }) => ({ id, by, color, text, time, at }));
   }
 
   private sendCoopState(client: Client, catchup = ""): void {
     send(client.ws, {
       t: "coop_state",
       polls: this.pollViewsFor(client.user.id),
-      comments: this.comments,
-      decisions: this.decisions,
-      checklist: this.checklist,
-      splits: this.splitViews(),
+      chat: this.chat,
+      history: this.historyViews(),
       catchup,
       totalOps: this.totalEditOps,
       startedAt: this.startedAt,
@@ -434,43 +465,18 @@ export class Session {
     for (const c of this.clients) this.sendCoopState(c);
   }
 
-  private buildCsvExport(): string {
-    const rows = ["author,ops,notes,params,clips,other,share_pct"];
-    for (const s of this.splitViews()) {
-      const safeName = `"${s.name.replace(/"/g, '""')}"`;
-      rows.push(`${safeName},${s.ops},${s.notes},${s.params},${s.clips},${s.other},${s.pct}`);
-    }
-    return rows.join("\n") + "\n";
-  }
-
   private buildMdExport(): string {
     const durMin = Math.max(1, Math.round((Date.now() - this.startedAt) / 60_000));
     const lines: string[] = [
-      `# flim Session Summary (Slot ${this.code})`,
-      `- Duration: ~${durMin} min | Total edits: ${this.totalEditOps} ops`,
-      `- Participants: ${this.splitViews().map((s) => `${s.name} (${s.pct}%)`).join(", ") || "none"}`,
+      `# flim Session History (Slot ${this.code})`,
+      `- Duration: ~${durMin} min | Total edits: ${this.totalEditOps}`,
+      `- Online now: ${this.peers().map((p) => p.name).join(", ") || "none"}`,
       "",
-      "## Split-Sheet (S7)",
-      "| Author | Ops | Notes | Params | Clips | Share |",
-      "|---|---:|---:|---:|---:|---:|",
-      ...this.splitViews().map((s) => `| ${s.name} | ${s.ops} | ${s.notes} | ${s.params} | ${s.clips} | ${s.pct}% |`),
+      "## Historico da Sessao",
+      ...(this.history.length ? this.history.map((h) => `- [${h.time}] **${h.by}** ${h.text}`) : ["- (vazio)"]),
       "",
-      "## Decisions (S5)",
-      ...(this.decisions.length ? this.decisions.map((d) => `- **${d.by}:** ${d.text}`) : ["- (none)"]),
-      "",
-      "## Release Checklist (U11)",
-      ...(this.checklist.length
-        ? this.checklist.map((c) => `- [${c.done ? "x" : " "}] ${c.label}${c.locked ? " [LOCKED]" : ""} (${c.by})`)
-        : ["- (none)"]),
-      "",
-      "## Comments & Sticky Notes (S6 / S16)",
-      ...(this.comments.length
-        ? this.comments.map((c) => {
-            const tag = c.kind === "sticky" ? "[STICKY]" : c.kind === "nomination" ? "[REVIEW]" : "[NOTE]";
-            const loc = c.target ? ` @ ${c.target}` : "";
-            return `- [${c.resolved ? "x" : " "}] ${tag}${loc} **${c.by}:** ${c.text}`;
-          })
-        : ["- (none)"]),
+      "## Chat",
+      ...(this.chat.length ? this.chat.map((m) => `- [${m.time}] **${m.by}:** ${m.text}`) : ["- (vazio)"]),
       "",
     ];
     return lines.join("\n");
@@ -482,6 +488,52 @@ export class Session {
       case "sync":
         this.sendCoopState(from);
         return;
+
+      case "profile.update": {
+        const newName = cleanName(data.name);
+        const newColor = cleanColor(data.color);
+        let changed = false;
+        if (newName && newName !== from.user.name) {
+          const oldName = from.user.name;
+          from.user.name = newName;
+          this.pushHistory(newName, newColor || (from.user.color ?? ""), `mudou o nome (antes: ${oldName})`);
+          changed = true;
+        }
+        if (newColor && newColor !== (from.user.color ?? "")) {
+          from.user.color = newColor;
+          changed = true;
+        }
+        if (changed) {
+          // Keep existing chat messages from this user updated with their chosen color & name
+          for (const msg of this.chat) {
+            if (msg.fromId === from.user.id) {
+              msg.by = from.user.name;
+              msg.color = from.user.color ?? "";
+            }
+          }
+          this.broadcast({ t: "presence", peers: this.peers() });
+          this.broadcastCoopState();
+        }
+        return;
+      }
+
+      case "chat.send": {
+        const text = cleanText(data.text, 240);
+        if (!text) return;
+        const now = Date.now();
+        this.chat.push({
+          id: this.nextCoopId++,
+          fromId: from.user.id,
+          by: from.user.name,
+          color: from.user.color ?? "",
+          text,
+          time: fmtHHMM(now),
+          at: now,
+        });
+        if (this.chat.length > 100) this.chat.shift();
+        this.broadcastCoopState();
+        return;
+      }
 
       case "poll.create": {
         const question = cleanText(data.question, 96);
@@ -506,6 +558,7 @@ export class Session {
           votes: new Map(),
         });
         if (this.polls.length > 8) this.polls.shift();
+        this.pushHistory(from.user.name, from.user.color ?? "", `criou votacao "${question}"`);
         this.broadcastCoopState();
         return;
       }
@@ -530,89 +583,11 @@ export class Session {
         return;
       }
 
-      case "comment.add": {
-        const text = cleanText(data.text, 140);
-        if (!text) return;
-        const k = data.kind === "sticky" ? "sticky" : data.kind === "nomination" ? "nomination" : "comment";
-        const target = cleanText(data.target, 32);
-        const pat = typeof data.pat === "number" ? Math.trunc(data.pat) : -1;
-        const tick = typeof data.tick === "number" ? Math.trunc(data.tick) : 0;
-        const y = typeof data.y === "number" ? Math.trunc(data.y) : 0;
-        this.comments.push({
-          id: this.nextCoopId++,
-          by: from.user.name,
-          text,
-          kind: k,
-          target,
-          pat,
-          tick,
-          y,
-          resolved: false,
-          at: Date.now(),
-        });
-        if (this.comments.length > 40) this.comments.shift();
-        this.broadcastCoopState();
-        return;
-      }
-
-      case "comment.resolve": {
-        const id = Number(data.id);
-        const item = this.comments.find((c) => c.id === id);
-        if (!item) return;
-        item.resolved = typeof data.resolved === "boolean" ? data.resolved : !item.resolved;
-        this.broadcastCoopState();
-        return;
-      }
-
-      case "comment.del": {
-        const id = Number(data.id);
-        const idx = this.comments.findIndex((c) => c.id === id);
-        if (idx < 0) return;
-        this.comments.splice(idx, 1);
-        this.broadcastCoopState();
-        return;
-      }
-
-      case "decision.add": {
-        const text = cleanText(data.text, 140);
-        if (!text) return;
-        this.decisions.push({ id: this.nextCoopId++, by: from.user.name, text, at: Date.now() });
-        if (this.decisions.length > 40) this.decisions.shift();
-        this.broadcastCoopState();
-        return;
-      }
-
-      case "check.add": {
-        const label = cleanText(data.label, 64);
-        if (!label) return;
-        this.checklist.push({ id: this.nextCoopId++, label, done: false, locked: false, by: from.user.name });
-        if (this.checklist.length > 24) this.checklist.shift();
-        this.broadcastCoopState();
-        return;
-      }
-
-      case "check.toggle": {
-        const id = Number(data.id);
-        const item = this.checklist.find((c) => c.id === id);
-        if (!item) return;
-        if (typeof data.locked === "boolean") {
-          if (from.user.id !== this.leaderId) return; // only leader can lock/unlock release items
-          item.locked = data.locked;
-        }
-        if (typeof data.done === "boolean") {
-          if (item.locked && from.user.id !== this.leaderId) return;
-          item.done = data.done;
-        }
-        this.broadcastCoopState();
-        return;
-      }
-
       case "export": {
-        const fmt = data.format === "csv" ? "csv" : "md";
         const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-        const filename = fmt === "csv" ? `flim-split-${this.code}-${ts}.csv` : `flim-summary-${this.code}-${ts}.md`;
-        const content = fmt === "csv" ? this.buildCsvExport() : this.buildMdExport();
-        send(from.ws, { t: "coop_export", format: fmt, filename, content });
+        const filename = `flim-historico-${this.code}-${ts}.md`;
+        const content = this.buildMdExport();
+        send(from.ws, { t: "coop_export", format: "md", filename, content });
         return;
       }
     }

@@ -1,5 +1,6 @@
-// C++ + Dear ImGui (DirectX 11) HUD & 6-tab collaborative overlay for flim.
-// Dedicated swapchain on flim's own WS_POPUP window (zero hooks into FL Studio's renderer).
+// C++ + Dear ImGui (DirectX 11) HUD & 5-tab overlay for flim:
+//   STATUS | CHAT (WhatsApp style) | VOTACAO | HISTORICO (read-only auto log) | PERSONALIZAR (name + FL color wheel)
+// All modal/window actions are returned as deferred action codes so nothing ever re-enters NewFrame().
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shlobj.h>
@@ -11,7 +12,6 @@
 #include <string>
 #include <vector>
 #include <mutex>
-#include <algorithm>
 
 #include "../third_party/imgui/imgui.h"
 #include "../third_party/imgui/imgui_impl_win32.h"
@@ -30,6 +30,7 @@ static ID3D11DeviceContext    *g_d3dCtx   = nullptr;
 static IDXGISwapChain         *g_swap     = nullptr;
 static ID3D11RenderTargetView *g_rtv      = nullptr;
 static int                     g_initOk   = 0;
+static int                     g_inRender = 0;
 static int                     g_curW     = 0;
 static int                     g_curH     = 0;
 
@@ -47,71 +48,64 @@ struct OvPoll {
     int myVote = -1;
 };
 
-struct OvComment {
+struct OvChatMsg {
     int id = 0;
+    std::string fromId;
     std::string by;
+    std::string color;
     std::string text;
-    std::string kind;   // comment | nomination | sticky
-    std::string target; // e.g. "Pat 2 B:4"
-    int pat = -1;
-    int tick = 0;
-    int y = 0;
-    bool resolved = false;
+    std::string time;
 };
 
-struct OvDecision {
+struct OvHistoryItem {
     int id = 0;
     std::string by;
+    std::string color;
     std::string text;
-};
-
-struct OvCheck {
-    int id = 0;
-    std::string label;
-    bool done = false;
-    bool locked = false;
-    std::string by;
-};
-
-struct OvSplit {
-    std::string id;
-    std::string name;
-    int ops = 0, notes = 0, params = 0, clips = 0, other = 0, pct = 0;
+    std::string time;
 };
 
 struct OvState {
-    std::vector<OvPoll>     polls;
-    std::vector<OvComment>  comments;
-    std::vector<OvDecision> decisions;
-    std::vector<OvCheck>    checklist;
-    std::vector<OvSplit>    splits;
+    std::vector<OvPoll>        polls;
+    std::vector<OvChatMsg>     chat;
+    std::vector<OvHistoryItem> history;
     std::string catchup;
     int totalOps = 0;
-    std::string exportNotice;
-    ULONGLONG exportNoticeUntil = 0;
+    std::string notice;
+    ULONGLONG noticeUntil = 0;
 };
 
 static std::mutex g_ovMtx;
 static OvState    g_ov;
 
 // UI-local widget buffers (UI thread only)
-static int  g_activeTab = 0;
-static bool g_forceTabSwitch = false;
+static char g_chatInput[240]    = "";
+static int  g_lastChatCount     = 0;
+static bool g_chatScrollBottom  = false;
+
 static char g_pollQuestion[128] = "";
-static char g_pollOptA[48] = "Sim";
-static char g_pollOptB[48] = "Nao";
-static bool g_pollBlind = true;
-static int  g_pollDurIdx = 1; // 0=30s, 1=45s, 2=60s, 3=Manual
-static const int g_pollDurs[4] = { 30, 45, 60, 0 };
+static char g_pollOptA[48]      = "Sim";
+static char g_pollOptB[48]      = "Nao";
+static bool g_pollBlind         = true;
+static int  g_pollDurIdx        = 1; // 0=30s, 1=45s, 2=60s, 3=Manual
+static const int g_pollDurs[4]  = { 30, 45, 60, 0 };
 
-static char g_commentInput[160] = "";
-static int  g_commentFilter = 0; // 0=Todos, 1=Sticky, 2=Review
-static char g_stickyTarget[48] = "";
-static int  g_stickyPat = -1, g_stickyTick = 0, g_stickyY = 0;
-static bool g_focusCommentInput = false;
+static char  g_profName[64]     = "";
+static bool  g_profLoaded       = false;
+static float g_profCol[3]       = { 0.24f, 0.78f, 1.0f };
+static std::string g_profSavedMsg;
+static ULONGLONG   g_profSavedUntil = 0;
 
-static char g_decisionInput[160] = "";
-static char g_checkInput[80] = "";
+// ---------------- Color helpers ----------------
+static ImVec4 parse_hex_color(const std::string &hex, ImVec4 fallback) {
+    const char *s = hex.c_str();
+    if (*s == '#') s++;
+    if (strlen(s) != 6) return fallback;
+    char *end = nullptr;
+    unsigned long v = strtoul(s, &end, 16);
+    if (!end || *end != 0) return fallback;
+    return ImVec4(((v >> 16) & 0xFF) / 255.0f, ((v >> 8) & 0xFF) / 255.0f, (v & 0xFF) / 255.0f, 1.0f);
+}
 
 // ---------------- Minimal safe JSON scanner ----------------
 static void skip_ws(const char *&p) {
@@ -260,14 +254,13 @@ static std::string save_export_file(const std::string &filename, const std::stri
     dir += L"\\exports";
     CreateDirectoryW(dir.c_str(), nullptr);
 
-    // Strip any path separators from filename for safety
     std::string safeName;
     for (char c : filename) {
         if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
             safeName.push_back('_');
         else safeName.push_back(c);
     }
-    if (safeName.empty()) safeName = "flim-export.txt";
+    if (safeName.empty()) safeName = "flim-historico.md";
 
     int wlen = MultiByteToWideChar(CP_UTF8, 0, safeName.c_str(), -1, nullptr, 0);
     std::wstring wname((size_t)wlen, 0);
@@ -316,12 +309,12 @@ static void apply_flim_monochrome_theme() {
     ImVec4 *c = s.Colors;
     c[ImGuiCol_Text]                 = ImVec4(0.94f, 0.95f, 0.96f, 1.00f);
     c[ImGuiCol_TextDisabled]         = ImVec4(0.55f, 0.57f, 0.61f, 1.00f);
-    c[ImGuiCol_WindowBg]             = ImVec4(0.067f, 0.071f, 0.078f, 1.00f); // #111214
+    c[ImGuiCol_WindowBg]             = ImVec4(0.067f, 0.071f, 0.078f, 1.00f);
     c[ImGuiCol_ChildBg]              = ImVec4(0.085f, 0.090f, 0.100f, 1.00f);
     c[ImGuiCol_PopupBg]              = ImVec4(0.085f, 0.090f, 0.100f, 0.98f);
-    c[ImGuiCol_Border]               = ImVec4(0.220f, 0.235f, 0.267f, 1.00f); // #383C44
-    c[ImGuiCol_FrameBg]              = ImVec4(0.106f, 0.114f, 0.129f, 1.00f); // #1B1D21
-    c[ImGuiCol_FrameBgHovered]       = ImVec4(0.157f, 0.169f, 0.192f, 1.00f); // #282B31
+    c[ImGuiCol_Border]               = ImVec4(0.220f, 0.235f, 0.267f, 1.00f);
+    c[ImGuiCol_FrameBg]              = ImVec4(0.106f, 0.114f, 0.129f, 1.00f);
+    c[ImGuiCol_FrameBgHovered]       = ImVec4(0.157f, 0.169f, 0.192f, 1.00f);
     c[ImGuiCol_FrameBgActive]        = ImVec4(0.200f, 0.215f, 0.245f, 1.00f);
     c[ImGuiCol_Button]               = ImVec4(0.106f, 0.114f, 0.129f, 1.00f);
     c[ImGuiCol_ButtonHovered]        = ImVec4(0.180f, 0.195f, 0.225f, 1.00f);
@@ -333,12 +326,7 @@ static void apply_flim_monochrome_theme() {
     c[ImGuiCol_TabHovered]           = ImVec4(0.200f, 0.215f, 0.245f, 1.00f);
     c[ImGuiCol_TabSelected]          = ImVec4(0.240f, 0.260f, 0.295f, 1.00f);
     c[ImGuiCol_CheckMark]            = ImVec4(0.94f, 0.95f, 0.96f, 1.00f);
-    c[ImGuiCol_SliderGrab]           = ImVec4(0.70f, 0.72f, 0.76f, 1.00f);
-    c[ImGuiCol_SliderGrabActive]     = ImVec4(0.94f, 0.95f, 0.96f, 1.00f);
     c[ImGuiCol_Separator]            = ImVec4(0.220f, 0.235f, 0.267f, 1.00f);
-    c[ImGuiCol_TableHeaderBg]        = ImVec4(0.120f, 0.128f, 0.145f, 1.00f);
-    c[ImGuiCol_TableBorderStrong]    = ImVec4(0.220f, 0.235f, 0.267f, 1.00f);
-    c[ImGuiCol_TableBorderLight]     = ImVec4(0.160f, 0.170f, 0.195f, 1.00f);
 }
 
 // ---------------- C API implementation ----------------
@@ -369,7 +357,6 @@ extern "C" int flim_imgui_init(HWND hwnd, int w, int h) {
         nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 2,
         D3D11_SDK_VERSION, &sd, &g_swap, &g_d3dDev, &fl, &g_d3dCtx);
     if (FAILED(hr)) {
-        // Fallback to WARP software rasterizer if GPU device fails inside DAW
         hr = D3D11CreateDeviceAndSwapChain(
             nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 2,
             D3D11_SDK_VERSION, &sd, &g_swap, &g_d3dDev, &fl, &g_d3dCtx);
@@ -380,7 +367,7 @@ extern "C" int flim_imgui_init(HWND hwnd, int w, int h) {
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
-    io.IniFilename = nullptr; // flim.ini handles all persistence
+    io.IniFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     apply_flim_monochrome_theme();
 
@@ -406,7 +393,7 @@ extern "C" void flim_imgui_shutdown(void) {
 }
 
 extern "C" void flim_imgui_resize(int w, int h) {
-    if (!g_initOk || !g_swap || w <= 0 || h <= 0) return;
+    if (!g_initOk || !g_swap || w <= 0 || h <= 0 || g_inRender) return;
     if (w == g_curW && h == g_curH) return;
     cleanup_rtv();
     g_swap->ResizeBuffers(0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN, 0);
@@ -416,29 +403,14 @@ extern "C" void flim_imgui_resize(int w, int h) {
 }
 
 extern "C" int flim_imgui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (!g_initOk) return 0;
-    if (ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp)) return 1;
-    return 0;
-}
-
-extern "C" int flim_imgui_wants_keyboard(void) {
-    if (!g_initOk) return 0;
-    return ImGui::GetIO().WantTextInput ? 1 : 0;
+    if (!g_initOk || g_inRender) return 0;
+    return ImGui_ImplWin32_WndProcHandler(hwnd, msg, wp, lp) ? 1 : 0;
 }
 
 extern "C" void flim_imgui_reset_state(void) {
     std::lock_guard<std::mutex> lk(g_ovMtx);
     g_ov = OvState();
-}
-
-extern "C" void flim_imgui_open_sticky_tab(const char *target, int pat, int tick, int y) {
-    g_activeTab = 2; // COMENTARIOS
-    g_forceTabSwitch = true;
-    strncpy_s(g_stickyTarget, sizeof(g_stickyTarget), target ? target : "", _TRUNCATE);
-    g_stickyPat = pat;
-    g_stickyTick = tick;
-    g_stickyY = y;
-    g_focusCommentInput = true;
+    g_lastChatCount = 0;
 }
 
 // ---------------- Parse server coop_state JSON ----------------
@@ -454,8 +426,7 @@ extern "C" void flim_imgui_on_coop_state(const char *json) {
         if (*p == '}') break;
         std::string key;
         if (!parse_jstr(p, key)) break;
-        skip_ws(p);
-        if (*p == ':') p++;
+        skip_ws(p); if (*p == ':') p++;
         skip_ws(p);
 
         if (key == "catchup") {
@@ -465,16 +436,13 @@ extern "C" void flim_imgui_on_coop_state(const char *json) {
         } else if (key == "polls" && *p == '[') {
             p++;
             while (*p) {
-                skip_ws(p);
-                if (*p == ']') { p++; break; }
+                skip_ws(p); if (*p == ']') { p++; break; }
                 if (*p == '{') {
                     p++;
                     OvPoll pl;
                     while (*p) {
-                        skip_ws(p);
-                        if (*p == '}') { p++; break; }
-                        std::string k;
-                        if (!parse_jstr(p, k)) break;
+                        skip_ws(p); if (*p == '}') { p++; break; }
+                        std::string k; if (!parse_jstr(p, k)) break;
                         skip_ws(p); if (*p == ':') p++;
                         skip_ws(p);
                         if (k == "id") parse_jint(p, pl.id);
@@ -506,108 +474,52 @@ extern "C" void flim_imgui_on_coop_state(const char *json) {
                 } else skip_jval(p);
                 skip_ws(p); if (*p == ',') p++;
             }
-        } else if (key == "comments" && *p == '[') {
+        } else if (key == "chat" && *p == '[') {
             p++;
             while (*p) {
-                skip_ws(p);
-                if (*p == ']') { p++; break; }
+                skip_ws(p); if (*p == ']') { p++; break; }
                 if (*p == '{') {
                     p++;
-                    OvComment cm;
+                    OvChatMsg cm;
                     while (*p) {
                         skip_ws(p); if (*p == '}') { p++; break; }
                         std::string k; if (!parse_jstr(p, k)) break;
                         skip_ws(p); if (*p == ':') p++;
                         skip_ws(p);
                         if (k == "id") parse_jint(p, cm.id);
+                        else if (k == "fromId") parse_jstr(p, cm.fromId);
                         else if (k == "by") parse_jstr(p, cm.by);
+                        else if (k == "color") parse_jstr(p, cm.color);
                         else if (k == "text") parse_jstr(p, cm.text);
-                        else if (k == "kind") parse_jstr(p, cm.kind);
-                        else if (k == "target") parse_jstr(p, cm.target);
-                        else if (k == "pat") parse_jint(p, cm.pat);
-                        else if (k == "tick") parse_jint(p, cm.tick);
-                        else if (k == "y") parse_jint(p, cm.y);
-                        else if (k == "resolved") parse_jbool(p, cm.resolved);
+                        else if (k == "time") parse_jstr(p, cm.time);
                         else skip_jval(p);
                         skip_ws(p); if (*p == ',') p++;
                     }
-                    next.comments.push_back(std::move(cm));
+                    next.chat.push_back(std::move(cm));
                 } else skip_jval(p);
                 skip_ws(p); if (*p == ',') p++;
             }
-        } else if (key == "decisions" && *p == '[') {
+        } else if (key == "history" && *p == '[') {
             p++;
             while (*p) {
-                skip_ws(p);
-                if (*p == ']') { p++; break; }
+                skip_ws(p); if (*p == ']') { p++; break; }
                 if (*p == '{') {
                     p++;
-                    OvDecision d;
+                    OvHistoryItem hi;
                     while (*p) {
                         skip_ws(p); if (*p == '}') { p++; break; }
                         std::string k; if (!parse_jstr(p, k)) break;
                         skip_ws(p); if (*p == ':') p++;
                         skip_ws(p);
-                        if (k == "id") parse_jint(p, d.id);
-                        else if (k == "by") parse_jstr(p, d.by);
-                        else if (k == "text") parse_jstr(p, d.text);
+                        if (k == "id") parse_jint(p, hi.id);
+                        else if (k == "by") parse_jstr(p, hi.by);
+                        else if (k == "color") parse_jstr(p, hi.color);
+                        else if (k == "text") parse_jstr(p, hi.text);
+                        else if (k == "time") parse_jstr(p, hi.time);
                         else skip_jval(p);
                         skip_ws(p); if (*p == ',') p++;
                     }
-                    next.decisions.push_back(std::move(d));
-                } else skip_jval(p);
-                skip_ws(p); if (*p == ',') p++;
-            }
-        } else if (key == "checklist" && *p == '[') {
-            p++;
-            while (*p) {
-                skip_ws(p);
-                if (*p == ']') { p++; break; }
-                if (*p == '{') {
-                    p++;
-                    OvCheck ch;
-                    while (*p) {
-                        skip_ws(p); if (*p == '}') { p++; break; }
-                        std::string k; if (!parse_jstr(p, k)) break;
-                        skip_ws(p); if (*p == ':') p++;
-                        skip_ws(p);
-                        if (k == "id") parse_jint(p, ch.id);
-                        else if (k == "label") parse_jstr(p, ch.label);
-                        else if (k == "done") parse_jbool(p, ch.done);
-                        else if (k == "locked") parse_jbool(p, ch.locked);
-                        else if (k == "by") parse_jstr(p, ch.by);
-                        else skip_jval(p);
-                        skip_ws(p); if (*p == ',') p++;
-                    }
-                    next.checklist.push_back(std::move(ch));
-                } else skip_jval(p);
-                skip_ws(p); if (*p == ',') p++;
-            }
-        } else if (key == "splits" && *p == '[') {
-            p++;
-            while (*p) {
-                skip_ws(p);
-                if (*p == ']') { p++; break; }
-                if (*p == '{') {
-                    p++;
-                    OvSplit sp;
-                    while (*p) {
-                        skip_ws(p); if (*p == '}') { p++; break; }
-                        std::string k; if (!parse_jstr(p, k)) break;
-                        skip_ws(p); if (*p == ':') p++;
-                        skip_ws(p);
-                        if (k == "id") parse_jstr(p, sp.id);
-                        else if (k == "name") parse_jstr(p, sp.name);
-                        else if (k == "ops") parse_jint(p, sp.ops);
-                        else if (k == "notes") parse_jint(p, sp.notes);
-                        else if (k == "params") parse_jint(p, sp.params);
-                        else if (k == "clips") parse_jint(p, sp.clips);
-                        else if (k == "other") parse_jint(p, sp.other);
-                        else if (k == "pct") parse_jint(p, sp.pct);
-                        else skip_jval(p);
-                        skip_ws(p); if (*p == ',') p++;
-                    }
-                    next.splits.push_back(std::move(sp));
+                    next.history.push_back(std::move(hi));
                 } else skip_jval(p);
                 skip_ws(p); if (*p == ',') p++;
             }
@@ -619,10 +531,9 @@ extern "C" void flim_imgui_on_coop_state(const char *json) {
     }
 
     std::lock_guard<std::mutex> lk(g_ovMtx);
-    // Preserve non-empty catchup if server sent empty on subsequent broadcasts
     if (next.catchup.empty() && !g_ov.catchup.empty()) next.catchup = g_ov.catchup;
-    next.exportNotice = g_ov.exportNotice;
-    next.exportNoticeUntil = g_ov.exportNoticeUntil;
+    next.notice = g_ov.notice;
+    next.noticeUntil = g_ov.noticeUntil;
     g_ov = std::move(next);
 }
 
@@ -634,10 +545,8 @@ extern "C" void flim_imgui_on_coop_export(const char *json) {
     if (*p != '{') return;
     p++;
     while (*p) {
-        skip_ws(p);
-        if (*p == '}') break;
-        std::string k;
-        if (!parse_jstr(p, k)) break;
+        skip_ws(p); if (*p == '}') break;
+        std::string k; if (!parse_jstr(p, k)) break;
         skip_ws(p); if (*p == ':') p++;
         skip_ws(p);
         if (k == "filename") parse_jstr(p, filename);
@@ -648,17 +557,63 @@ extern "C" void flim_imgui_on_coop_export(const char *json) {
     if (content.empty()) return;
     std::string saved = save_export_file(filename, content);
     std::lock_guard<std::mutex> lk(g_ovMtx);
-    g_ov.exportNotice = "Salvo em %APPDATA%\\flim\\exports\\" + saved + " (e copiado!)";
-    g_ov.exportNoticeUntil = GetTickCount64() + 6000;
+    g_ov.notice = "Salvo em %APPDATA%\\flim\\exports\\" + saved + " (e copiado!)";
+    g_ov.noticeUntil = GetTickCount64() + 6000;
 }
 
-// ---------------- Render HUD + 6 Tabs ----------------
+// ---------------- Peer list parser for STATUS tab ----------------
+struct PeerRow { std::string id, name, role, color; };
+static std::vector<PeerRow> parse_peers_json(const char *json) {
+    std::vector<PeerRow> out;
+    if (!json) return out;
+    const char *p = strstr(json, "\"peers\"");
+    if (!p) return out;
+    p = strchr(p, '[');
+    if (!p) return out;
+    p++;
+    while (*p) {
+        skip_ws(p); if (*p == ']') break;
+        if (*p == '{') {
+            p++;
+            PeerRow r;
+            while (*p) {
+                skip_ws(p); if (*p == '}') { p++; break; }
+                std::string k; if (!parse_jstr(p, k)) break;
+                skip_ws(p); if (*p == ':') p++;
+                skip_ws(p);
+                if (k == "id") parse_jstr(p, r.id);
+                else if (k == "name") parse_jstr(p, r.name);
+                else if (k == "role") parse_jstr(p, r.role);
+                else if (k == "color") parse_jstr(p, r.color);
+                else skip_jval(p);
+                skip_ws(p); if (*p == ',') p++;
+            }
+            if (!r.name.empty()) out.push_back(std::move(r));
+        } else skip_jval(p);
+        skip_ws(p); if (*p == ',') p++;
+    }
+    return out;
+}
+
 static void send_coop(const FlimImGuiCtx *ctx, const std::string &payload) {
     if (ctx && ctx->on_ws_send && ctx->netState == 2) ctx->on_ws_send(payload.c_str());
 }
 
-extern "C" void flim_imgui_render(const FlimImGuiCtx *ctx) {
-    if (!g_initOk || !g_rtv || !ctx) return;
+// ---------------- Render HUD + 5 Tabs ----------------
+extern "C" int flim_imgui_render(const FlimImGuiCtx *ctx) {
+    if (!g_initOk || !g_rtv || !ctx || g_inRender || g_curW <= 0 || g_curH <= 0) return FLIM_ACT_NONE;
+    g_inRender = 1;
+    int deferredAct = FLIM_ACT_NONE;
+
+    if (!g_profLoaded) {
+        strncpy_s(g_profName, sizeof(g_profName), ctx->myName ? ctx->myName : "", _TRUNCATE);
+        if (ctx->myColorRgb) {
+            g_profCol[0] = GetRValue(*ctx->myColorRgb) / 255.0f;
+            g_profCol[1] = GetGValue(*ctx->myColorRgb) / 255.0f;
+            g_profCol[2] = GetBValue(*ctx->myColorRgb) / 255.0f;
+        }
+        g_profLoaded = true;
+    }
 
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
@@ -672,30 +627,26 @@ extern "C" void flim_imgui_render(const FlimImGuiCtx *ctx) {
 
     ImGui::Begin("##flim_hud", nullptr, wflags);
 
-    // ---- Top 28px header bar ----
+    // ---- Top 28px header bar (drag on "::" is handled natively via HTCAPTION in bar_proc!) ----
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5, 2));
     ImGui::Button("::", ImVec2(20, 18));
-    if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 2.0f) && ctx->on_drag_start) {
-        ctx->on_drag_start();
-    }
-    if (ImGui::IsItemClicked(ImGuiMouseButton_Right) && ctx->on_open_menu) {
-        ctx->on_open_menu();
-    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Arraste aqui para mover | Clique direito: menu");
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) deferredAct = FLIM_ACT_OPEN_MENU;
 
     if (ctx->collapsed) {
         ImGui::SameLine(0, 4);
         ImGui::TextUnformatted("flim");
         ImGui::SameLine((float)g_curW - 26.0f);
-        if (ImGui::Button("+", ImVec2(20, 18)) && ctx->on_toggle_collapse) ctx->on_toggle_collapse();
+        if (ImGui::Button("+", ImVec2(20, 18))) deferredAct = FLIM_ACT_TOGGLE_COLLAPSE;
     } else {
         ImGui::SameLine(0, 4);
         const char *btnLbl = (ctx->netState == 2 || ctx->netState == 1) ? "Sair" : "Conectar";
-        if (ImGui::Button(btnLbl, ImVec2(64, 18)) && ctx->on_connect_click) ctx->on_connect_click();
+        if (ImGui::Button(btnLbl, ImVec2(64, 18))) deferredAct = FLIM_ACT_CONNECT;
 
         if (ctx->netState == 0) {
             ImGui::SameLine(0, 4);
-            if (ImGui::Button("Host", ImVec2(44, 18)) && ctx->on_host_click) {
-                ctx->on_host_click(GetKeyState(VK_CONTROL) < 0 ? 1 : 0);
+            if (ImGui::Button("Host", ImVec2(44, 18))) {
+                deferredAct = (GetKeyState(VK_CONTROL) < 0) ? FLIM_ACT_HOST_CTRL : FLIM_ACT_HOST;
             }
         }
 
@@ -708,13 +659,13 @@ extern "C" void flim_imgui_render(const FlimImGuiCtx *ctx) {
         ImGui::TextDisabled("%s", stBuf);
 
         ImGui::SameLine((float)g_curW - 50.0f);
-        if (ImGui::Button(ctx->expanded ? "v" : "=", ImVec2(20, 18)) && ctx->on_toggle_expand) ctx->on_toggle_expand();
+        if (ImGui::Button(ctx->expanded ? "v" : "=", ImVec2(20, 18))) deferredAct = FLIM_ACT_TOGGLE_EXPAND;
         ImGui::SameLine(0, 3);
-        if (ImGui::Button("-", ImVec2(20, 18)) && ctx->on_toggle_collapse) ctx->on_toggle_collapse();
+        if (ImGui::Button("-", ImVec2(20, 18))) deferredAct = FLIM_ACT_TOGGLE_COLLAPSE;
     }
     ImGui::PopStyleVar();
 
-    // ---- Expanded 6-tab panel ----
+    // ---- Expanded 5-tab panel ----
     if (ctx->expanded && !ctx->collapsed) {
         ImGui::Separator();
 
@@ -732,115 +683,107 @@ extern "C" void flim_imgui_render(const FlimImGuiCtx *ctx) {
             ImGui::PopStyleColor();
         }
 
-        // Snapshot coop state under lock
         OvState st;
         {
             std::lock_guard<std::mutex> lk(g_ovMtx);
             st = g_ov;
         }
-
-        // Synced user color (cursor + chat)
-        COLORREF curRgb = ctx->curCustomRgb ? *ctx->curCustomRgb : RGB(0x3D, 0xC8, 0xFF);
-        ImVec4 userColor((GetRValue(curRgb)) / 255.0f, (GetGValue(curRgb)) / 255.0f, (GetBValue(curRgb)) / 255.0f, 1.0f);
-        bool isAuto = ctx->curColorAuto ? (*ctx->curColorAuto != 0) : true;
-        ImVec4 chatAccent = isAuto ? ImVec4(0.94f, 0.95f, 0.96f, 1.0f) : userColor;
+        if ((int)st.chat.size() > g_lastChatCount) {
+            g_lastChatCount = (int)st.chat.size();
+            g_chatScrollBottom = true;
+        }
 
         if (ImGui::BeginTabBar("##flim_tabs")) {
-            auto tabFlags = [&](int idx) -> ImGuiTabItemFlags {
-                if (g_forceTabSwitch && g_activeTab == idx) { g_forceTabSwitch = false; return ImGuiTabItemFlags_SetSelected; }
-                return 0;
-            };
 
-            // ---------------- TAB 0: PRESENCA + U13 (FL-style Color Wheel synced w/ Chat) ----------------
-            if (ImGui::BeginTabItem("PRESENCA", nullptr, tabFlags(0))) {
-                g_activeTab = 0;
-                ImGui::BeginChild("##tab_pres", ImVec2(0, -18), false);
-
-                ImGui::Text(":: PARTICIPANTES (%s)", ctx->netState == 2 ? "ONLINE" : "OFFLINE");
-                if (ctx->netState == 2 && ctx->peersJson && ctx->peersJson[0]) {
-                    const char *p = strstr(ctx->peersJson, "\"name\":\"");
-                    int shown = 0;
-                    while (p && shown < 8) {
-                        const char *q = strchr(p + 8, '"');
-                        if (!q) break;
-                        std::string nm(p + 8, (size_t)(q - (p + 8)));
-                        const char *rl = strstr(q, "\"role\":\"");
-                        const char *nxt = strstr(q, "\"name\":\"");
-                        bool isL = rl && strncmp(rl + 8, "leader", 6) == 0 && (!nxt || rl < nxt);
-                        if (ctx->myName && nm == ctx->myName)
-                            ImGui::TextColored(chatAccent, "  %s %s %s", isL ? "[*]" : "[.]", nm.c_str(), isL ? "(host / voce)" : "(voce)");
-                        else
-                            ImGui::Text("  %s %s %s", isL ? "[*]" : "[.]", nm.c_str(), isL ? "(host)" : "(membro)");
-                        shown++;
-                        p = nxt;
-                    }
-                } else {
-                    ImGui::TextDisabled("  (conecte ou hosteie uma sala)");
+            // ---------------- TAB 0: STATUS ----------------
+            if (ImGui::BeginTabItem("STATUS")) {
+                ImGui::BeginChild("##tab_status", ImVec2(0, -18), false);
+                if (!st.catchup.empty()) {
+                    ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.40f, 1.0f), "[RESUMO] %s", st.catchup.c_str());
+                    ImGui::Separator();
                 }
+
+                if (ctx->netState == 2 && ctx->pingMs >= 0)
+                    ImGui::Text(":: ONLINE (ping %ldms | %d edicoes)", ctx->pingMs, st.totalOps);
+                else if (ctx->netState == 2)
+                    ImGui::Text(":: ONLINE (%d edicoes)", st.totalOps);
+                else
+                    ImGui::TextDisabled(":: OFFLINE (clique em Conectar ou Host)");
 
                 ImGui::Spacing();
-                ImGui::Separator();
-                ImGui::TextUnformatted(":: CURSOR & CHAT (U13 - cor livre estilo FL Studio)");
-
-                if (ctx->curShape) {
-                    static const char *shapes[4] = { "Seta", "Mao", "Mira", "Circulo" };
-                    ImGui::AlignTextToFramePadding();
-                    ImGui::TextDisabled("Forma:");
-                    for (int i = 0; i < 4; i++) {
+                auto peers = parse_peers_json(ctx->peersJson);
+                if (ctx->netState == 2 && !peers.empty()) {
+                    for (const auto &pr : peers) {
+                        ImVec4 col = parse_hex_color(pr.color, ImVec4(0.90f, 0.92f, 0.95f, 1.0f));
+                        bool isMe = (ctx->myId && pr.id == ctx->myId);
+                        ImGui::TextColored(col, "  %s %s", pr.role == "leader" ? "[*]" : "[.]", pr.name.c_str());
                         ImGui::SameLine();
-                        bool sel = (*ctx->curShape == i);
-                        if (sel) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.28f, 0.30f, 0.35f, 1.0f));
-                        if (ImGui::SmallButton(shapes[i])) {
-                            *ctx->curShape = i;
-                            if (ctx->on_save_u13) ctx->on_save_u13();
-                        }
-                        if (sel) ImGui::PopStyleColor();
+                        ImGui::TextDisabled(pr.role == "leader" ? (isMe ? "(host / voce)" : "(host)") : (isMe ? "(voce)" : "(membro)"));
                     }
-                }
-
-                if (ctx->curColorAuto && ctx->curCustomRgb) {
-                    bool autoClr = (*ctx->curColorAuto != 0);
-                    if (ImGui::Checkbox("Cor automatica por autor (AUTO)", &autoClr)) {
-                        *ctx->curColorAuto = autoClr ? 1 : 0;
-                        if (ctx->on_save_u13) ctx->on_save_u13();
-                    }
-                    if (!autoClr) {
-                        float col[3] = {
-                            GetRValue(*ctx->curCustomRgb) / 255.0f,
-                            GetGValue(*ctx->curCustomRgb) / 255.0f,
-                            GetBValue(*ctx->curCustomRgb) / 255.0f
-                        };
-                        ImGui::SetNextItemWidth(175.0f);
-                        ImGuiColorEditFlags cf = ImGuiColorEditFlags_PickerHueWheel | ImGuiColorEditFlags_NoAlpha |
-                                                 ImGuiColorEditFlags_NoSidePreview | ImGuiColorEditFlags_DisplayHex;
-                        if (ImGui::ColorPicker3("##fl_wheel", col, cf)) {
-                            *ctx->curCustomRgb = RGB((int)(col[0] * 255.0f + 0.5f),
-                                                     (int)(col[1] * 255.0f + 0.5f),
-                                                     (int)(col[2] * 255.0f + 0.5f));
-                            if (ctx->on_save_u13) ctx->on_save_u13();
-                        }
-                        ImGui::SameLine();
-                        ImGui::BeginGroup();
-                        ImGui::TextDisabled("Preview (cursor + chat):");
-                        ImGui::TextColored(ImVec4(col[0], col[1], col[2], 1.0f), "[>] %s: \"sobe 1 oitava\"",
-                                           (ctx->myName && ctx->myName[0]) ? ctx->myName : "Voce");
-                        ImGui::TextDisabled("A cor do chat acompanha\na cor do seu cursor.");
-                        ImGui::EndGroup();
-                    }
+                } else {
+                    ImGui::TextDisabled("  (nenhum participante na sala)");
                 }
                 ImGui::EndChild();
                 ImGui::EndTabItem();
             }
 
-            // ---------------- TAB 1: VOTACAO (S2 Blind + S15 Quick Poll) ----------------
-            if (ImGui::BeginTabItem("VOTACAO", nullptr, tabFlags(1))) {
-                g_activeTab = 1;
+            // ---------------- TAB 1: CHAT (WhatsApp style global chat) ----------------
+            if (ImGui::BeginTabItem("CHAT")) {
+                ImGui::BeginChild("##chat_feed", ImVec2(0, -48), true);
+                if (st.chat.empty()) {
+                    ImGui::TextDisabled("Nenhuma mensagem ainda. Mande um oi para a sala!");
+                } else {
+                    for (const auto &cm : st.chat) {
+                        bool isMe = (ctx->myId && cm.fromId == ctx->myId);
+                        ImVec4 authorCol = parse_hex_color(cm.color, ImVec4(0.90f, 0.92f, 0.95f, 1.0f));
+
+                        ImGui::PushStyleColor(ImGuiCol_ChildBg, isMe ? ImVec4(0.13f, 0.15f, 0.18f, 1.0f) : ImVec4(0.10f, 0.11f, 0.13f, 1.0f));
+                        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 4.0f);
+                        ImGui::PushID(cm.id);
+                        ImGui::BeginChild("##msg", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
+                        ImGui::TextColored(authorCol, "%s", cm.by.c_str());
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("%s", cm.time.c_str());
+                        ImGui::TextWrapped("%s", cm.text.c_str());
+                        ImGui::EndChild();
+                        ImGui::PopID();
+                        ImGui::PopStyleVar();
+                        ImGui::PopStyleColor();
+                    }
+                }
+                if (g_chatScrollBottom) {
+                    ImGui::SetScrollHereY(1.0f);
+                    g_chatScrollBottom = false;
+                }
+                ImGui::EndChild();
+
+                // Bottom WhatsApp-style input bar
+                float availW = ImGui::GetContentRegionAvail().x;
+                ImGui::SetNextItemWidth(availW - 68.0f);
+                bool enter = ImGui::InputTextWithHint("##chat_in", "Digite uma mensagem...", g_chatInput, sizeof(g_chatInput),
+                                                      ImGuiInputTextFlags_EnterReturnsTrue);
+                ImGui::SameLine();
+                bool sendClick = ImGui::Button("Enviar", ImVec2(60, 0));
+                if ((enter || sendClick) && g_chatInput[0]) {
+                    if (ctx->netState == 2) {
+                        send_coop(ctx, "{\"t\":\"coop\",\"action\":\"chat.send\",\"data\":{\"text\":\"" +
+                                  json_escape(g_chatInput) + "\"}}");
+                        g_chatInput[0] = 0;
+                        g_chatScrollBottom = true;
+                        if (enter) ImGui::SetKeyboardFocusHere(-1);
+                    }
+                }
+                ImGui::EndTabItem();
+            }
+
+            // ---------------- TAB 2: VOTACAO ----------------
+            if (ImGui::BeginTabItem("VOTACAO")) {
                 ImGui::BeginChild("##tab_poll", ImVec2(0, -18), false);
 
-                ImGui::SetNextItemWidth(240);
+                ImGui::SetNextItemWidth(235);
                 ImGui::InputTextWithHint("##pq", "Pergunta da enquete...", g_pollQuestion, sizeof(g_pollQuestion));
                 ImGui::SameLine();
-                ImGui::Checkbox("Cega(S2)", &g_pollBlind);
+                ImGui::Checkbox("Cega", &g_pollBlind);
                 ImGui::SameLine();
                 static const char *durLbls[4] = { "30s", "45s", "60s", "Manual" };
                 ImGui::SetNextItemWidth(72);
@@ -851,13 +794,13 @@ extern "C" void flim_imgui_render(const FlimImGuiCtx *ctx) {
                     ImGui::EndCombo();
                 }
 
-                ImGui::SetNextItemWidth(140);
+                ImGui::SetNextItemWidth(145);
                 ImGui::InputTextWithHint("##poa", "Opcao A", g_pollOptA, sizeof(g_pollOptA));
                 ImGui::SameLine();
-                ImGui::SetNextItemWidth(140);
+                ImGui::SetNextItemWidth(145);
                 ImGui::InputTextWithHint("##pob", "Opcao B", g_pollOptB, sizeof(g_pollOptB));
                 ImGui::SameLine();
-                if (ImGui::Button("Criar Enquete") && g_pollQuestion[0] && ctx->netState == 2) {
+                if (ImGui::Button("Criar") && g_pollQuestion[0] && ctx->netState == 2) {
                     std::string msg = "{\"t\":\"coop\",\"action\":\"poll.create\",\"data\":{\"question\":\"" +
                         json_escape(g_pollQuestion) + "\",\"options\":[\"" +
                         json_escape(g_pollOptA[0] ? g_pollOptA : "Sim") + "\",\"" +
@@ -910,208 +853,79 @@ extern "C" void flim_imgui_render(const FlimImGuiCtx *ctx) {
                 ImGui::EndTabItem();
             }
 
-            // ---------------- TAB 2: COMENTARIOS (S6 + S16 + Sticky Notes) ----------------
-            if (ImGui::BeginTabItem("COMENTARIOS", nullptr, tabFlags(2))) {
-                g_activeTab = 2;
-                ImGui::BeginChild("##tab_com", ImVec2(0, -18), false);
-
-                if (g_focusCommentInput) { ImGui::SetKeyboardFocusHere(); g_focusCommentInput = false; }
-                ImGui::SetNextItemWidth(250);
-                bool enter = ImGui::InputTextWithHint("##cin", "Escreva nota, @mencao ou sticky...", g_commentInput, sizeof(g_commentInput),
-                                                      ImGuiInputTextFlags_EnterReturnsTrue);
-                ImGui::SameLine();
-                if ((ImGui::SmallButton("+Nota") || enter) && g_commentInput[0] && ctx->netState == 2) {
-                    const char *kind = g_stickyTarget[0] ? "sticky" : "comment";
-                    std::string msg = "{\"t\":\"coop\",\"action\":\"comment.add\",\"data\":{\"text\":\"" +
-                        json_escape(g_commentInput) + "\",\"kind\":\"" + kind + "\",\"target\":\"" +
-                        json_escape(g_stickyTarget) + "\",\"pat\":" + std::to_string(g_stickyPat) +
-                        ",\"tick\":" + std::to_string(g_stickyTick) + ",\"y\":" + std::to_string(g_stickyY) + "}}";
-                    send_coop(ctx, msg);
-                    g_commentInput[0] = 0;
-                    g_stickyTarget[0] = 0;
-                }
-                ImGui::SameLine();
-                if (ImGui::SmallButton("+Review") && g_commentInput[0] && ctx->netState == 2) {
-                    std::string msg = "{\"t\":\"coop\",\"action\":\"comment.add\",\"data\":{\"text\":\"" +
-                        json_escape(g_commentInput) + "\",\"kind\":\"nomination\",\"target\":\"" +
-                        json_escape(g_stickyTarget) + "\"}}";
-                    send_coop(ctx, msg);
-                    g_commentInput[0] = 0;
-                }
-                ImGui::SameLine();
-                if (ImGui::SmallButton("+Sticky") && ctx->netState == 2) {
-                    if (ctx->on_capture_grid_target) {
-                        ctx->on_capture_grid_target(g_stickyTarget, sizeof(g_stickyTarget), &g_stickyPat, &g_stickyTick, &g_stickyY);
-                    }
-                    if (g_commentInput[0]) {
-                        std::string msg = "{\"t\":\"coop\",\"action\":\"comment.add\",\"data\":{\"text\":\"" +
-                            json_escape(g_commentInput) + "\",\"kind\":\"sticky\",\"target\":\"" +
-                            json_escape(g_stickyTarget[0] ? g_stickyTarget : "Grade") + "\",\"pat\":" +
-                            std::to_string(g_stickyPat) + ",\"tick\":" + std::to_string(g_stickyTick) +
-                            ",\"y\":" + std::to_string(g_stickyY) + "}}";
-                        send_coop(ctx, msg);
-                        g_commentInput[0] = 0;
-                        g_stickyTarget[0] = 0;
-                    }
-                }
-
-                if (g_stickyTarget[0]) {
-                    ImGui::TextColored(chatAccent, "Ancora Sticky: %s (Ctrl+Alt+N captura sob o mouse)", g_stickyTarget);
-                }
-
-                static const char *flts[3] = { "Todos", "Sticky", "Review" };
-                for (int i = 0; i < 3; i++) {
-                    if (i > 0) ImGui::SameLine();
-                    if (ImGui::RadioButton(flts[i], g_commentFilter == i)) g_commentFilter = i;
-                }
-                ImGui::Separator();
-
-                for (int ci = (int)st.comments.size() - 1; ci >= 0; ci--) {
-                    const OvComment &cm = st.comments[ci];
-                    if (g_commentFilter == 1 && cm.kind != "sticky") continue;
-                    if (g_commentFilter == 2 && cm.kind != "nomination") continue;
-                    ImGui::PushID(cm.id);
-                    bool res = cm.resolved;
-                    if (ImGui::Checkbox("##res", &res)) {
-                        send_coop(ctx, "{\"t\":\"coop\",\"action\":\"comment.resolve\",\"data\":{\"id\":" +
-                                  std::to_string(cm.id) + ",\"resolved\":" + (res ? "true" : "false") + "}}");
-                    }
-                    ImGui::SameLine();
-                    const char *tag = cm.kind == "sticky" ? "[STICKY]" : cm.kind == "nomination" ? "[REVIEW]" : "[NOTA]";
-                    bool isMine = (ctx->myName && cm.by == ctx->myName);
-                    if (cm.resolved) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.47f, 0.50f, 1.0f));
-                    else if (isMine) ImGui::PushStyleColor(ImGuiCol_Text, chatAccent);
-                    ImGui::TextWrapped("%s%s%s %s: %s", tag, cm.target.empty() ? "" : " @", cm.target.c_str(), cm.by.c_str(), cm.text.c_str());
-                    if (cm.resolved || isMine) ImGui::PopStyleColor();
-                    ImGui::SameLine();
-                    if (ImGui::SmallButton("x")) {
-                        send_coop(ctx, "{\"t\":\"coop\",\"action\":\"comment.del\",\"data\":{\"id\":" + std::to_string(cm.id) + "}}");
-                    }
-                    ImGui::PopID();
-                }
-                if (st.comments.empty()) ImGui::TextDisabled("Sem comentarios ainda. Dica: Ctrl+Alt+N cria Sticky Note.");
-                ImGui::EndChild();
-                ImGui::EndTabItem();
-            }
-
-            // ---------------- TAB 3: DECISOES (S5 + U11 Checklist / Lock) ----------------
-            if (ImGui::BeginTabItem("DECISOES", nullptr, tabFlags(3))) {
-                g_activeTab = 3;
-                ImGui::BeginChild("##tab_dec", ImVec2(0, -18), false);
-
-                ImGui::TextUnformatted(":: LOG DE DECISOES (S5)");
-                ImGui::SetNextItemWidth(340);
-                bool dEnt = ImGui::InputTextWithHint("##din", "Registrar decisao (ex: BPM 140)...", g_decisionInput, sizeof(g_decisionInput),
-                                                     ImGuiInputTextFlags_EnterReturnsTrue);
-                ImGui::SameLine();
-                if ((ImGui::SmallButton("+Decisao") || dEnt) && g_decisionInput[0] && ctx->netState == 2) {
-                    send_coop(ctx, "{\"t\":\"coop\",\"action\":\"decision.add\",\"data\":{\"text\":\"" +
-                              json_escape(g_decisionInput) + "\"}}");
-                    g_decisionInput[0] = 0;
-                }
-                for (int di = (int)st.decisions.size() - 1; di >= 0; di--) {
-                    ImGui::BulletText("%s: %s", st.decisions[di].by.c_str(), st.decisions[di].text.c_str());
-                }
-                if (st.decisions.empty()) ImGui::TextDisabled("  (nenhuma decisao registrada)");
-
-                ImGui::Spacing();
-                ImGui::Separator();
-                ImGui::TextUnformatted(":: RELEASE CHECKLIST / TRACK LOCK (U11)");
-                ImGui::SetNextItemWidth(340);
-                bool cEnt = ImGui::InputTextWithHint("##chin", "Track/etapa (ex: Drums mix)...", g_checkInput, sizeof(g_checkInput),
-                                                     ImGuiInputTextFlags_EnterReturnsTrue);
-                ImGui::SameLine();
-                if ((ImGui::SmallButton("+Track") || cEnt) && g_checkInput[0] && ctx->netState == 2) {
-                    send_coop(ctx, "{\"t\":\"coop\",\"action\":\"check.add\",\"data\":{\"label\":\"" +
-                              json_escape(g_checkInput) + "\"}}");
-                    g_checkInput[0] = 0;
-                }
-                for (const OvCheck &ch : st.checklist) {
-                    ImGui::PushID(ch.id);
-                    bool done = ch.done;
-                    if (ch.locked && !ctx->isLeader) ImGui::BeginDisabled();
-                    if (ImGui::Checkbox(ch.label.c_str(), &done)) {
-                        send_coop(ctx, "{\"t\":\"coop\",\"action\":\"check.toggle\",\"data\":{\"id\":" +
-                                  std::to_string(ch.id) + ",\"done\":" + (done ? "true" : "false") + "}}");
-                    }
-                    if (ch.locked && !ctx->isLeader) ImGui::EndDisabled();
-                    ImGui::SameLine();
-                    if (ctx->isLeader) {
-                        if (ImGui::SmallButton(ch.locked ? "[TRAVADO]" : "[travar]")) {
-                            send_coop(ctx, "{\"t\":\"coop\",\"action\":\"check.toggle\",\"data\":{\"id\":" +
-                                      std::to_string(ch.id) + ",\"locked\":" + (!ch.locked ? "true" : "false") + "}}");
-                        }
-                    } else if (ch.locked) {
-                        ImGui::TextDisabled("[TRAVADO pelo host]");
-                    }
-                    ImGui::PopID();
-                }
-                ImGui::EndChild();
-                ImGui::EndTabItem();
-            }
-
-            // ---------------- TAB 4: SPLIT (S7 Contribution Ledger + CSV) ----------------
-            if (ImGui::BeginTabItem("SPLIT", nullptr, tabFlags(4))) {
-                g_activeTab = 4;
-                ImGui::BeginChild("##tab_split", ImVec2(0, -18), false);
-
+            // ---------------- TAB 3: HISTORICO (read-only automatic session recorder) ----------------
+            if (ImGui::BeginTabItem("HISTORICO")) {
+                ImGui::TextDisabled("Registro automatico da sessao (%d edicoes)", st.totalOps);
+                ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 145);
                 if (ImGui::SmallButton("Atualizar")) send_coop(ctx, "{\"t\":\"coop\",\"action\":\"sync\"}");
                 ImGui::SameLine();
-                if (ImGui::SmallButton("Exportar CSV (S7)")) send_coop(ctx, "{\"t\":\"coop\",\"action\":\"export\",\"data\":{\"format\":\"csv\"}}");
-                ImGui::SameLine();
-                ImGui::TextDisabled("Total: %d ops", st.totalOps);
-
-                if (ImGui::BeginTable("##split_tbl", 6, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
-                    ImGui::TableSetupColumn("Autor");
-                    ImGui::TableSetupColumn("Ops");
-                    ImGui::TableSetupColumn("Notas");
-                    ImGui::TableSetupColumn("Params");
-                    ImGui::TableSetupColumn("Clips");
-                    ImGui::TableSetupColumn("%");
-                    ImGui::TableHeadersRow();
-                    for (const OvSplit &sp : st.splits) {
-                        ImGui::TableNextRow();
-                        ImGui::TableNextColumn(); ImGui::TextUnformatted(sp.name.c_str());
-                        ImGui::TableNextColumn(); ImGui::Text("%d", sp.ops);
-                        ImGui::TableNextColumn(); ImGui::Text("%d", sp.notes);
-                        ImGui::TableNextColumn(); ImGui::Text("%d", sp.params);
-                        ImGui::TableNextColumn(); ImGui::Text("%d", sp.clips);
-                        ImGui::TableNextColumn(); ImGui::Text("%d%%", sp.pct);
-                    }
-                    ImGui::EndTable();
+                if (ImGui::SmallButton("Exportar .md")) send_coop(ctx, "{\"t\":\"coop\",\"action\":\"export\",\"data\":{\"format\":\"md\"}}");
+                if (!st.notice.empty() && GetTickCount64() < st.noticeUntil) {
+                    ImGui::TextColored(ImVec4(0.45f, 0.90f, 0.55f, 1.0f), "%s", st.notice.c_str());
                 }
-                if (!st.exportNotice.empty() && GetTickCount64() < st.exportNoticeUntil) {
-                    ImGui::Spacing();
-                    ImGui::TextColored(ImVec4(0.45f, 0.90f, 0.55f, 1.0f), "%s", st.exportNotice.c_str());
+                ImGui::Separator();
+
+                ImGui::BeginChild("##hist_feed", ImVec2(0, -18), false);
+                if (st.history.empty()) {
+                    ImGui::TextDisabled("Nenhum evento registrado ainda.");
+                } else {
+                    for (int hi = (int)st.history.size() - 1; hi >= 0; hi--) {
+                        const OvHistoryItem &ev = st.history[hi];
+                        ImVec4 col = parse_hex_color(ev.color, ImVec4(0.88f, 0.90f, 0.94f, 1.0f));
+                        ImGui::TextDisabled("[%s]", ev.time.c_str());
+                        ImGui::SameLine();
+                        ImGui::TextColored(col, "%s", ev.by.c_str());
+                        ImGui::SameLine();
+                        ImGui::TextWrapped("%s", ev.text.c_str());
+                    }
                 }
                 ImGui::EndChild();
                 ImGui::EndTabItem();
             }
 
-            // ---------------- TAB 5: RESUMO (S8 Markdown + S9 Catch-up) ----------------
-            if (ImGui::BeginTabItem("RESUMO", nullptr, tabFlags(5))) {
-                g_activeTab = 5;
-                ImGui::BeginChild("##tab_res", ImVec2(0, -18), false);
+            // ---------------- TAB 4: PERSONALIZAR (Name + FL Studio Color Wheel synced to everyone) ----------------
+            if (ImGui::BeginTabItem("PERSONALIZAR")) {
+                ImGui::BeginChild("##tab_pers", ImVec2(0, -18), false);
 
-                if (!st.catchup.empty()) {
-                    ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.40f, 1.0f), "[S9 CATCH-UP] %s", st.catchup.c_str());
-                    ImGui::Separator();
-                }
-                ImGui::Text("Edicoes totais: %d ops", st.totalOps);
-                ImGui::Text("Enquetes: %zu | Comentarios/Stickies: %zu", st.polls.size(), st.comments.size());
-                ImGui::Text("Decisoes: %zu | Checklist: %zu", st.decisions.size(), st.checklist.size());
-                ImGui::Spacing();
-                if (ImGui::Button("Exportar Resumo Markdown (S8)")) {
-                    send_coop(ctx, "{\"t\":\"coop\",\"action\":\"export\",\"data\":{\"format\":\"md\"}}");
-                }
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Seu nome:");
                 ImGui::SameLine();
-                if (ImGui::Button("Sincronizar")) {
-                    send_coop(ctx, "{\"t\":\"coop\",\"action\":\"sync\"}");
+                ImGui::SetNextItemWidth(190);
+                ImGui::InputText("##pname", g_profName, sizeof(g_profName));
+                ImGui::SameLine();
+                if (ImGui::Button("Aplicar para todos")) {
+                    COLORREF newRgb = RGB((int)(g_profCol[0] * 255.0f + 0.5f),
+                                          (int)(g_profCol[1] * 255.0f + 0.5f),
+                                          (int)(g_profCol[2] * 255.0f + 0.5f));
+                    if (ctx->on_apply_profile) ctx->on_apply_profile(g_profName, newRgb);
+                    g_profSavedMsg = ctx->netState == 2 ? "Nome e cor atualizados para todos!" : "Salvo! Sera aplicado ao conectar.";
+                    g_profSavedUntil = GetTickCount64() + 3500;
                 }
-                if (!st.exportNotice.empty() && GetTickCount64() < st.exportNoticeUntil) {
-                    ImGui::Spacing();
-                    ImGui::TextColored(ImVec4(0.45f, 0.90f, 0.55f, 1.0f), "%s", st.exportNotice.c_str());
+                if (!g_profSavedMsg.empty() && GetTickCount64() < g_profSavedUntil) {
+                    ImGui::TextColored(ImVec4(0.45f, 0.90f, 0.55f, 1.0f), "%s", g_profSavedMsg.c_str());
                 }
+
+                ImGui::Spacing();
+                ImGui::TextDisabled("Sua cor (aparece no seu cursor e chat para os outros):");
+                ImGui::SetNextItemWidth(170.0f);
+                ImGuiColorEditFlags cf = ImGuiColorEditFlags_PickerHueWheel | ImGuiColorEditFlags_NoAlpha |
+                                         ImGuiColorEditFlags_NoSidePreview | ImGuiColorEditFlags_DisplayHex;
+                ImGui::ColorPicker3("##fl_wheel", g_profCol, cf);
+
+                ImGui::SameLine();
+                ImGui::BeginGroup();
+                ImGui::TextDisabled("Como os outros te veem:");
+                ImVec4 previewCol(g_profCol[0], g_profCol[1], g_profCol[2], 1.0f);
+                ImGui::TextColored(previewCol, "  [>] %s", g_profName[0] ? g_profName : "Voce");
+                ImGui::Spacing();
+                ImGui::TextDisabled("No chat:");
+                ImGui::TextColored(previewCol, "  %s:", g_profName[0] ? g_profName : "Voce");
+                ImGui::SameLine();
+                ImGui::TextUnformatted("olha esse 808");
+                ImGui::Spacing();
+                ImGui::TextDisabled("Clique em 'Aplicar para todos'\npara atualizar na sala.");
+                ImGui::EndGroup();
+
                 ImGui::EndChild();
                 ImGui::EndTabItem();
             }
@@ -1119,17 +933,18 @@ extern "C" void flim_imgui_render(const FlimImGuiCtx *ctx) {
             ImGui::EndTabBar();
         }
 
-        // Footer hint
-        ImGui::TextDisabled("Ctrl+Alt+O: Overlay | Ctrl+Alt+N: Sticky Note | Arraste pelo ::");
+        ImGui::TextDisabled("Ctrl+Alt+O: Overlay | Arraste pelo :: para mover");
     }
 
     ImGui::End();
 
-    // Render DX11
     ImGui::Render();
     const float clearClr[4] = { 0.067f, 0.071f, 0.078f, 1.0f };
     g_d3dCtx->OMSetRenderTargets(1, &g_rtv, nullptr);
     g_d3dCtx->ClearRenderTargetView(g_rtv, clearClr);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
     g_swap->Present(0, 0);
+
+    g_inRender = 0;
+    return deferredAct;
 }

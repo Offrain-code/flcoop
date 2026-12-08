@@ -339,12 +339,18 @@ wss.on("connection", (ws, req) => {
 
 // Names are shown to peers (and in FL's hint bar): the client already restricts them to
 // letters/digits/space/-_. ; the server only strips control and quote-ish characters.
+function sanitizeColor(v: unknown): string {
+  const s = String(v ?? "").trim().replace(/^#/, "");
+  return /^[0-9a-fA-F]{6}$/.test(s) ? `#${s.toUpperCase()}` : "";
+}
+
 function sanitizeUser(u: UserInfo | undefined): UserInfo {
   const clean = (v: unknown, max: number) =>
     String(v ?? "").replace(/[\u0000-\u001f\u007f"\\<>]/g, "").trim().slice(0, max);
   const id = clean(u?.id, 64) || `anon-${Math.random().toString(36).slice(2, 8)}`;
   const name = clean(u?.name, 24) || "Anonymous";
-  return { id, name };
+  const color = sanitizeColor(u?.color);
+  return color ? { id, name, color } : { id, name };
 }
 
 // Liveness: ping clients; terminate dead ones (triggers close → lock release / session end).
