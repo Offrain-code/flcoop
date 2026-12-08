@@ -2,7 +2,7 @@ import crypto from "crypto";
 import { WebSocket } from "ws";
 import { addWsEgress } from "./egress";
 import {
-  CoopChatMessage, CoopClaim, CoopHistoryItem, CoopInviteView, CoopMissingVstReport, CoopPollView, CoopStamp, CoopStickyNote,
+  CoopChatMessage, CoopClaim, CoopHistoryItem, CoopInviteView, CoopMissingVstReport, CoopPollView, CoopStickyNote,
   LOCK_TTL_MS, NotesMode, Op, PeerInfo, Role, ServerMsg, UnitKey, UserInfo,
 } from "./protocol";
 
@@ -22,21 +22,6 @@ function genInviteCode(): string {
   for (let i = 0; i < 6; i++) out += INVITE_ALPHABET[bytes[i] % INVITE_ALPHABET.length];
   return out;
 }
-
-interface InternalStamp {
-  id: number;
-  fromId: string;
-  by: string;
-  color: string;
-  w: "pr" | "pl";
-  p: number;
-  x: number;
-  y: number;
-  code: string;
-  expiresAt: number;
-}
-
-const STAMP_TTL_MS = 30_000;
 
 interface InternalPoll {
   id: number;
@@ -136,7 +121,6 @@ export class Session {
   private polls: InternalPoll[] = [];
   private chat: CoopChatMessage[] = [];
   private history: InternalHistory[] = [];
-  private stamps: InternalStamp[] = [];
   private notes: CoopStickyNote[] = [];
   private invites = new Map<string, InternalInvite>();
   private claims = new Map<string, CoopClaim>();
@@ -324,7 +308,6 @@ export class Session {
     this.flp = flp;
     this.epoch += 1;
     this.locks.clear();
-    this.stamps.length = 0;
     this.notes.length = 0;
     this.claims.clear();
     this.missingVsts.clear();
@@ -385,9 +368,6 @@ export class Session {
         coopChanged = true;
       }
     }
-    const beforeStamps = this.stamps.length;
-    this.stamps = this.stamps.filter((s) => s.expiresAt > now);
-    if (this.stamps.length !== beforeStamps) coopChanged = true;
     for (const [code, inv] of this.invites) {
       if (now >= inv.expiresAt) {
         this.invites.delete(code);
@@ -529,23 +509,6 @@ export class Session {
     }
   }
 
-  private stampViews(): CoopStamp[] {
-    const now = Date.now();
-    this.stamps = this.stamps.filter((s) => s.expiresAt > now);
-    return this.stamps.map((s) => ({
-      id: s.id,
-      fromId: s.fromId,
-      by: s.by,
-      color: s.color,
-      w: s.w,
-      p: s.p,
-      x: s.x,
-      y: s.y,
-      code: s.code,
-      leftSec: Math.max(1, Math.ceil((s.expiresAt - now) / 1000)),
-    }));
-  }
-
   private inviteViews(): CoopInviteView[] {
     const now = Date.now();
     const out: CoopInviteView[] = [];
@@ -573,7 +536,6 @@ export class Session {
       polls: this.pollViewsFor(client.user.id),
       chat: this.chat,
       history: this.historyViews(),
-      stamps: this.stampViews(),
       claims: [...this.claims.values()],
       missingVsts: [...this.missingVsts.values()],
       notes: this.notes,
@@ -633,17 +595,11 @@ export class Session {
           changed = true;
         }
         if (changed) {
-          // Keep existing chat messages, stamps, claims & VST reports updated with their chosen color & name
+          // Keep existing chat messages, notes, claims & VST reports updated with their chosen color & name
           for (const msg of this.chat) {
             if (msg.fromId === from.user.id) {
               msg.by = from.user.name;
               msg.color = from.user.color ?? "";
-            }
-          }
-          for (const st of this.stamps) {
-            if (st.fromId === from.user.id) {
-              st.by = from.user.name;
-              st.color = from.user.color ?? "";
             }
           }
           for (const nt of this.notes) {
@@ -908,32 +864,6 @@ export class Session {
         if (from.user.id !== this.leaderId) return;
         const code = normalizeInviteCode(data.code);
         if (code && this.invites.delete(code)) this.sendCoopState(from);
-        return;
-      }
-
-      case "stamp.add": {
-        const w = data.w === "pl" ? "pl" : (data.w === "pr" ? "pr" : "");
-        const p = Number(data.p);
-        const x = Number(data.x);
-        const y = Number(data.y);
-        const code = cleanText(data.code, 12).toUpperCase();
-        if (!w || !code || !Number.isFinite(p) || !Number.isFinite(x) || !Number.isFinite(y)) return;
-        const now = Date.now();
-        this.stamps = this.stamps.filter((s) => s.expiresAt > now);
-        this.stamps.push({
-          id: this.nextCoopId++,
-          fromId: from.user.id,
-          by: from.user.name,
-          color: from.user.color ?? "",
-          w,
-          p: Math.round(p),
-          x: Math.round(x),
-          y: Math.round(y),
-          code,
-          expiresAt: now + STAMP_TTL_MS,
-        });
-        if (this.stamps.length > 24) this.stamps.shift();
-        this.broadcastCoopState();
         return;
       }
 

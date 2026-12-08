@@ -125,14 +125,7 @@ function client(name, color) {
   ok(fxChat && fxChat.by === "AlexBeat" && fxChat.color === "#00FF88" && fxChat.text === "olha essa nota",
      "Cursor chat broadcasts ephemeral message + author color");
 
-  // 8. U5 Reaction Stamps on grid (30s TTL)
-  h.msgs.length = 0;
-  m.send({ t: "coop", action: "stamp.add", data: { w: "pl", p: 0, x: 768, y: 250, code: "fire" } });
-  const stStamp = await h.waitLast((x) => x.t === "coop_state" && x.stamps && x.stamps.length === 1);
-  ok(stStamp && stStamp.stamps[0].code === "FIRE" && stStamp.stamps[0].by === "AlexBeat" && stStamp.stamps[0].leftSec > 0,
-     "U5: reaction stamp synced with normalized code and TTL");
-
-  // 9. U7 Claim + Contention Queue + Auto-promotion on release
+  // 8. U7 Claim + Contention Queue + Auto-promotion on release
   h.msgs.length = 0; m.msgs.length = 0;
   h.send({ t: "coop", action: "claim.toggle", data: { key: "pat:3", label: "Pattern 3" } });
   const stCl1 = await m.waitLast((x) => x.t === "coop_state" && x.claims && x.claims.length === 1);

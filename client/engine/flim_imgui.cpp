@@ -65,20 +65,6 @@ struct OvHistoryItem {
     std::string time;
 };
 
-struct OvStamp {
-    int id = 0;
-    std::string fromId;
-    std::string by;
-    std::string color;
-    std::string w;
-    int p = 0;
-    int x = 0;
-    int y = 0;
-    std::string code;
-    int leftSec = 0;
-    ULONGLONG receivedAt = 0;
-};
-
 struct OvClaimQueueEntry {
     std::string id;
     std::string name;
@@ -124,7 +110,6 @@ struct OvState {
     std::vector<OvPoll>        polls;
     std::vector<OvChatMsg>     chat;
     std::vector<OvHistoryItem> history;
-    std::vector<OvStamp>       stamps;
     std::vector<OvClaim>       claims;
     std::vector<OvMissingVst>  missingVsts;
     std::vector<OvStickyNote>  notes;
@@ -156,7 +141,7 @@ static float g_profCol[3]       = { 0.24f, 0.78f, 1.0f };
 static std::string g_profSavedMsg;
 static ULONGLONG   g_profSavedUntil = 0;
 
-// Hotkey remapping capture in ATALHOS tab (-1 = none, 0=HUD, 1=Chat, 2=Stamp, 3=Claim, 4=Note, 5=Follow)
+// Hotkey remapping capture in ATALHOS tab (-1 = none, 0=HUD, 1=Chat, 2=Claim, 3=Note, 4=Follow)
 static int         g_hkCapturing    = -1;
 static std::string g_hkSavedMsg;
 static ULONGLONG   g_hkSavedUntil   = 0;
@@ -490,29 +475,6 @@ extern "C" void flim_imgui_reset_state(void) {
     g_hkCapturing = -1;
 }
 
-extern "C" int flim_imgui_get_stamps(FlimStampDraw *out, int maxOut) {
-    if (!out || maxOut <= 0) return 0;
-    std::lock_guard<std::mutex> lk(g_ovMtx);
-    ULONGLONG now = GetTickCount64();
-    int n = 0;
-    for (const auto &st : g_ov.stamps) {
-        if (n >= maxOut) break;
-        ULONGLONG elapsedSec = (now >= st.receivedAt) ? ((now - st.receivedAt) / 1000) : 0;
-        int rem = st.leftSec - (int)elapsedSec;
-        if (rem <= 0) continue;
-        FlimStampDraw &d = out[n++];
-        d.pl = (st.w == "pl") ? 1 : 0;
-        d.p = st.p;
-        d.x = st.x;
-        d.y = st.y;
-        d.leftSec = rem;
-        d.color = parse_hex_colorref(st.color, RGB(0x3D, 0xC8, 0xFF));
-        strncpy_s(d.code, sizeof(d.code), st.code.c_str(), _TRUNCATE);
-        strncpy_s(d.by, sizeof(d.by), st.by.c_str(), _TRUNCATE);
-    }
-    return n;
-}
-
 extern "C" int flim_imgui_get_notes(FlimNoteDraw *out, int maxOut) {
     if (!out || maxOut <= 0) return 0;
     std::lock_guard<std::mutex> lk(g_ovMtx);
@@ -640,37 +602,6 @@ extern "C" void flim_imgui_on_coop_state(const char *json) {
                         skip_ws(p); if (*p == ',') p++;
                     }
                     next.history.push_back(std::move(hi));
-                } else skip_jval(p);
-                skip_ws(p); if (*p == ',') p++;
-            }
-        } else if (key == "stamps" && *p == '[') {
-            ULONGLONG now64 = GetTickCount64();
-            p++;
-            while (*p) {
-                skip_ws(p); if (*p == ']') { p++; break; }
-                if (*p == '{') {
-                    p++;
-                    OvStamp st;
-                    st.receivedAt = now64;
-                    while (*p) {
-                        skip_ws(p); if (*p == '}') { p++; break; }
-                        std::string k; if (!parse_jstr(p, k)) break;
-                        skip_ws(p); if (*p == ':') p++;
-                        skip_ws(p);
-                        if (k == "id") parse_jint(p, st.id);
-                        else if (k == "fromId") parse_jstr(p, st.fromId);
-                        else if (k == "by") parse_jstr(p, st.by);
-                        else if (k == "color") parse_jstr(p, st.color);
-                        else if (k == "w") parse_jstr(p, st.w);
-                        else if (k == "p") parse_jint(p, st.p);
-                        else if (k == "x") parse_jint(p, st.x);
-                        else if (k == "y") parse_jint(p, st.y);
-                        else if (k == "code") parse_jstr(p, st.code);
-                        else if (k == "leftSec") parse_jint(p, st.leftSec);
-                        else skip_jval(p);
-                        skip_ws(p); if (*p == ',') p++;
-                    }
-                    if (!st.code.empty()) next.stamps.push_back(std::move(st));
                 } else skip_jval(p);
                 skip_ws(p); if (*p == ',') p++;
             }
@@ -1126,6 +1057,14 @@ extern "C" int flim_imgui_render(const FlimImGuiCtx *ctx) {
                     ImGui::Separator();
                     char hkN = (ctx->hkNote && *ctx->hkNote) ? *ctx->hkNote : 'N';
                     ImGui::TextDisabled("NOTAS NA GRADE (Ctrl+Alt+%c):", hkN);
+                    if (ctx->showGridNotes) {
+                        ImGui::SameLine();
+                        bool showPins = (*ctx->showGridNotes != 0);
+                        if (ImGui::Checkbox("Mostrar pins##grid_notes", &showPins)) {
+                            *ctx->showGridNotes = showPins ? 1 : 0;
+                            if (ctx->on_toggle_grid_notes) ctx->on_toggle_grid_notes(*ctx->showGridNotes);
+                        }
+                    }
                     for (int ni = (int)st.notes.size() - 1; ni >= 0; ni--) {
                         const auto &nt = st.notes[ni];
                         ImGui::PushID(nt.id + 1200);
@@ -1420,33 +1359,31 @@ extern "C" int flim_imgui_render(const FlimImGuiCtx *ctx) {
 
                 char hHud    = (ctx->hkHud    && *ctx->hkHud)    ? *ctx->hkHud    : 'O';
                 char hChat   = (ctx->hkChat   && *ctx->hkChat)   ? *ctx->hkChat   : 'T';
-                char hStamp  = (ctx->hkStamp  && *ctx->hkStamp)  ? *ctx->hkStamp  : 'R';
                 char hClaim  = (ctx->hkClaim  && *ctx->hkClaim)  ? *ctx->hkClaim  : 'K';
                 char hNote   = (ctx->hkNote   && *ctx->hkNote)   ? *ctx->hkNote   : 'N';
                 char hFollow = (ctx->hkFollow && *ctx->hkFollow) ? *ctx->hkFollow : 'F';
 
                 // Capture A-Z when user clicked "Alterar" on a shortcut row
-                if (g_hkCapturing >= 0 && g_hkCapturing < 6) {
+                if (g_hkCapturing >= 0 && g_hkCapturing < 5) {
                     if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
                         g_hkCapturing = -1;
                     } else {
                         for (int k = 0; k < 26; k++) {
                             if (ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_A + k))) {
                                 char picked = (char)('A' + k);
-                                char *slots[6] = { &hHud, &hChat, &hStamp, &hClaim, &hNote, &hFollow };
+                                char *slots[5] = { &hHud, &hChat, &hClaim, &hNote, &hFollow };
                                 char oldVal = *slots[g_hkCapturing];
                                 // Swap if another flim shortcut already uses this key
-                                for (int s = 0; s < 6; s++) {
+                                for (int s = 0; s < 5; s++) {
                                     if (s != g_hkCapturing && *slots[s] == picked) *slots[s] = oldVal;
                                 }
                                 *slots[g_hkCapturing] = picked;
                                 if (ctx->hkHud)    *ctx->hkHud    = hHud;
                                 if (ctx->hkChat)   *ctx->hkChat   = hChat;
-                                if (ctx->hkStamp)  *ctx->hkStamp  = hStamp;
                                 if (ctx->hkClaim)  *ctx->hkClaim  = hClaim;
                                 if (ctx->hkNote)   *ctx->hkNote   = hNote;
                                 if (ctx->hkFollow) *ctx->hkFollow = hFollow;
-                                if (ctx->on_save_hotkeys) ctx->on_save_hotkeys(hHud, hChat, hStamp, hClaim, hNote, hFollow);
+                                if (ctx->on_save_hotkeys) ctx->on_save_hotkeys(hHud, hChat, hClaim, hNote, hFollow);
                                 g_hkCapturing = -1;
                                 g_hkSavedMsg = "Atalho salvo em flim.ini!";
                                 g_hkSavedUntil = GetTickCount64() + 3000;
@@ -1501,10 +1438,9 @@ extern "C" int flim_imgui_render(const FlimImGuiCtx *ctx) {
                         ImGui::PopID();
                     };
 
-                    char bHud[24], bChat[24], bStamp[24], bClaim[24], bNote[24], bFollow[24];
+                    char bHud[24], bChat[24], bClaim[24], bNote[24], bFollow[24];
                     snprintf(bHud,    sizeof(bHud),    "Ctrl+Alt+%c", hHud);
                     snprintf(bChat,   sizeof(bChat),   "Ctrl+Alt+%c", hChat);
-                    snprintf(bStamp,  sizeof(bStamp),  "Ctrl+Alt+%c", hStamp);
                     snprintf(bClaim,  sizeof(bClaim),  "Ctrl+Alt+%c", hClaim);
                     snprintf(bNote,   sizeof(bNote),   "Ctrl+Alt+%c", hNote);
                     snprintf(bFollow, sizeof(bFollow), "Ctrl+Alt+%c", hFollow);
@@ -1512,24 +1448,22 @@ extern "C" int flim_imgui_render(const FlimImGuiCtx *ctx) {
                     drawRow(0,  "Expandir / recolher HUD",   bHud,              true,  "Alternar", FLIM_ACT_TOGGLE_EXPAND);
                     drawRow(-1, "Ping visual na grade",      "Ctrl+Alt+Clique", false, nullptr,    FLIM_ACT_NONE);
                     drawRow(1,  "Cursor Chat (flutua 5s)",   bChat,             true,  "Abrir",    FLIM_ACT_CURSOR_CHAT);
-                    drawRow(2,  "Reaction Stamp (30s)",      bStamp,            true,  "Reagir",   FLIM_ACT_STAMP_MENU);
-                    drawRow(3,  "Claim (pattern/compasso)",  bClaim,            true,  "Marcar",   FLIM_ACT_CLAIM_CUR);
-                    drawRow(4,  "Sticky Note na grade",      bNote,             true,  "Fixar",    FLIM_ACT_STICKY_NOTE);
-                    drawRow(5,  "Trazer todos para mim",     bFollow,           true,  "Chamar",   FLIM_ACT_FOLLOW_ME);
+                    drawRow(2,  "Claim (pattern/compasso)",  bClaim,            true,  "Marcar",   FLIM_ACT_CLAIM_CUR);
+                    drawRow(3,  "Sticky Note na grade",      bNote,             true,  "Fixar",    FLIM_ACT_STICKY_NOTE);
+                    drawRow(4,  "Trazer todos para mim",     bFollow,           true,  "Chamar",   FLIM_ACT_FOLLOW_ME);
 
                     ImGui::EndTable();
                 }
 
                 ImGui::Spacing();
-                if (ImGui::SmallButton("Restaurar padrao (O, T, R, K, N, F)")) {
+                if (ImGui::SmallButton("Restaurar padrao (O, T, K, N, F)")) {
                     g_hkCapturing = -1;
                     if (ctx->hkHud)    *ctx->hkHud    = 'O';
                     if (ctx->hkChat)   *ctx->hkChat   = 'T';
-                    if (ctx->hkStamp)  *ctx->hkStamp  = 'R';
                     if (ctx->hkClaim)  *ctx->hkClaim  = 'K';
                     if (ctx->hkNote)   *ctx->hkNote   = 'N';
                     if (ctx->hkFollow) *ctx->hkFollow = 'F';
-                    if (ctx->on_save_hotkeys) ctx->on_save_hotkeys('O', 'T', 'R', 'K', 'N', 'F');
+                    if (ctx->on_save_hotkeys) ctx->on_save_hotkeys('O', 'T', 'K', 'N', 'F');
                     g_hkSavedMsg = "Atalhos restaurados para o padrao!";
                     g_hkSavedUntil = GetTickCount64() + 3000;
                 }
@@ -1540,7 +1474,7 @@ extern "C" int flim_imgui_render(const FlimImGuiCtx *ctx) {
 
                 ImGui::Spacing();
                 ImGui::Separator();
-                ImGui::TextWrapped("Dica: Ping visual e Reaction Stamp usam a coordenada musical exata sob o mouse na Playlist ou Piano Roll (acompanham zoom e scroll de todos).");
+                ImGui::TextWrapped("Dica: Ping visual e Sticky Notes usam a coordenada musical exata sob o mouse na Playlist ou Piano Roll (acompanham zoom e scroll de todos). Passe o mouse sobre o pin da nota para ler.");
                 ImGui::TextWrapped("Claim marca o Pattern atual (ou bloco de 4 compassos se o mouse estiver na Playlist) e cria fila automatica se outro participante tentar editar o mesmo trecho.");
 
                 ImGui::EndChild();
@@ -1554,12 +1488,11 @@ extern "C" int flim_imgui_render(const FlimImGuiCtx *ctx) {
 
         char fHud = (ctx->hkHud && *ctx->hkHud) ? *ctx->hkHud : 'O';
         char fChat = (ctx->hkChat && *ctx->hkChat) ? *ctx->hkChat : 'T';
-        char fStamp = (ctx->hkStamp && *ctx->hkStamp) ? *ctx->hkStamp : 'R';
         char fClaim = (ctx->hkClaim && *ctx->hkClaim) ? *ctx->hkClaim : 'K';
         char fNote = (ctx->hkNote && *ctx->hkNote) ? *ctx->hkNote : 'N';
         char fFollow = (ctx->hkFollow && *ctx->hkFollow) ? *ctx->hkFollow : 'F';
-        ImGui::TextDisabled("Ctrl+Alt+%c:HUD | Clique:Ping | %c:Chat | %c:Stamp | %c:Claim | %c:Nota | %c:Seguir",
-                            fHud, fChat, fStamp, fClaim, fNote, fFollow);
+        ImGui::TextDisabled("Ctrl+Alt+%c:HUD | Clique:Ping | %c:Chat | %c:Claim | %c:Nota | %c:Seguir",
+                            fHud, fChat, fClaim, fNote, fFollow);
     }
 
     ImGui::End();

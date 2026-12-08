@@ -87,19 +87,6 @@ export interface CoopHistoryItem {
   at: number;
 }
 
-export interface CoopStamp {
-  id: number;
-  fromId: string;
-  by: string;
-  color: string;
-  w: "pr" | "pl";
-  p: number;
-  x: number;
-  y: number;
-  code: string;
-  leftSec: number;
-}
-
 export interface CoopClaimQueueEntry {
   id: string;
   name: string;
@@ -153,7 +140,7 @@ export type ServerMsg =
   | { t: "project_swap"; flp: string; epoch: number } // members: show resync notice, reload
   | { t: "presence"; peers: PeerInfo[] }
   | { t: "role_change"; role: Role; resume?: string; by?: string } // S10 host handover
-  | { t: "coop_state"; polls: CoopPollView[]; chat: CoopChatMessage[]; history: CoopHistoryItem[]; stamps: CoopStamp[]; claims: CoopClaim[]; missingVsts: CoopMissingVstReport[]; notes: CoopStickyNote[]; invites: CoopInviteView[]; catchup: string; totalOps: number; startedAt: number }
+  | { t: "coop_state"; polls: CoopPollView[]; chat: CoopChatMessage[]; history: CoopHistoryItem[]; claims: CoopClaim[]; missingVsts: CoopMissingVstReport[]; notes: CoopStickyNote[]; invites: CoopInviteView[]; catchup: string; totalOps: number; startedAt: number }
   | { t: "coop_fx"; kind: "ping" | "cursor_chat" | "follow"; fromId: string; by: string; color: string; w?: "pr" | "pl"; p?: number; x?: number; y?: number; bar?: number; text?: string }
   | { t: "coop_export"; format: "md"; filename: string; content: string }
   | { t: "pong"; ts: number }

@@ -2785,7 +2785,6 @@ static void fx_reset(void);
 static void fx_cleanup_windows(void);
 static void fx_trigger_ping(void);
 static void fx_open_cursor_chat(void);
-static void fx_open_stamp_picker(void);
 static void fx_toggle_claim(void);
 static void fx_open_sticky_note(void);
 static void fx_trigger_follow(void);
@@ -2794,13 +2793,17 @@ static void e6_check_flp_vsts(const unsigned char *d, size_t n);
 
 static void cb_imgui_ws_send(const char *json) { if (json && json[0]) ws_send(json); }
 
-static void cb_imgui_save_hotkeys(char hud, char chat, char stamp, char claim, char note, char follow) {
+static void cb_imgui_save_hotkeys(char hud, char chat, char claim, char note, char follow) {
     if (hud    >= 'A' && hud    <= 'Z') g_hkHud    = hud;
     if (chat   >= 'A' && chat   <= 'Z') g_hkChat   = chat;
-    if (stamp  >= 'A' && stamp  <= 'Z') g_hkStamp  = stamp;
     if (claim  >= 'A' && claim  <= 'Z') g_hkClaim  = claim;
     if (note   >= 'A' && note   <= 'Z') g_hkNote   = note;
     if (follow >= 'A' && follow <= 'Z') g_hkFollow = follow;
+    hk_save_prefs();
+}
+
+static void cb_imgui_toggle_grid_notes(int show) {
+    g_showGridNotes = show ? 1 : 0;
     hk_save_prefs();
 }
 
@@ -2865,13 +2868,14 @@ static void bar_render_imgui(HWND h) {
     ctx.vstBannerDismissed = &g_vstBannerDismissed;
     ctx.hkHud = &g_hkHud;
     ctx.hkChat = &g_hkChat;
-    ctx.hkStamp = &g_hkStamp;
     ctx.hkClaim = &g_hkClaim;
     ctx.hkNote = &g_hkNote;
     ctx.hkFollow = &g_hkFollow;
+    ctx.showGridNotes = &g_showGridNotes;
     ctx.on_ws_send = cb_imgui_ws_send;
     ctx.on_apply_profile = cb_imgui_apply_profile;
     ctx.on_save_hotkeys = cb_imgui_save_hotkeys;
+    ctx.on_toggle_grid_notes = cb_imgui_toggle_grid_notes;
 
     int act = flim_imgui_render(&ctx);
     if (act != FLIM_ACT_NONE) PostMessageW(h, WM_FLIM_UI_ACTION, (WPARAM)act, 0);
@@ -3599,8 +3603,6 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             fx_open_cursor_chat();
         } else if (act == FLIM_ACT_CLAIM_CUR) {
             fx_toggle_claim();
-        } else if (act == FLIM_ACT_STAMP_MENU) {
-            fx_open_stamp_picker();
         } else if (act == FLIM_ACT_STICKY_NOTE) {
             fx_open_sticky_note();
         } else if (act == FLIM_ACT_FOLLOW_ME) {
@@ -3654,14 +3656,13 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if (wp == CUR_TIMER) {
             if (g_netState == NET_ON) { cursor_update(); glow_update(); fx_update(); }
             {   // 60Hz hotkey polling (responsive, zero conflict with FL Studio)
-                static int prevHud = 0, prevPing = 0, prevChat = 0, prevStamp = 0, prevClaim = 0, prevNote = 0, prevFollow = 0;
+                static int prevHud = 0, prevPing = 0, prevChat = 0, prevClaim = 0, prevNote = 0, prevFollow = 0;
                 int ctrlAlt = (GetAsyncKeyState(VK_CONTROL) < 0) && (GetAsyncKeyState(VK_MENU) < 0);
                 HWND fg = GetForegroundWindow();
                 int flActive = (fg == g_mainForm || fg == h);
                 int dHud    = ctrlAlt && (GetAsyncKeyState((int)(unsigned char)g_hkHud)    < 0);
                 int dPing   = ctrlAlt && (GetAsyncKeyState(VK_LBUTTON) < 0);
                 int dChat   = ctrlAlt && (GetAsyncKeyState((int)(unsigned char)g_hkChat)   < 0);
-                int dStamp  = ctrlAlt && (GetAsyncKeyState((int)(unsigned char)g_hkStamp)  < 0);
                 int dClaim  = ctrlAlt && (GetAsyncKeyState((int)(unsigned char)g_hkClaim)  < 0);
                 int dNote   = ctrlAlt && (GetAsyncKeyState((int)(unsigned char)g_hkNote)   < 0);
                 int dFollow = ctrlAlt && (GetAsyncKeyState((int)(unsigned char)g_hkFollow) < 0);
@@ -3674,13 +3675,12 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                     if (g_netState == NET_ON) {
                         if (dPing   && !prevPing)   fx_trigger_ping();
                         if (dChat   && !prevChat)   fx_open_cursor_chat();
-                        if (dStamp  && !prevStamp)  fx_open_stamp_picker();
                         if (dClaim  && !prevClaim)  fx_toggle_claim();
                         if (dNote   && !prevNote)   fx_open_sticky_note();
                         if (dFollow && !prevFollow) fx_trigger_follow();
                     }
                 }
-                prevHud = dHud; prevPing = dPing; prevChat = dChat; prevStamp = dStamp;
+                prevHud = dHud; prevPing = dPing; prevChat = dChat;
                 prevClaim = dClaim; prevNote = dNote; prevFollow = dFollow;
             }
             if (g_imguiReady && IsWindowVisible(h) && !g_hudDragging) {
@@ -5545,12 +5545,11 @@ static void glow_update(void) {
     for (i = 0; i < FRAME_MAX; i++) frame_paint(&g_frame[i], now);
 }
 
-// ---------------- Phase 3 Step 3: Visual Ping, Cursor Chat, U5 Stamps & U7 Claim ----------------
+// ---------------- Phase 3 Step 3/4: Visual Ping, Cursor Chat, Sticky Notes & U7 Claim ----------------
 #define FX_PING_MAX   16
 #define FX_PING_MS    2500
 #define FX_CCHAT_MAX  (FOCUS_MAX + 1)
 #define FX_CCHAT_MS   5500
-#define FX_STAMP_N    6
 
 typedef struct {
     int pl, ctx, x, y;
@@ -5585,11 +5584,7 @@ static HFONT        g_qchatFont = NULL;
 static HBRUSH       g_qchatBgBrush = NULL;
 static int          g_qchatMode = 0; // 0 = Cursor Chat, 1 = Sticky Note
 static int          g_notePl = 0, g_noteCtx = 0, g_noteX = 0, g_noteY = 0;
-
-static HWND         g_stampWnd = NULL;
-static int          g_stampPl = 0, g_stampCtx = 0, g_stampX = 0, g_stampY = 0;
-static const char  *const k_stampCodes[FX_STAMP_N] = { "FIRE", "+1", "100", "LOOP", "FIX", "WAIT" };
-static const wchar_t *const k_stampLbls[FX_STAMP_N] = { L"1:FIRE", L"2:+1", L"3:100", L"4:LOOP", L"5:FIX", L"6:WAIT" };
+static HFONT        g_fxNoteFont = NULL;
 
 static int fx_jstr(const char *m, const char *key, char *out, int cap) {
     char pat[64];
@@ -5717,7 +5712,6 @@ static void fx_reset(void) {
 static void fx_cleanup_windows(void) {
     int i;
     if (g_qchatWnd) { DestroyWindow(g_qchatWnd); g_qchatWnd = NULL; }
-    if (g_stampWnd) { DestroyWindow(g_stampWnd); g_stampWnd = NULL; }
     for (i = 0; i < 2; i++) {
         if (g_fxWnd[i]) { DestroyWindow(g_fxWnd[i]); g_fxWnd[i] = NULL; }
         if (g_fxMemBmp[i]) { DeleteObject(g_fxMemBmp[i]); g_fxMemBmp[i] = NULL; }
@@ -5726,6 +5720,7 @@ static void fx_cleanup_windows(void) {
     }
     if (g_qchatFont) { DeleteObject(g_qchatFont); g_qchatFont = NULL; }
     if (g_qchatBgBrush) { DeleteObject(g_qchatBgBrush); g_qchatBgBrush = NULL; }
+    if (g_fxNoteFont) { DeleteObject(g_fxNoteFont); g_fxNoteFont = NULL; }
 }
 
 static void fx_clamp_popup(int *x, int *y, int w, int h) {
@@ -5936,107 +5931,50 @@ static void fx_open_sticky_note(void) {
     fx_open_quick_input(1, L"Sticky Note na grade (Enter fixa, Esc sai)", 120);
 }
 
-// ---- Reaction Stamp Picker Popup (Ctrl+Alt+R, U5) ----
-static void stamp_send_idx(int idx) {
-    char msg[256];
-    if (idx >= 0 && idx < FX_STAMP_N && g_netState == NET_ON) {
-        sprintf_s(msg, sizeof(msg),
-                  "{\"t\":\"coop\",\"action\":\"stamp.add\",\"data\":{\"w\":\"%s\",\"p\":%d,\"x\":%d,\"y\":%d,\"code\":\"%s\"}}",
-                  g_stampPl ? "pl" : "pr", g_stampCtx, g_stampX, g_stampY, k_stampCodes[idx]);
-        ws_send(msg);
-    }
-    if (g_stampWnd) { DestroyWindow(g_stampWnd); g_stampWnd = NULL; }
-    if (g_mainForm) SetForegroundWindow(g_mainForm);
+// ---- 60 FPS Click-Through Grid FX Overlay (Pings + Sticky Notes + Cursor Chat) ----
+static COLORREF fx_soft_color(COLORREF c, COLORREF base, int pct) {
+    int r = (GetRValue(c) * pct + GetRValue(base) * (100 - pct)) / 100;
+    int g = (GetGValue(c) * pct + GetGValue(base) * (100 - pct)) / 100;
+    int b = (GetBValue(c) * pct + GetBValue(base) * (100 - pct)) / 100;
+    return RGB(r, g, b);
 }
 
-static LRESULT CALLBACK stamp_wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
-    if (m == WM_ACTIVATE && LOWORD(wp) == WA_INACTIVE) {
-        DestroyWindow(h);
-        if (g_stampWnd == h) g_stampWnd = NULL;
-        return 0;
+static HFONT fx_note_font(void) {
+    if (!g_fxNoteFont) {
+        g_fxNoteFont = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                   DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
     }
-    if (m == WM_KEYDOWN) {
-        if (wp == VK_ESCAPE) {
-            DestroyWindow(h);
-            if (g_stampWnd == h) g_stampWnd = NULL;
-            if (g_mainForm) SetForegroundWindow(g_mainForm);
-            return 0;
-        }
-        if (wp >= '1' && wp <= '6') { stamp_send_idx((int)(wp - '1')); return 0; }
-    }
-    if (m == WM_LBUTTONDOWN) {
-        int x = (short)LOWORD(lp);
-        int idx = (x - 4) / 60;
-        if (idx >= 0 && idx < FX_STAMP_N) stamp_send_idx(idx);
-        return 0;
-    }
-    if (m == WM_PAINT) {
-        PAINTSTRUCT ps;
-        HDC dc = BeginPaint(h, &ps);
-        RECT rc;
-        int i;
-        HBRUSH bg = CreateSolidBrush(RGB(0x11, 0x12, 0x14));
-        HBRUSH btnBg = CreateSolidBrush(RGB(0x1B, 0x1D, 0x21));
-        HPEN border = CreatePen(PS_SOLID, 1, g_myColorRgb);
-        HPEN btnPen = CreatePen(PS_SOLID, 1, RGB(0x38, 0x3C, 0x44));
-        HFONT f = g_qchatFont ? g_qchatFont : cursor_font(100);
-        HGDIOBJ ob = SelectObject(dc, bg), op = SelectObject(dc, border), of = SelectObject(dc, f);
-        GetClientRect(h, &rc);
-        Rectangle(dc, 0, 0, rc.right, rc.bottom);
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, RGB(0xF0, 0xF2, 0xF5));
-        SelectObject(dc, btnBg); SelectObject(dc, btnPen);
-        for (i = 0; i < FX_STAMP_N; i++) {
-            RECT b = { 4 + i * 60, 5, 4 + i * 60 + 56, 29 };
-            RoundRect(dc, b.left, b.top, b.right, b.bottom, 4, 4);
-            DrawTextW(dc, k_stampLbls[i], -1, &b, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        }
-        SelectObject(dc, ob); SelectObject(dc, op); SelectObject(dc, of);
-        if (!g_qchatFont) DeleteObject(f);
-        DeleteObject(bg); DeleteObject(btnBg); DeleteObject(border); DeleteObject(btnPen);
-        EndPaint(h, &ps);
-        return 0;
-    }
-    if (m == WM_DESTROY) {
-        if (g_stampWnd == h) g_stampWnd = NULL;
-        return 0;
-    }
-    return DefWindowProcW(h, m, wp, lp);
+    return g_fxNoteFont;
 }
 
-static void fx_open_stamp_picker(void) {
-    static int reg = 0;
-    POINT pt;
-    int pl, ctx = 0, x = 0, y = 0, ok = 0;
-    int px, py, w = 4 + FX_STAMP_N * 60 + 2, h = 34;
-    if (g_netState != NET_ON || !g_mainForm) return;
-    if (g_stampWnd) { DestroyWindow(g_stampWnd); g_stampWnd = NULL; }
-    GetCursorPos(&pt);
-    for (pl = 0; pl < 2 && !ok; pl++) {
-        if (cur_from_screen(pl, pt, &ctx, &x, &y)) {
-            g_stampPl = pl; g_stampCtx = ctx; g_stampX = x; g_stampY = y;
-            ok = 1;
-        }
-    }
-    if (!ok) {
-        fl_hint("Posicione o mouse na Playlist ou Piano Roll para colocar um Stamp");
-        return;
-    }
-    if (!reg) {
-        WNDCLASSW wc; memset(&wc, 0, sizeof(wc));
-        wc.lpfnWndProc = stamp_wnd_proc; wc.hInstance = g_hinst;
-        wc.lpszClassName = L"FlimStampPicker"; wc.hCursor = LoadCursor(NULL, IDC_HAND);
-        RegisterClassW(&wc);
-        reg = 1;
-    }
-    px = pt.x + 10; py = pt.y + 10;
-    fx_clamp_popup(&px, &py, w, h);
-    g_stampWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"FlimStampPicker", L"",
-                                 WS_POPUP | WS_VISIBLE, px, py, w, h, g_mainForm, NULL, g_hinst, NULL);
-    if (g_stampWnd) { SetForegroundWindow(g_stampWnd); SetFocus(g_stampWnd); }
+static void fx_draw_note_tip(HDC dc, HFONT f, int cx, int bottomY, int maxW, const wchar_t *txt, COLORREF borderClr, COLORREF textClr) {
+    SIZE ts;
+    RECT r;
+    HBRUSH br = CreateSolidBrush(RGB(0x22, 0x2A, 0x35));
+    HPEN pen = CreatePen(PS_SOLID, 1, borderClr);
+    HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen), of = SelectObject(dc, f);
+    int n = (int)wcslen(txt);
+    int padX = 8, padY = 4, w, h;
+    GetTextExtentPoint32W(dc, txt, n, &ts);
+    w = ts.cx + padX * 2;
+    h = ts.cy + padY * 2;
+    r.left = cx - w / 2;
+    if (r.left < 6) r.left = 6;
+    if (r.left + w > maxW - 6) r.left = maxW - 6 - w;
+    if (r.left < 6) r.left = 6;
+    r.right = r.left + w;
+    r.bottom = bottomY;
+    r.top = bottomY - h;
+    if (r.top < 4) { r.top = bottomY + 18; r.bottom = r.top + h; }
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, 6, 6);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, textClr);
+    TextOutW(dc, r.left + padX, r.top + padY, txt, n);
+    SelectObject(dc, ob); SelectObject(dc, op); SelectObject(dc, of);
+    DeleteObject(br); DeleteObject(pen);
 }
 
-// ---- 60 FPS Click-Through Grid FX Overlay (Pings + U5 Stamps + Cursor Chat) ----
 static void fx_draw_pill(HDC dc, HFONT f, int cx, int bottomY, const wchar_t *txt, COLORREF borderClr, COLORREF textClr) {
     SIZE ts;
     RECT r;
@@ -6069,8 +6007,6 @@ static LRESULT CALLBACK fx_wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         DWORD now = GetTickCount();
         int ctx = pl ? cur_arr() : cur_pat();
         int i, W, H;
-        FlimStampDraw stamps[24];
-        int nStamps;
         GetClientRect(h, &rc);
         W = rc.right; H = rc.bottom;
         if (W <= 0 || H <= 0 || !ed_geom(pl, &g)) { EndPaint(h, &ps); return 0; }
@@ -6140,13 +6076,17 @@ static LRESULT CALLBACK fx_wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         LeaveCriticalSection(&g_netTextLock);
 
-        // 1b. Sticky Notes anchored on grid (Ctrl+Alt+N)
-        {
+        // 2. Sticky Notes anchored on grid (Ctrl+Alt+N): discreet semi-transparent pin, expands on hover
+        if (g_showGridNotes) {
             FlimNoteDraw notes[32];
             int nNotes = flim_imgui_get_notes(notes, 32);
+            POINT mpt = { -9999, -9999 };
+            int hoverIdx = -1, hoverSx = 0, hoverSy = 0, bestDist2 = 28 * 28;
+            if (GetCursorPos(&mpt)) ScreenToClient(h, &mpt);
+
             for (i = 0; i < nNotes; i++) {
                 FlimNoteDraw *nt = &notes[i];
-                int sx, sy;
+                int sx, sy, dx, dy, d2;
                 if (nt->pl != pl || nt->p != ctx) continue;
                 sx = (int)(nt->x / g.tpp) - g.hs;
                 if (!pl) sy = (int)(((double)g.topkey - nt->y / 100.0) * g.keyh) - g.vs;
@@ -6155,51 +6095,42 @@ static LRESULT CALLBACK fx_wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                     if (t < 1 || t > PL_TRK_MAX || !trk_rows(g.arr, t, &top, &hh)) continue;
                     sy = top - g.vs + hh * (nt->y % 100) / 100;
                 }
-                if (sx < -120 || sy < -30 || sx > W + 120 || sy > H + 30) continue;
+                if (sx < -20 || sy < -20 || sx > W + 20 || sy > H + 20) continue;
                 {
-                    HPEN pen = CreatePen(PS_SOLID, 2, nt->color);
-                    HBRUSH dotBr = CreateSolidBrush(nt->color);
-                    HGDIOBJ op = SelectObject(mem, pen), ob = SelectObject(mem, dotBr);
-                    MoveToEx(mem, sx, sy, NULL); LineTo(mem, sx, sy - 12);
+                    COLORREF pinFill = fx_soft_color(nt->color, RGB(0x2B, 0x35, 0x44), 55);
+                    HPEN rim = CreatePen(PS_SOLID, 1, RGB(0x1B, 0x22, 0x2B));
+                    HBRUSH dotBr = CreateSolidBrush(pinFill);
+                    HGDIOBJ op = SelectObject(mem, rim), ob = SelectObject(mem, dotBr);
                     Ellipse(mem, sx - 3, sy - 3, sx + 4, sy + 4);
                     SelectObject(mem, op); SelectObject(mem, ob);
-                    DeleteObject(pen); DeleteObject(dotBr);
-
-                    char lbl[180];
-                    wchar_t wlbl[180];
-                    sprintf_s(lbl, sizeof(lbl), "[NOTA] %s (%s)", nt->text, nt->by);
-                    MultiByteToWideChar(CP_UTF8, 0, lbl, -1, wlbl, 180);
-                    fx_draw_pill(mem, font, sx, sy - 12, wlbl, nt->color, RGB(0xF5, 0xF5, 0xF5));
+                    DeleteObject(rim); DeleteObject(dotBr);
+                }
+                dx = mpt.x - sx; dy = mpt.y - sy;
+                d2 = dx * dx + dy * dy;
+                if (d2 <= bestDist2) {
+                    bestDist2 = d2;
+                    hoverIdx = i;
+                    hoverSx = sx;
+                    hoverSy = sy;
                 }
             }
-        }
 
-        // 2. U5 Reaction Stamps (30s TTL synced from server)
-        nStamps = flim_imgui_get_stamps(stamps, 24);
-        for (i = 0; i < nStamps; i++) {
-            FlimStampDraw *st = &stamps[i];
-            int sx, sy;
-            if (st->pl != pl || st->p != ctx) continue;
-            sx = (int)(st->x / g.tpp) - g.hs;
-            if (!pl) sy = (int)(((double)g.topkey - st->y / 100.0) * g.keyh) - g.vs;
-            else {
-                int t = st->y / 100, top, hh;
-                if (t < 1 || t > PL_TRK_MAX || !trk_rows(g.arr, t, &top, &hh)) continue;
-                sy = top - g.vs + hh * (st->y % 100) / 100;
-            }
-            if (sx < -60 || sy < -30 || sx > W + 60 || sy > H + 30) continue;
-            {
-                HPEN pen = CreatePen(PS_SOLID, 2, st->color);
-                HGDIOBJ op = SelectObject(mem, pen);
-                MoveToEx(mem, sx, sy, NULL); LineTo(mem, sx, sy - 10);
-                SelectObject(mem, op);
-                DeleteObject(pen);
+            if (hoverIdx >= 0) {
+                FlimNoteDraw *nt = &notes[hoverIdx];
+                COLORREF softBorder = fx_soft_color(nt->color, RGB(0x3B, 0x47, 0x58), 45);
+                HPEN ring = CreatePen(PS_SOLID, 1, softBorder);
+                HBRUSH nb = (HBRUSH)GetStockObject(NULL_BRUSH);
+                HGDIOBJ op = SelectObject(mem, ring), ob = SelectObject(mem, nb);
+                Ellipse(mem, hoverSx - 6, hoverSy - 6, hoverSx + 7, hoverSy + 7);
+                SelectObject(mem, op); SelectObject(mem, ob);
+                DeleteObject(ring);
 
-                char lbl[80];
-                wchar_t wlbl[80];
-                sprintf_s(lbl, sizeof(lbl), "[%s] %s %ds", st->code, st->by, st->leftSec);
-                MultiByteToWideChar(CP_UTF8, 0, lbl, -1, wlbl, 80);
-                fx_draw_pill(mem, font, sx, sy - 10, wlbl, st->color, RGB(0xF0, 0xF2, 0xF5));
+                char lbl[180];
+                wchar_t wlbl[180];
+                sprintf_s(lbl, sizeof(lbl), "%s - %s", nt->text, nt->by);
+                MultiByteToWideChar(CP_UTF8, 0, lbl, -1, wlbl, 180);
+                fx_draw_note_tip(mem, fx_note_font(), hoverSx, hoverSy - 10, W, wlbl,
+                                 softBorder, RGB(0xC8, 0xD0, 0xD8));
             }
         }
 
@@ -6270,7 +6201,7 @@ static HWND fx_window(int pl) {
         g_fxWnd[pl] = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                                       L"FlimFx", L"", WS_POPUP, 0, 0, 1, 1, g_mainForm, NULL, g_hinst, NULL);
         if (g_fxWnd[pl]) {
-            SetLayeredWindowAttributes(g_fxWnd[pl], CUR_KEY, 0, LWA_COLORKEY);
+            SetLayeredWindowAttributes(g_fxWnd[pl], CUR_KEY, 180, LWA_COLORKEY | LWA_ALPHA);
             SetWindowLongPtrW(g_fxWnd[pl], GWLP_USERDATA, (LONG_PTR)pl);
         }
     }
@@ -6283,8 +6214,6 @@ static void fx_paint_ed(int pl, DWORD now) {
     POINT org = { 0, 0 };
     int ctx = pl ? cur_arr() : cur_pat();
     int i, any = 0;
-    FlimStampDraw stamps[24];
-    int nStamps;
 
     EnterCriticalSection(&g_netTextLock);
     for (i = 0; i < g_nFxPings && !any; i++)
@@ -6293,11 +6222,7 @@ static void fx_paint_ed(int pl, DWORD now) {
         if (now - g_fxCChats[i].at < FX_CCHAT_MS) any = 1;
     LeaveCriticalSection(&g_netTextLock);
 
-    if (!any) {
-        nStamps = flim_imgui_get_stamps(stamps, 24);
-        for (i = 0; i < nStamps; i++) if (stamps[i].pl == pl && stamps[i].p == ctx) { any = 1; break; }
-    }
-    if (!any) {
+    if (!any && g_showGridNotes) {
         FlimNoteDraw notes[32];
         int nNotes = flim_imgui_get_notes(notes, 32);
         for (i = 0; i < nNotes; i++) if (notes[i].pl == pl && notes[i].p == ctx) { any = 1; break; }
