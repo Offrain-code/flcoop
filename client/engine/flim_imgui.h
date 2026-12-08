@@ -1,4 +1,4 @@
-// C ABI bridge for the C++ / Dear ImGui (DX11) HUD & 5-tab collaborative overlay.
+// C ABI bridge for the C++ / Dear ImGui (DX11) HUD & 6-tab collaborative overlay.
 #pragma once
 #include <windows.h>
 
@@ -15,12 +15,26 @@ extern "C" {
 #define FLIM_ACT_TOGGLE_COLLAPSE 4
 #define FLIM_ACT_TOGGLE_EXPAND   5
 #define FLIM_ACT_OPEN_MENU       6
+#define FLIM_ACT_CURSOR_CHAT     7
+#define FLIM_ACT_CLAIM_CUR       8
+#define FLIM_ACT_STAMP_MENU      9
+
+typedef struct {
+    int pl;        // 0 = piano roll, 1 = playlist
+    int p;         // pattern or arrangement index
+    int x, y;      // song-space coordinates (tick + key*100 / track*100+pct)
+    int leftSec;
+    COLORREF color;
+    char code[16];
+    char by[32];
+} FlimStampDraw;
 
 typedef struct {
     int netState;           // 0=off, 1=connecting, 2=on
     int isLeader;
     int collapsed;          // 1 = 104x28 compact pill
-    int expanded;           // 1 = 520x390 5-tab overlay
+    int expanded;           // 1 = 560x400 6-tab overlay
+    int curPat;             // current FL pattern index (for U7 claim alert)
     LONG pingMs;
     const char *statusUtf8; // short status string
     const char *peersJson;  // latest welcome/presence JSON (includes peer colors)
@@ -30,9 +44,18 @@ typedef struct {
     // U9 Lag-aware nudge
     int *lagNudgeActive;
     int *lagNudgeDismissed;
+    // E6 Missing VSTs local warning
+    const char *localMissingVsts;
+    int *vstBannerDismissed;
+    // Customizable Ctrl+Alt+<key> shortcuts
+    char *hkHud;
+    char *hkChat;
+    char *hkStamp;
+    char *hkClaim;
     // Non-modal callbacks (safe during frame)
     void (*on_ws_send)(const char *json);
     void (*on_apply_profile)(const char *newNameUtf8, COLORREF newRgb);
+    void (*on_save_hotkeys)(char hud, char chat, char stamp, char claim);
 } FlimImGuiCtx;
 
 int  flim_imgui_init(HWND hwnd, int w, int h);
@@ -43,6 +66,7 @@ int  flim_imgui_render(const FlimImGuiCtx *ctx);
 void flim_imgui_on_coop_state(const char *json);
 void flim_imgui_on_coop_export(const char *json);
 void flim_imgui_reset_state(void);
+int  flim_imgui_get_stamps(FlimStampDraw *out, int maxOut);
 
 #ifdef __cplusplus
 }

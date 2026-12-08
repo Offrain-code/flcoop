@@ -1,4 +1,4 @@
-// Shared HUD/overlay state: local profile color (synced to all peers), U9 lag nudge, modal guard.
+// Shared HUD/overlay state: local profile color (synced to all peers), U9 lag nudge, hotkeys, E6 VSTs, modal guard.
 #pragma once
 #include <windows.h>
 #include <stdio.h>
@@ -7,7 +7,7 @@
 
 #define WM_FLIM_UI_ACTION (WM_APP + 19)
 
-static int g_hudExpanded = 0;        // 0 = 28px bar, 1 = 520x390 ImGui overlay panel
+static int g_hudExpanded = 0;        // 0 = 28px bar, 1 = 560x400 ImGui overlay panel
 static int g_imguiReady  = 0;        // 1 if DX11 + Dear ImGui initialized on g_netBar
 static int g_modalOpen   = 0;        // 1 while a Win32 DialogBox/PopupMenu is open (pauses timer render)
 static int g_expX = 0, g_expW = 22;  // fallback GDI button coords
@@ -16,10 +16,45 @@ static int g_expX = 0, g_expW = 22;  // fallback GDI button coords
 static COLORREF g_myColorRgb    = RGB(0x3D, 0xC8, 0xFF);
 static char     g_myColorHex[8] = "#3DC8FF";
 
+// Customizable Ctrl+Alt+<key> shortcuts (saved in flim.ini)
+static char g_hkHud   = 'O';
+static char g_hkChat  = 'T';
+static char g_hkStamp = 'R';
+static char g_hkClaim = 'K';
+
 // U9: Lag-aware turn-taking nudge (>150ms for >=10s)
 static ULONGLONG g_highPingSince     = 0;
 static int       g_lagNudgeActive    = 0;
 static int       g_lagNudgeDismissed = 0;
+
+// E6: Missing VSTs detected on local project load
+static char g_localMissingVsts[512] = "";
+static int  g_vstBannerDismissed    = 0;
+
+static char hk_clean_char(const wchar_t *v, char fallback) {
+    if (!v || !v[0]) return fallback;
+    wchar_t c = v[0];
+    if (c >= L'a' && c <= L'z') c = (wchar_t)(c - L'a' + L'A');
+    if (c >= L'A' && c <= L'Z') return (char)c;
+    return fallback;
+}
+
+static void hk_load_prefs(void) {
+    wchar_t v[16];
+    flimcfg_get(L"hk_hud",   v, 16); g_hkHud   = hk_clean_char(v, 'O');
+    flimcfg_get(L"hk_chat",  v, 16); g_hkChat  = hk_clean_char(v, 'T');
+    flimcfg_get(L"hk_stamp", v, 16); g_hkStamp = hk_clean_char(v, 'R');
+    flimcfg_get(L"hk_claim", v, 16); g_hkClaim = hk_clean_char(v, 'K');
+}
+
+static void hk_save_prefs(void) {
+    wchar_t v[4];
+    v[1] = 0;
+    v[0] = (wchar_t)g_hkHud;   flimcfg_set(L"hk_hud",   v);
+    v[0] = (wchar_t)g_hkChat;  flimcfg_set(L"hk_chat",  v);
+    v[0] = (wchar_t)g_hkStamp; flimcfg_set(L"hk_stamp", v);
+    v[0] = (wchar_t)g_hkClaim; flimcfg_set(L"hk_claim", v);
+}
 
 static void profile_color_sync_hex(void) {
     sprintf_s(g_myColorHex, sizeof(g_myColorHex), "#%02X%02X%02X",
@@ -35,6 +70,7 @@ static void u13_load_prefs(void) {
         g_myColorRgb = RGB((hex >> 16) & 0xFF, (hex >> 8) & 0xFF, hex & 0xFF);
     }
     profile_color_sync_hex();
+    hk_load_prefs();
 }
 
 static void u13_save_prefs(void) {

@@ -87,6 +87,40 @@ export interface CoopHistoryItem {
   at: number;
 }
 
+export interface CoopStamp {
+  id: number;
+  fromId: string;
+  by: string;
+  color: string;
+  w: "pr" | "pl";
+  p: number;
+  x: number;
+  y: number;
+  code: string;
+  leftSec: number;
+}
+
+export interface CoopClaimQueueEntry {
+  id: string;
+  name: string;
+  color: string;
+}
+
+export interface CoopClaim {
+  key: string;
+  label: string;
+  ownerId: string;
+  ownerName: string;
+  ownerColor: string;
+  queue: CoopClaimQueueEntry[];
+}
+
+export interface CoopMissingVstReport {
+  userId: string;
+  by: string;
+  plugins: string[];
+}
+
 // ---- server -> client ----
 export type ServerMsg =
   // blob: this session's key for the sample store (header x-flim-key, see blobs.ts)
@@ -99,7 +133,8 @@ export type ServerMsg =
   | { t: "lock_released"; key: UnitKey }
   | { t: "project_swap"; flp: string; epoch: number } // members: show resync notice, reload
   | { t: "presence"; peers: PeerInfo[] }
-  | { t: "coop_state"; polls: CoopPollView[]; chat: CoopChatMessage[]; history: CoopHistoryItem[]; catchup: string; totalOps: number; startedAt: number }
+  | { t: "coop_state"; polls: CoopPollView[]; chat: CoopChatMessage[]; history: CoopHistoryItem[]; stamps: CoopStamp[]; claims: CoopClaim[]; missingVsts: CoopMissingVstReport[]; catchup: string; totalOps: number; startedAt: number }
+  | { t: "coop_fx"; kind: "ping" | "cursor_chat"; fromId: string; by: string; color: string; w?: "pr" | "pl"; p?: number; x?: number; y?: number; text?: string }
   | { t: "coop_export"; format: "md"; filename: string; content: string }
   | { t: "pong"; ts: number }
   | { t: "leader_left" } // session is ending

@@ -1,5 +1,5 @@
-// C++ + Dear ImGui (DirectX 11) HUD & 5-tab overlay for flim:
-//   STATUS | CHAT (WhatsApp style) | VOTACAO | HISTORICO (read-only auto log) | PERSONALIZAR (name + FL color wheel)
+// C++ + Dear ImGui (DirectX 11) HUD & 6-tab overlay for flim:
+//   STATUS | CHAT (WhatsApp style) | VOTACAO | HISTORICO (read-only auto log) | PERSONALIZAR | ATALHOS
 // All modal/window actions are returned as deferred action codes so nothing ever re-enters NewFrame().
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -65,10 +65,48 @@ struct OvHistoryItem {
     std::string time;
 };
 
+struct OvStamp {
+    int id = 0;
+    std::string fromId;
+    std::string by;
+    std::string color;
+    std::string w;
+    int p = 0;
+    int x = 0;
+    int y = 0;
+    std::string code;
+    int leftSec = 0;
+    ULONGLONG receivedAt = 0;
+};
+
+struct OvClaimQueueEntry {
+    std::string id;
+    std::string name;
+    std::string color;
+};
+
+struct OvClaim {
+    std::string key;
+    std::string label;
+    std::string ownerId;
+    std::string ownerName;
+    std::string ownerColor;
+    std::vector<OvClaimQueueEntry> queue;
+};
+
+struct OvMissingVst {
+    std::string userId;
+    std::string by;
+    std::vector<std::string> plugins;
+};
+
 struct OvState {
     std::vector<OvPoll>        polls;
     std::vector<OvChatMsg>     chat;
     std::vector<OvHistoryItem> history;
+    std::vector<OvStamp>       stamps;
+    std::vector<OvClaim>       claims;
+    std::vector<OvMissingVst>  missingVsts;
     std::string catchup;
     int totalOps = 0;
     std::string notice;
@@ -96,7 +134,21 @@ static float g_profCol[3]       = { 0.24f, 0.78f, 1.0f };
 static std::string g_profSavedMsg;
 static ULONGLONG   g_profSavedUntil = 0;
 
+// Hotkey remapping capture in ATALHOS tab (-1 = none, 0=HUD, 1=Chat, 2=Stamp, 3=Claim)
+static int         g_hkCapturing    = -1;
+static std::string g_hkSavedMsg;
+static ULONGLONG   g_hkSavedUntil   = 0;
+
 // ---------------- Color helpers ----------------
+static COLORREF parse_hex_colorref(const std::string &hex, COLORREF fallback) {
+    const char *s = hex.c_str();
+    if (*s == '#') s++;
+    if (strlen(s) != 6) return fallback;
+    char *end = nullptr;
+    unsigned long v = strtoul(s, &end, 16);
+    if (!end || *end != 0) return fallback;
+    return RGB((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
+}
 static ImVec4 parse_hex_color(const std::string &hex, ImVec4 fallback) {
     const char *s = hex.c_str();
     if (*s == '#') s++;
@@ -411,6 +463,30 @@ extern "C" void flim_imgui_reset_state(void) {
     std::lock_guard<std::mutex> lk(g_ovMtx);
     g_ov = OvState();
     g_lastChatCount = 0;
+    g_hkCapturing = -1;
+}
+
+extern "C" int flim_imgui_get_stamps(FlimStampDraw *out, int maxOut) {
+    if (!out || maxOut <= 0) return 0;
+    std::lock_guard<std::mutex> lk(g_ovMtx);
+    ULONGLONG now = GetTickCount64();
+    int n = 0;
+    for (const auto &st : g_ov.stamps) {
+        if (n >= maxOut) break;
+        ULONGLONG elapsedSec = (now >= st.receivedAt) ? ((now - st.receivedAt) / 1000) : 0;
+        int rem = st.leftSec - (int)elapsedSec;
+        if (rem <= 0) continue;
+        FlimStampDraw &d = out[n++];
+        d.pl = (st.w == "pl") ? 1 : 0;
+        d.p = st.p;
+        d.x = st.x;
+        d.y = st.y;
+        d.leftSec = rem;
+        d.color = parse_hex_colorref(st.color, RGB(0x3D, 0xC8, 0xFF));
+        strncpy_s(d.code, sizeof(d.code), st.code.c_str(), _TRUNCATE);
+        strncpy_s(d.by, sizeof(d.by), st.by.c_str(), _TRUNCATE);
+    }
+    return n;
 }
 
 // ---------------- Parse server coop_state JSON ----------------
@@ -520,6 +596,112 @@ extern "C" void flim_imgui_on_coop_state(const char *json) {
                         skip_ws(p); if (*p == ',') p++;
                     }
                     next.history.push_back(std::move(hi));
+                } else skip_jval(p);
+                skip_ws(p); if (*p == ',') p++;
+            }
+        } else if (key == "stamps" && *p == '[') {
+            ULONGLONG now64 = GetTickCount64();
+            p++;
+            while (*p) {
+                skip_ws(p); if (*p == ']') { p++; break; }
+                if (*p == '{') {
+                    p++;
+                    OvStamp st;
+                    st.receivedAt = now64;
+                    while (*p) {
+                        skip_ws(p); if (*p == '}') { p++; break; }
+                        std::string k; if (!parse_jstr(p, k)) break;
+                        skip_ws(p); if (*p == ':') p++;
+                        skip_ws(p);
+                        if (k == "id") parse_jint(p, st.id);
+                        else if (k == "fromId") parse_jstr(p, st.fromId);
+                        else if (k == "by") parse_jstr(p, st.by);
+                        else if (k == "color") parse_jstr(p, st.color);
+                        else if (k == "w") parse_jstr(p, st.w);
+                        else if (k == "p") parse_jint(p, st.p);
+                        else if (k == "x") parse_jint(p, st.x);
+                        else if (k == "y") parse_jint(p, st.y);
+                        else if (k == "code") parse_jstr(p, st.code);
+                        else if (k == "leftSec") parse_jint(p, st.leftSec);
+                        else skip_jval(p);
+                        skip_ws(p); if (*p == ',') p++;
+                    }
+                    if (!st.code.empty()) next.stamps.push_back(std::move(st));
+                } else skip_jval(p);
+                skip_ws(p); if (*p == ',') p++;
+            }
+        } else if (key == "claims" && *p == '[') {
+            p++;
+            while (*p) {
+                skip_ws(p); if (*p == ']') { p++; break; }
+                if (*p == '{') {
+                    p++;
+                    OvClaim cl;
+                    while (*p) {
+                        skip_ws(p); if (*p == '}') { p++; break; }
+                        std::string k; if (!parse_jstr(p, k)) break;
+                        skip_ws(p); if (*p == ':') p++;
+                        skip_ws(p);
+                        if (k == "key") parse_jstr(p, cl.key);
+                        else if (k == "label") parse_jstr(p, cl.label);
+                        else if (k == "ownerId") parse_jstr(p, cl.ownerId);
+                        else if (k == "ownerName") parse_jstr(p, cl.ownerName);
+                        else if (k == "ownerColor") parse_jstr(p, cl.ownerColor);
+                        else if (k == "queue" && *p == '[') {
+                            p++;
+                            while (*p) {
+                                skip_ws(p); if (*p == ']') { p++; break; }
+                                if (*p == '{') {
+                                    p++;
+                                    OvClaimQueueEntry qe;
+                                    while (*p) {
+                                        skip_ws(p); if (*p == '}') { p++; break; }
+                                        std::string qk; if (!parse_jstr(p, qk)) break;
+                                        skip_ws(p); if (*p == ':') p++;
+                                        skip_ws(p);
+                                        if (qk == "id") parse_jstr(p, qe.id);
+                                        else if (qk == "name") parse_jstr(p, qe.name);
+                                        else if (qk == "color") parse_jstr(p, qe.color);
+                                        else skip_jval(p);
+                                        skip_ws(p); if (*p == ',') p++;
+                                    }
+                                    if (!qe.name.empty()) cl.queue.push_back(std::move(qe));
+                                } else skip_jval(p);
+                                skip_ws(p); if (*p == ',') p++;
+                            }
+                        } else skip_jval(p);
+                        skip_ws(p); if (*p == ',') p++;
+                    }
+                    if (!cl.key.empty()) next.claims.push_back(std::move(cl));
+                } else skip_jval(p);
+                skip_ws(p); if (*p == ',') p++;
+            }
+        } else if (key == "missingVsts" && *p == '[') {
+            p++;
+            while (*p) {
+                skip_ws(p); if (*p == ']') { p++; break; }
+                if (*p == '{') {
+                    p++;
+                    OvMissingVst mv;
+                    while (*p) {
+                        skip_ws(p); if (*p == '}') { p++; break; }
+                        std::string k; if (!parse_jstr(p, k)) break;
+                        skip_ws(p); if (*p == ':') p++;
+                        skip_ws(p);
+                        if (k == "userId") parse_jstr(p, mv.userId);
+                        else if (k == "by") parse_jstr(p, mv.by);
+                        else if (k == "plugins" && *p == '[') {
+                            p++;
+                            while (*p) {
+                                skip_ws(p); if (*p == ']') { p++; break; }
+                                std::string pn; parse_jstr(p, pn);
+                                if (!pn.empty()) mv.plugins.push_back(std::move(pn));
+                                skip_ws(p); if (*p == ',') p++;
+                            }
+                        } else skip_jval(p);
+                        skip_ws(p); if (*p == ',') p++;
+                    }
+                    if (!mv.plugins.empty()) next.missingVsts.push_back(std::move(mv));
                 } else skip_jval(p);
                 skip_ws(p); if (*p == ',') p++;
             }
@@ -665,7 +847,7 @@ extern "C" int flim_imgui_render(const FlimImGuiCtx *ctx) {
     }
     ImGui::PopStyleVar();
 
-    // ---- Expanded 5-tab panel ----
+    // ---- Expanded 6-tab panel ----
     if (ctx->expanded && !ctx->collapsed) {
         ImGui::Separator();
 
@@ -675,9 +857,23 @@ extern "C" int flim_imgui_render(const FlimImGuiCtx *ctx) {
             ImGui::BeginChild("##u9_nudge", ImVec2(0, 26), true, ImGuiWindowFlags_NoScrollbar);
             ImGui::TextUnformatted("[!] Ping >150ms ha 10s: considere alternar turnos");
             ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 22);
-            if (ImGui::SmallButton("x")) {
+            if (ImGui::SmallButton("x##u9")) {
                 if (ctx->lagNudgeDismissed) *ctx->lagNudgeDismissed = 1;
                 *ctx->lagNudgeActive = 0;
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+        }
+
+        // E6 Missing VSTs local alert banner
+        if (ctx->localMissingVsts && ctx->localMissingVsts[0] &&
+            (!ctx->vstBannerDismissed || !*ctx->vstBannerDismissed)) {
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.20f, 0.10f, 0.10f, 1.0f));
+            ImGui::BeginChild("##e6_vst", ImVec2(0, 26), true, ImGuiWindowFlags_NoScrollbar);
+            ImGui::Text("[VST] Ausentes no seu PC: %s", ctx->localMissingVsts);
+            ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 22);
+            if (ImGui::SmallButton("x##e6") && ctx->vstBannerDismissed) {
+                *ctx->vstBannerDismissed = 1;
             }
             ImGui::EndChild();
             ImGui::PopStyleColor();
@@ -688,6 +884,36 @@ extern "C" int flim_imgui_render(const FlimImGuiCtx *ctx) {
             std::lock_guard<std::mutex> lk(g_ovMtx);
             st = g_ov;
         }
+
+        // U7 Claim conflict banner if another peer currently owns our active pattern
+        if (ctx->netState == 2 && ctx->curPat >= 1) {
+            std::string curKey = "pat:" + std::to_string(ctx->curPat);
+            for (const auto &cl : st.claims) {
+                if (cl.key == curKey && ctx->myId && cl.ownerId != ctx->myId) {
+                    bool inQueue = false;
+                    for (const auto &q : cl.queue) if (q.id == ctx->myId) inQueue = true;
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.14f, 0.15f, 0.20f, 1.0f));
+                    ImGui::BeginChild("##u7_claim", ImVec2(0, 26), true, ImGuiWindowFlags_NoScrollbar);
+                    ImVec4 ocol = parse_hex_color(cl.ownerColor, ImVec4(0.95f, 0.85f, 0.45f, 1.0f));
+                    ImGui::Text("[CLAIM] %s em uso por ", cl.label.c_str());
+                    ImGui::SameLine(0, 0);
+                    ImGui::TextColored(ocol, "%s", cl.ownerName.c_str());
+                    if (!cl.queue.empty()) {
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("(fila: %d)", (int)cl.queue.size());
+                    }
+                    ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 92);
+                    if (ImGui::SmallButton(inQueue ? "Sair fila" : "Entrar fila")) {
+                        send_coop(ctx, "{\"t\":\"coop\",\"action\":\"claim.toggle\",\"data\":{\"key\":\"" +
+                                  json_escape(cl.key.c_str()) + "\",\"label\":\"" + json_escape(cl.label.c_str()) + "\"}}");
+                    }
+                    ImGui::EndChild();
+                    ImGui::PopStyleColor();
+                    break;
+                }
+            }
+        }
+
         if ((int)st.chat.size() > g_lastChatCount) {
             g_lastChatCount = (int)st.chat.size();
             g_chatScrollBottom = true;
@@ -722,6 +948,64 @@ extern "C" int flim_imgui_render(const FlimImGuiCtx *ctx) {
                     }
                 } else {
                     ImGui::TextDisabled("  (nenhum participante na sala)");
+                }
+
+                // U7 Active claims + contention queue
+                if (ctx->netState == 2) {
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    char hkC = (ctx->hkClaim && *ctx->hkClaim) ? *ctx->hkClaim : 'K';
+                    ImGui::TextDisabled("CLAIMS ATIVOS (Ctrl+Alt+%c para reivindicar):", hkC);
+                    if (st.claims.empty()) {
+                        ImGui::TextDisabled("  Nenhum pattern/compasso reivindicado.");
+                    } else {
+                        for (size_t ci = 0; ci < st.claims.size(); ci++) {
+                            const auto &cl = st.claims[ci];
+                            bool isMine = (ctx->myId && cl.ownerId == ctx->myId);
+                            bool inQ = false;
+                            for (const auto &q : cl.queue) if (ctx->myId && q.id == ctx->myId) inQ = true;
+                            ImGui::PushID((int)ci + 400);
+                            ImVec4 ocol = parse_hex_color(cl.ownerColor, ImVec4(0.90f, 0.92f, 0.95f, 1.0f));
+                            ImGui::Text("  %s -> ", cl.label.c_str());
+                            ImGui::SameLine(0, 0);
+                            ImGui::TextColored(ocol, "%s", cl.ownerName.c_str());
+                            if (!cl.queue.empty()) {
+                                std::string qstr = " | fila: ";
+                                for (size_t qi = 0; qi < cl.queue.size(); qi++) {
+                                    if (qi > 0) qstr += ", ";
+                                    qstr += cl.queue[qi].name;
+                                }
+                                ImGui::SameLine();
+                                ImGui::TextDisabled("%s", qstr.c_str());
+                            }
+                            ImGui::SameLine();
+                            const char *btn = isMine ? "Liberar" : (inQ ? "Sair fila" : "Fila");
+                            if (ImGui::SmallButton(btn)) {
+                                send_coop(ctx, "{\"t\":\"coop\",\"action\":\"claim.toggle\",\"data\":{\"key\":\"" +
+                                          json_escape(cl.key.c_str()) + "\",\"label\":\"" + json_escape(cl.label.c_str()) + "\"}}");
+                            }
+                            ImGui::PopID();
+                        }
+                    }
+                }
+
+                // E6 Missing VSTs reported in room (or locally)
+                if (!st.missingVsts.empty() || (ctx->localMissingVsts && ctx->localMissingVsts[0])) {
+                    ImGui::Spacing();
+                    ImGui::Separator();
+                    ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.45f, 1.0f), "VSTS AUSENTES:");
+                    if (ctx->localMissingVsts && ctx->localMissingVsts[0]) {
+                        ImGui::TextWrapped("  [Voce] %s", ctx->localMissingVsts);
+                    }
+                    for (const auto &mv : st.missingVsts) {
+                        if (ctx->myId && mv.userId == ctx->myId) continue;
+                        std::string joined;
+                        for (size_t i = 0; i < mv.plugins.size(); i++) {
+                            if (i > 0) joined += ", ";
+                            joined += mv.plugins[i];
+                        }
+                        ImGui::TextWrapped("  [%s] %s", mv.by.c_str(), joined.c_str());
+                    }
                 }
                 ImGui::EndChild();
                 ImGui::EndTabItem();
@@ -930,10 +1214,140 @@ extern "C" int flim_imgui_render(const FlimImGuiCtx *ctx) {
                 ImGui::EndTabItem();
             }
 
+            // ---------------- TAB 5: ATALHOS (Shortcuts reference, remapper & quick triggers) ----------------
+            if (ImGui::BeginTabItem("ATALHOS")) {
+                ImGui::BeginChild("##tab_hk", ImVec2(0, -18), false);
+
+                char hHud   = (ctx->hkHud   && *ctx->hkHud)   ? *ctx->hkHud   : 'O';
+                char hChat  = (ctx->hkChat  && *ctx->hkChat)  ? *ctx->hkChat  : 'T';
+                char hStamp = (ctx->hkStamp && *ctx->hkStamp) ? *ctx->hkStamp : 'R';
+                char hClaim = (ctx->hkClaim && *ctx->hkClaim) ? *ctx->hkClaim : 'K';
+
+                // Capture A-Z when user clicked "Alterar" on a shortcut row
+                if (g_hkCapturing >= 0) {
+                    if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                        g_hkCapturing = -1;
+                    } else {
+                        for (int k = 0; k < 26; k++) {
+                            if (ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_A + k))) {
+                                char picked = (char)('A' + k);
+                                char *slots[4] = { &hHud, &hChat, &hStamp, &hClaim };
+                                char oldVal = *slots[g_hkCapturing];
+                                // Swap if another flim shortcut already uses this key
+                                for (int s = 0; s < 4; s++) {
+                                    if (s != g_hkCapturing && *slots[s] == picked) *slots[s] = oldVal;
+                                }
+                                *slots[g_hkCapturing] = picked;
+                                if (ctx->hkHud)   *ctx->hkHud   = hHud;
+                                if (ctx->hkChat)  *ctx->hkChat  = hChat;
+                                if (ctx->hkStamp) *ctx->hkStamp = hStamp;
+                                if (ctx->hkClaim) *ctx->hkClaim = hClaim;
+                                if (ctx->on_save_hotkeys) ctx->on_save_hotkeys(hHud, hChat, hStamp, hClaim);
+                                g_hkCapturing = -1;
+                                g_hkSavedMsg = "Atalho salvo em flim.ini!";
+                                g_hkSavedUntil = GetTickCount64() + 3000;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                ImGui::TextDisabled("Atalhos globais com o FL Studio em foco (sem conflito com o FL):");
+                ImGui::Spacing();
+
+                if (ImGui::BeginTable("##hk_tbl", 4, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+                    ImGui::TableSetupColumn("Acao", ImGuiTableColumnFlags_WidthStretch, 2.2f);
+                    ImGui::TableSetupColumn("Atalho", ImGuiTableColumnFlags_WidthFixed, 128.0f);
+                    ImGui::TableSetupColumn("Tecla", ImGuiTableColumnFlags_WidthFixed, 76.0f);
+                    ImGui::TableSetupColumn("Usar", ImGuiTableColumnFlags_WidthFixed, 66.0f);
+                    ImGui::TableHeadersRow();
+
+                    auto drawRow = [&](int slotIdx, const char *label, const char *comboTxt, bool editable, const char *useLbl, int useAct) {
+                        ImGui::TableNextRow();
+                        ImGui::PushID(slotIdx + 900);
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::AlignTextToFramePadding();
+                        ImGui::TextUnformatted(label);
+
+                        ImGui::TableSetColumnIndex(1);
+                        if (editable && g_hkCapturing == slotIdx) {
+                            ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.40f, 1.0f), "Aperte A-Z...");
+                        } else {
+                            ImGui::TextColored(ImVec4(0.85f, 0.92f, 1.0f, 1.0f), "%s", comboTxt);
+                        }
+
+                        ImGui::TableSetColumnIndex(2);
+                        if (editable) {
+                            if (ImGui::SmallButton(g_hkCapturing == slotIdx ? "Cancelar" : "Alterar")) {
+                                g_hkCapturing = (g_hkCapturing == slotIdx) ? -1 : slotIdx;
+                            }
+                        } else {
+                            ImGui::TextDisabled("Fixo");
+                        }
+
+                        ImGui::TableSetColumnIndex(3);
+                        if (useLbl && useAct != FLIM_ACT_NONE) {
+                            bool onlineOk = (ctx->netState == 2 || useAct == FLIM_ACT_TOGGLE_EXPAND);
+                            if (!onlineOk) ImGui::BeginDisabled();
+                            if (ImGui::SmallButton(useLbl)) deferredAct = useAct;
+                            if (!onlineOk) ImGui::EndDisabled();
+                        } else {
+                            ImGui::TextDisabled("-");
+                        }
+                        ImGui::PopID();
+                    };
+
+                    char bHud[24], bChat[24], bStamp[24], bClaim[24];
+                    snprintf(bHud,   sizeof(bHud),   "Ctrl+Alt+%c", hHud);
+                    snprintf(bChat,  sizeof(bChat),  "Ctrl+Alt+%c", hChat);
+                    snprintf(bStamp, sizeof(bStamp), "Ctrl+Alt+%c", hStamp);
+                    snprintf(bClaim, sizeof(bClaim), "Ctrl+Alt+%c", hClaim);
+
+                    drawRow(0,  "Expandir / recolher HUD",   bHud,              true,  "Alternar", FLIM_ACT_TOGGLE_EXPAND);
+                    drawRow(-1, "Ping visual na grade",      "Ctrl+Alt+Clique", false, nullptr,    FLIM_ACT_NONE);
+                    drawRow(1,  "Cursor Chat (flutua 5s)",   bChat,             true,  "Abrir",    FLIM_ACT_CURSOR_CHAT);
+                    drawRow(2,  "Reaction Stamp (30s)",      bStamp,            true,  "Reagir",   FLIM_ACT_STAMP_MENU);
+                    drawRow(3,  "Claim (pattern/compasso)",  bClaim,            true,  "Marcar",   FLIM_ACT_CLAIM_CUR);
+
+                    ImGui::EndTable();
+                }
+
+                ImGui::Spacing();
+                if (ImGui::SmallButton("Restaurar padrao (O, T, R, K)")) {
+                    g_hkCapturing = -1;
+                    if (ctx->hkHud)   *ctx->hkHud   = 'O';
+                    if (ctx->hkChat)  *ctx->hkChat  = 'T';
+                    if (ctx->hkStamp) *ctx->hkStamp = 'R';
+                    if (ctx->hkClaim) *ctx->hkClaim = 'K';
+                    if (ctx->on_save_hotkeys) ctx->on_save_hotkeys('O', 'T', 'R', 'K');
+                    g_hkSavedMsg = "Atalhos restaurados para o padrao!";
+                    g_hkSavedUntil = GetTickCount64() + 3000;
+                }
+                if (!g_hkSavedMsg.empty() && GetTickCount64() < g_hkSavedUntil) {
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(0.45f, 0.90f, 0.55f, 1.0f), "%s", g_hkSavedMsg.c_str());
+                }
+
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::TextWrapped("Dica: Ping visual e Reaction Stamp usam a coordenada musical exata sob o mouse na Playlist ou Piano Roll (acompanham zoom e scroll de todos).");
+                ImGui::TextWrapped("Claim marca o Pattern atual (ou bloco de 4 compassos se o mouse estiver na Playlist) e cria fila automatica se outro participante tentar editar o mesmo trecho.");
+
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            } else {
+                g_hkCapturing = -1;
+            }
+
             ImGui::EndTabBar();
         }
 
-        ImGui::TextDisabled("Ctrl+Alt+O: Overlay | Arraste pelo :: para mover");
+        char fHud = (ctx->hkHud && *ctx->hkHud) ? *ctx->hkHud : 'O';
+        char fChat = (ctx->hkChat && *ctx->hkChat) ? *ctx->hkChat : 'T';
+        char fStamp = (ctx->hkStamp && *ctx->hkStamp) ? *ctx->hkStamp : 'R';
+        char fClaim = (ctx->hkClaim && *ctx->hkClaim) ? *ctx->hkClaim : 'K';
+        ImGui::TextDisabled("Ctrl+Alt+%c: HUD | Clique: Ping | %c: CursorChat | %c: Stamp | %c: Claim",
+                            fHud, fChat, fStamp, fClaim);
     }
 
     ImGui::End();

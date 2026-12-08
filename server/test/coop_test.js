@@ -112,7 +112,53 @@ function client(name, color) {
   ok(mdExp && mdExp.content.includes("# flim Session History") && mdExp.content.includes("salve, sobe o 808 no drop"),
      "Markdown export includes History and Chat");
 
-  // 7. S9 Catch-Up on reconnect
+  // 7. Phase 3 Step 3: Visual Ping + Ephemeral Cursor Chat (coop_fx)
+  m.msgs.length = 0;
+  h.send({ t: "coop", action: "fx.ping", data: { w: "pr", p: 2, x: 384, y: 6000 } });
+  const fxPing = await m.waitLast((x) => x.t === "coop_fx" && x.kind === "ping");
+  ok(fxPing && fxPing.by === "Leo" && fxPing.color === "#FF5500" && fxPing.w === "pr" && fxPing.p === 2 && fxPing.x === 384,
+     "Ping visual broadcasts musical coordinates + author color");
+
+  h.msgs.length = 0;
+  m.send({ t: "coop", action: "fx.cursor_chat", data: { text: "olha essa nota" } });
+  const fxChat = await h.waitLast((x) => x.t === "coop_fx" && x.kind === "cursor_chat");
+  ok(fxChat && fxChat.by === "AlexBeat" && fxChat.color === "#00FF88" && fxChat.text === "olha essa nota",
+     "Cursor chat broadcasts ephemeral message + author color");
+
+  // 8. U5 Reaction Stamps on grid (30s TTL)
+  h.msgs.length = 0;
+  m.send({ t: "coop", action: "stamp.add", data: { w: "pl", p: 0, x: 768, y: 250, code: "fire" } });
+  const stStamp = await h.waitLast((x) => x.t === "coop_state" && x.stamps && x.stamps.length === 1);
+  ok(stStamp && stStamp.stamps[0].code === "FIRE" && stStamp.stamps[0].by === "AlexBeat" && stStamp.stamps[0].leftSec > 0,
+     "U5: reaction stamp synced with normalized code and TTL");
+
+  // 9. U7 Claim + Contention Queue + Auto-promotion on release
+  h.msgs.length = 0; m.msgs.length = 0;
+  h.send({ t: "coop", action: "claim.toggle", data: { key: "pat:3", label: "Pattern 3" } });
+  const stCl1 = await m.waitLast((x) => x.t === "coop_state" && x.claims && x.claims.length === 1);
+  ok(stCl1 && stCl1.claims[0].ownerName === "Leo" && stCl1.claims[0].queue.length === 0,
+     "U7: host claims Pattern 3");
+
+  h.msgs.length = 0;
+  m.send({ t: "coop", action: "claim.toggle", data: { key: "pat:3", label: "Pattern 3" } });
+  const stCl2 = await h.waitLast((x) => x.t === "coop_state" && x.claims[0] && x.claims[0].queue.length === 1);
+  ok(stCl2 && stCl2.claims[0].queue[0].name === "AlexBeat",
+     "U7: member enters contention queue for claimed Pattern 3");
+
+  m.msgs.length = 0;
+  h.send({ t: "coop", action: "claim.toggle", data: { key: "pat:3", label: "Pattern 3" } });
+  const stCl3 = await m.waitLast((x) => x.t === "coop_state" && x.claims[0] && x.claims[0].ownerName === "AlexBeat");
+  ok(stCl3 && stCl3.claims[0].ownerName === "AlexBeat" && stCl3.claims[0].queue.length === 0,
+     "U7: releasing claim auto-promotes next peer in queue");
+
+  // 10. E6 Missing VSTs report
+  h.msgs.length = 0;
+  m.send({ t: "coop", action: "vst.missing", data: { plugins: ["Serum_x64", "FabFilter Pro-Q 3", "Serum_x64"] } });
+  const stVst = await h.waitLast((x) => x.t === "coop_state" && x.missingVsts && x.missingVsts.length === 1);
+  ok(stVst && stVst.missingVsts[0].by === "AlexBeat" && stVst.missingVsts[0].plugins.length === 2,
+     "E6: missing VST report deduplicated and visible to host");
+
+  // 11. S9 Catch-Up on reconnect + auto-release claims/VSTs on disconnect
   m.ws.close();
   await sleep(150);
   h.send({ t: "op", op: { kind: "param.set", id: 2, v: 99 } });
@@ -123,8 +169,10 @@ function client(name, color) {
   const m2State = await m2.waitLast((x) => x.t === "coop_state");
   ok(m2State && m2State.catchup.includes("+1 edicoes") && m2State.catchup.includes("+1 msgs no chat"),
      "S9: rejoining member receives catch-up digest");
+  ok(m2State && m2State.claims.length === 0 && m2State.missingVsts.length === 0,
+     "Disconnect auto-releases claims and clears stale missing VST reports");
 
-  // 8. Isolation
+  // 12. Isolation
   ok(h2.msgs.length === 0, "Session 02 received zero leaks from Session 01");
 
   h.ws.close(); m2.ws.close(); h2.ws.close();

@@ -2,9 +2,24 @@ import crypto from "crypto";
 import { WebSocket } from "ws";
 import { addWsEgress } from "./egress";
 import {
-  CoopChatMessage, CoopHistoryItem, CoopPollView,
+  CoopChatMessage, CoopClaim, CoopHistoryItem, CoopMissingVstReport, CoopPollView, CoopStamp,
   LOCK_TTL_MS, NotesMode, Op, PeerInfo, Role, ServerMsg, UnitKey, UserInfo,
 } from "./protocol";
+
+interface InternalStamp {
+  id: number;
+  fromId: string;
+  by: string;
+  color: string;
+  w: "pr" | "pl";
+  p: number;
+  x: number;
+  y: number;
+  code: string;
+  expiresAt: number;
+}
+
+const STAMP_TTL_MS = 30_000;
 
 interface InternalPoll {
   id: number;
@@ -104,6 +119,9 @@ export class Session {
   private polls: InternalPoll[] = [];
   private chat: CoopChatMessage[] = [];
   private history: InternalHistory[] = [];
+  private stamps: InternalStamp[] = [];
+  private claims = new Map<string, CoopClaim>();
+  private missingVsts = new Map<string, CoopMissingVstReport>();
   private leaveMarks = new Map<string, LeaveMark>();
   private totalEditOps = 0;
   private lastOpHistoryBroadcast = 0;
@@ -273,6 +291,9 @@ export class Session {
     this.flp = flp;
     this.epoch += 1;
     this.locks.clear();
+    this.stamps.length = 0;
+    this.claims.clear();
+    this.missingVsts.clear();
     this.pushHistory(from.user.name, from.user.color ?? "", "trocou o projeto (.flp)");
     this.broadcast({ t: "project_swap", flp, epoch: this.epoch }, from);
     this.broadcastCoopState();
@@ -323,14 +344,17 @@ export class Session {
         this.broadcast({ t: "lock_released", key });
       }
     }
-    let pollChanged = false;
+    let coopChanged = false;
     for (const p of this.polls) {
       if (!p.closed && p.closesAt > 0 && now >= p.closesAt) {
         this.finalizePoll(p);
-        pollChanged = true;
+        coopChanged = true;
       }
     }
-    if (pollChanged) this.broadcastCoopState();
+    const beforeStamps = this.stamps.length;
+    this.stamps = this.stamps.filter((s) => s.expiresAt > now);
+    if (this.stamps.length !== beforeStamps) coopChanged = true;
+    if (coopChanged) this.broadcastCoopState();
   }
 
   // Refresh a lock's timestamp while its owner keeps editing (op heartbeat).
@@ -357,6 +381,9 @@ export class Session {
         this.broadcast({ t: "lock_released", key });
       }
     }
+    // release claims owned by this user (promoting queue) & clear VST report
+    this.missingVsts.delete(client.user.id);
+    this.releaseClaimsOf(client.user.id);
 
     // leader leaving: immediate close if graceful (bye) or no grace period; otherwise hold room for leaderGraceMs.
     if (client.user.id === this.leaderId) {
@@ -445,6 +472,40 @@ export class Session {
     this.pushHistory(p.by, "", `votacao "${p.question}" -> ${winner}`);
   }
 
+  private releaseClaimsOf(userId: string): void {
+    for (const [key, cl] of this.claims) {
+      cl.queue = cl.queue.filter((q) => q.id !== userId);
+      if (cl.ownerId === userId) {
+        const next = cl.queue.shift();
+        if (next) {
+          cl.ownerId = next.id;
+          cl.ownerName = next.name;
+          cl.ownerColor = next.color;
+          this.pushHistory(next.name, next.color, `assumiu ${cl.label} pela fila`);
+        } else {
+          this.claims.delete(key);
+        }
+      }
+    }
+  }
+
+  private stampViews(): CoopStamp[] {
+    const now = Date.now();
+    this.stamps = this.stamps.filter((s) => s.expiresAt > now);
+    return this.stamps.map((s) => ({
+      id: s.id,
+      fromId: s.fromId,
+      by: s.by,
+      color: s.color,
+      w: s.w,
+      p: s.p,
+      x: s.x,
+      y: s.y,
+      code: s.code,
+      leftSec: Math.max(1, Math.ceil((s.expiresAt - now) / 1000)),
+    }));
+  }
+
   private historyViews(): CoopHistoryItem[] {
     return this.history.map(({ id, by, color, text, time, at }) => ({ id, by, color, text, time, at }));
   }
@@ -455,6 +516,9 @@ export class Session {
       polls: this.pollViewsFor(client.user.id),
       chat: this.chat,
       history: this.historyViews(),
+      stamps: this.stampViews(),
+      claims: [...this.claims.values()],
+      missingVsts: [...this.missingVsts.values()],
       catchup,
       totalOps: this.totalEditOps,
       startedAt: this.startedAt,
@@ -504,13 +568,33 @@ export class Session {
           changed = true;
         }
         if (changed) {
-          // Keep existing chat messages from this user updated with their chosen color & name
+          // Keep existing chat messages, stamps, claims & VST reports updated with their chosen color & name
           for (const msg of this.chat) {
             if (msg.fromId === from.user.id) {
               msg.by = from.user.name;
               msg.color = from.user.color ?? "";
             }
           }
+          for (const st of this.stamps) {
+            if (st.fromId === from.user.id) {
+              st.by = from.user.name;
+              st.color = from.user.color ?? "";
+            }
+          }
+          for (const cl of this.claims.values()) {
+            if (cl.ownerId === from.user.id) {
+              cl.ownerName = from.user.name;
+              cl.ownerColor = from.user.color ?? "";
+            }
+            for (const q of cl.queue) {
+              if (q.id === from.user.id) {
+                q.name = from.user.name;
+                q.color = from.user.color ?? "";
+              }
+            }
+          }
+          const mv = this.missingVsts.get(from.user.id);
+          if (mv) mv.by = from.user.name;
           this.broadcast({ t: "presence", peers: this.peers() });
           this.broadcastCoopState();
         }
@@ -579,6 +663,118 @@ export class Session {
         if (!poll || poll.closed) return;
         if (from.user.id !== this.leaderId && from.user.id !== poll.byId) return;
         this.finalizePoll(poll);
+        this.broadcastCoopState();
+        return;
+      }
+
+      case "fx.ping": {
+        const w = data.w === "pl" ? "pl" : (data.w === "pr" ? "pr" : "");
+        const p = Number(data.p);
+        const x = Number(data.x);
+        const y = Number(data.y);
+        if (!w || !Number.isFinite(p) || !Number.isFinite(x) || !Number.isFinite(y)) return;
+        this.broadcast({
+          t: "coop_fx",
+          kind: "ping",
+          fromId: from.user.id,
+          by: from.user.name,
+          color: from.user.color ?? "",
+          w,
+          p: Math.round(p),
+          x: Math.round(x),
+          y: Math.round(y),
+        }, from);
+        return;
+      }
+
+      case "fx.cursor_chat": {
+        const text = cleanText(data.text, 80);
+        if (!text) return;
+        this.broadcast({
+          t: "coop_fx",
+          kind: "cursor_chat",
+          fromId: from.user.id,
+          by: from.user.name,
+          color: from.user.color ?? "",
+          text,
+        }, from);
+        return;
+      }
+
+      case "stamp.add": {
+        const w = data.w === "pl" ? "pl" : (data.w === "pr" ? "pr" : "");
+        const p = Number(data.p);
+        const x = Number(data.x);
+        const y = Number(data.y);
+        const code = cleanText(data.code, 12).toUpperCase();
+        if (!w || !code || !Number.isFinite(p) || !Number.isFinite(x) || !Number.isFinite(y)) return;
+        const now = Date.now();
+        this.stamps = this.stamps.filter((s) => s.expiresAt > now);
+        this.stamps.push({
+          id: this.nextCoopId++,
+          fromId: from.user.id,
+          by: from.user.name,
+          color: from.user.color ?? "",
+          w,
+          p: Math.round(p),
+          x: Math.round(x),
+          y: Math.round(y),
+          code,
+          expiresAt: now + STAMP_TTL_MS,
+        });
+        if (this.stamps.length > 24) this.stamps.shift();
+        this.broadcastCoopState();
+        return;
+      }
+
+      case "claim.toggle": {
+        const key = cleanText(data.key, 48);
+        const label = cleanText(data.label, 48) || key;
+        if (!key) return;
+        const existing = this.claims.get(key);
+        if (!existing) {
+          this.claims.set(key, {
+            key,
+            label,
+            ownerId: from.user.id,
+            ownerName: from.user.name,
+            ownerColor: from.user.color ?? "",
+            queue: [],
+          });
+          this.pushHistory(from.user.name, from.user.color ?? "", `reivindicou ${label}`);
+        } else if (existing.ownerId === from.user.id) {
+          const next = existing.queue.shift();
+          if (next) {
+            existing.ownerId = next.id;
+            existing.ownerName = next.name;
+            existing.ownerColor = next.color;
+            this.pushHistory(from.user.name, from.user.color ?? "", `passou ${existing.label} para ${next.name}`);
+          } else {
+            this.claims.delete(key);
+            this.pushHistory(from.user.name, from.user.color ?? "", `liberou ${existing.label}`);
+          }
+        } else {
+          const idx = existing.queue.findIndex((q) => q.id === from.user.id);
+          if (idx >= 0) {
+            existing.queue.splice(idx, 1);
+          } else {
+            existing.queue.push({ id: from.user.id, name: from.user.name, color: from.user.color ?? "" });
+          }
+        }
+        this.broadcastCoopState();
+        return;
+      }
+
+      case "vst.missing": {
+        const raw = Array.isArray(data.plugins) ? data.plugins : [];
+        const plugins = [...new Set(raw.map((v) => cleanText(v, 64)).filter(Boolean))].slice(0, 32);
+        if (plugins.length === 0) {
+          this.missingVsts.delete(from.user.id);
+        } else {
+          this.missingVsts.set(from.user.id, { userId: from.user.id, by: from.user.name, plugins });
+          const preview = plugins.slice(0, 4).join(", ") + (plugins.length > 4 ? ` (+${plugins.length - 4})` : "");
+          this.pushHistory(from.user.name, from.user.color ?? "", `sem plugins: ${preview}`);
+        }
         this.broadcastCoopState();
         return;
       }
