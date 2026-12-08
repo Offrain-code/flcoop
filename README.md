@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/flcoop-logo.png" alt="flcoop" width="320" />
+</p>
+
 # flcoop
 
 **Real-time multiplayer for FL Studio 2025.** Two or more people each run their own FL Studio, with their

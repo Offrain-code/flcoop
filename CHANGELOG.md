@@ -1,5 +1,12 @@
 # Changelog
 
+## v26.12.08.3
+
+### Identidade Visual (`flcoop`)
+- **Splash de abertura (`client/engine/splash.png`):** substituído o feijão original pela logo transparente da pitaya `flcoop` (`402×277`) exibida ao iniciar o FL Studio.
+- **Ícone do executável (`client/launcher/flim.ico`):** novo `.ico` multi-resolução (`16–256 px`) com a pitaya para `flcoop.exe` e `flcoop_engine.dll`.
+- **Logo no GitHub (`assets/flcoop-logo.png`, `README.md`):** adicionada a versão com fundo escuro no topo do repositório.
+
 ## v26.12.08.2
 
 ### Renomeação do projeto para `flcoop`
