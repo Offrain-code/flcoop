@@ -1,5 +1,5 @@
 @echo off
-REM Build flim.exe (launcher) + flim_engine.dll (injected engine).
+REM Build flcoop.exe (launcher) + flcoop_engine.dll (injected engine).
 REM Requires MSVC Build Tools. Output goes to client\native\out\.
 setlocal
 
@@ -24,7 +24,7 @@ cl /nologo /O2 /W3 /EHsc /c /I"%IMGUI%" "%IMGUI%\imgui.cpp" "%IMGUI%\imgui_draw.
 if errorlevel 1 exit /b 1
 
 echo === compiling engine DLL ===
-cl /nologo /O2 /W3 /LD "%ROOT%engine\flim_engine.c" "%OUT%\flim_imgui.obj" "%OUT%\imgui.obj" "%OUT%\imgui_draw.obj" "%OUT%\imgui_tables.obj" "%OUT%\imgui_widgets.obj" "%OUT%\imgui_impl_win32.obj" "%OUT%\imgui_impl_dx11.obj" "%OUT%\flim_engine.res" /Fe:"%OUT%\flim_engine.dll" /Fo:"%OUT%\\" winhttp.lib d3d11.lib dxgi.lib
+cl /nologo /O2 /W3 /LD "%ROOT%engine\flim_engine.c" "%OUT%\flim_imgui.obj" "%OUT%\imgui.obj" "%OUT%\imgui_draw.obj" "%OUT%\imgui_tables.obj" "%OUT%\imgui_widgets.obj" "%OUT%\imgui_impl_win32.obj" "%OUT%\imgui_impl_dx11.obj" "%OUT%\flim_engine.res" /Fe:"%OUT%\flcoop_engine.dll" /Fo:"%OUT%\\" winhttp.lib d3d11.lib dxgi.lib
 if errorlevel 1 exit /b 1
 
 echo === compiling launcher resource ===
@@ -32,7 +32,7 @@ rc /nologo /fo "%OUT%\flim.res" "%ROOT%launcher\flim.rc"
 if errorlevel 1 exit /b 1
 
 echo === compiling launcher exe ===
-cl /nologo /O2 /W3 "%ROOT%launcher\flim.c" "%OUT%\flim.res" /Fe:"%OUT%\flim.exe" /Fo:"%OUT%\\" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib winhttp.lib
+cl /nologo /O2 /W3 "%ROOT%launcher\flim.c" "%OUT%\flim.res" /Fe:"%OUT%\flcoop.exe" /Fo:"%OUT%\\" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib winhttp.lib
 if errorlevel 1 exit /b 1
 
 echo === done ===

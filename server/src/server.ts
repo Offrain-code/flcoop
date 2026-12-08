@@ -151,7 +151,7 @@ const handleHttpRequest = (req: http.IncomingMessage, res: http.ServerResponse) 
   const url = (req.url ?? "").split("?")[0];
   if (url === "/health" || url === "/") {
     res.writeHead(200, { "content-type": "text/plain" });
-    res.end("flim-server ok\n");
+    res.end("flcoop-server ok\n");
   } else if (req.method === "GET" && ((slotId(url.slice(1)) && url.length === 3) || /^\/i\/[A-Za-z0-9-]{4,14}$/.test(url))) {
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
     res.end(LINK_PAGE);
@@ -450,9 +450,9 @@ httpServer.listen(PORT, HOST, () => {
   const proto = TLS_ENABLED ? "https/wss" : "http/ws";
   console.log(
     PUBLIC
-      ? `flim-server listening on ${HOST}:${PORT} (${proto}, public: slots ${OWNER_SLOT}, ${PUBLIC_SLOTS.join(" ")}; ` +
+      ? `flcoop-server listening on ${HOST}:${PORT} (${proto}, public: slots ${OWNER_SLOT}, ${PUBLIC_SLOTS.join(" ")}; ` +
           `${SESSION_MS / 60_000} min sessions, ${COOLDOWN_MS / 60_000} min cooldown)`
-      : `flim-server listening on ${HOST}:${PORT} (${proto}, self-hosted: one session)`,
+      : `flcoop-server listening on ${HOST}:${PORT} (${proto}, self-hosted: one session)`,
     `| ${egressLimits()}`,
   );
   if (!TLS_ENABLED && !isLoopbackAddr(HOST) && !TRUST_PROXY) {

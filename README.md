@@ -1,4 +1,4 @@
-# flim
+# flcoop
 
 **Real-time multiplayer for FL Studio 2025.** Two or more people each run their own FL Studio, with their
 own windows, zoom and selection, while the song itself (knobs, plugins, channels, notes, playlist, mixer,
@@ -7,24 +7,24 @@ samples) is kept in sync over the internet. It works a bit like [Drawpile](https
 > 🚧 **Still missing features.** A few things don't sync yet, such as samples inside Kontakt and
 > other people's selection. See [What's synced](#whats-synced) for the full list.
 
-> ⚠️ **Unofficial and experimental.** flim is not made by, affiliated with or endorsed by Image-Line.
+> ⚠️ **Unofficial and experimental.** flcoop is not made by, affiliated with or endorsed by Image-Line.
 > It works by running extra code inside FL Studio's process, and it only supports **specific FL builds**
-> (see [Requirements](#requirements)). It can crash FL, so save often. flim never overwrites your
+> (see [Requirements](#requirements)). It can crash FL, so save often. flcoop never overwrites your
 > original `.flp` files (see [Sessions](#sessions)).
 
 ---
 
 ## Self-Hosted Only (Local Host + Automatic Tunnel)
 
-This fork (**`Offrain-code/flim`**, based on `fckwader/flim`) is **100% self-hosted** — there is no public server, **no 15-minute time limit**, and **no cooldown**.
+**`flcoop`** (**`Offrain-code/flcoop`**, independent fork based on `fckwader/flim`) is **100% self-hosted** — there is no public server, **no 15-minute time limit**, and **no cooldown**.
 
 1. Both participants need **FL Studio 2025, build 25.2.3.5171** (Help > About) on Windows 10/11. Different
    build? See [Other FL Studio builds](#other-fl-studio-builds).
-2. Download the binaries (`flim.exe`, `flim_engine.dll`, `flim-server.exe`) from the [latest release](../../releases/latest)
-   into the same folder and run **`flim.exe`**. On first launch, it checks for updates (verified via `SHA256SUMS.txt`)
+2. Download the binaries (`flcoop.exe`, `flcoop_engine.dll`, `flcoop-server.exe`) from the [latest release](../../releases/latest)
+   into the same folder and run **`flcoop.exe`**. On first launch, it checks for updates (verified via `SHA256SUMS.txt`)
    and asks for your FL Studio folder and display name.
-3. **One-click Local Host:** click **Host** in the floating HUD and leave **Host Local** checked. `flim`
-   automatically starts `flim-server` bound to `127.0.0.1` on a free ephemeral port with a random server password,
+3. **One-click Local Host:** click **Host** in the floating HUD and leave **Host Local** checked. `flcoop`
+   automatically starts `flcoop-server` bound to `127.0.0.1` on a free ephemeral port with a random server password,
    opens an encrypted Cloudflare tunnel (`cloudflared`, downloaded automatically if absent), and gives you a
    ready-to-share **`https://...` session link** + password — or generate a **one-time 6-character invite code**
    in the `STATUS` tab so guests can join without typing the room password.
@@ -37,36 +37,36 @@ Want to run a dedicated server on a VPS or LAN machine instead? See [Server](#se
 
 ## Floating HUD (C++ + Dear ImGui DX11) & Coop Tools
 
-`flim` renders a monochrome, draggable, collapsible floating HUD in its own DX11 `WS_POPUP` window (zero hooks
-into FL Studio's renderer). Expand or collapse it anytime with **`Ctrl+Alt+O`** (or the **`[=]`** button):
+`flcoop` renders a monochrome, draggable, collapsible floating HUD (ImKit 4.2.0-inspired Modern UI) in its own
+DX11 `WS_POPUP` window (zero hooks into FL Studio's renderer). Toggle between the compact bar and the full
+5-tab panel anytime with **`Ctrl+Alt+O`** or the **`Expandir` / `Recolher`** button, and drag it by any free
+area on the top bar:
 
-- **`STATUS`:** live participant list in each user's chosen color, real-time ping, lag nudge (`>150 ms`),
+- **`STATUS`:** live participant cards with colored initials, real-time ping, lag nudge (`>150 ms`),
   reconnect catch-up summary, missing VST alerts (`E6`), active Claims (`U7`), Sticky Notes list (with a
   `Mostrar pins` toggle), one-time short invites (`S11`), and host controls (`Passar host` / `Remover`, `S10`).
-- **`CHAT`:** global WhatsApp-style room chat with timestamps and author-colored messages (`Enter` to send).
-- **`VOTACAO`:** quick timed polls (`30/45/60s` or manual) with optional blind voting (`S2`); results are
-  logged automatically into `HISTORICO`.
+- **`CHAT`:** global room chat with timestamps, author-colored bubbles, and automatic input refocus after `Enter`.
+- **`VOTACAO`:** quick timed polls (`30/45/60s` or manual) with live 1-second countdown, clickable horizontal
+  progress bars, and optional blind voting (`S2`); results are logged automatically into `HISTORICO`.
 - **`HISTORICO`:** automatic read-only session timeline (joins/leaves, grouped edits, project swaps, poll
-  results) with Markdown export (`Exportar .md`).
-- **`PERSONALIZAR`:** change your name and pick any color on an FL-style HSV/RGB color wheel (`U13`) — synced
-  to all peers for your cursor, label, status, and chat messages (saved in `flim.ini`).
-- **`ATALHOS`:** view, trigger, and remap (`A–Z`) the 5 `Ctrl+Alt+<key>` shortcuts:
+  results) with Markdown export (`Exportar Markdown`).
+- **`CONFIG`:** change your display name, pick any color on a large HSV hue wheel + triangle picker (synced to
+  all peers and saved in `flcoop.ini`), and view/remap (`A–Z`) the shortcuts:
   - `Ctrl+Alt+O` — Expand / collapse HUD
   - `Ctrl+Alt+Clique` — Visual ping on the Playlist or Piano Roll grid
   - `Ctrl+Alt+T` — Ephemeral Cursor Chat bubble (~5.5 s)
   - `Ctrl+Alt+K` — Claim current Pattern / 4-bar block (with automatic contention queue)
-  - `Ctrl+Alt+N` — Semi-transparent Sticky Note pin anchored on the grid (expands on hover)
-  - `Ctrl+Alt+F` — Follow / bring all participants to your bar/pattern
+  - `Ctrl+Alt+N` — Semi-transparent Sticky Note pin anchored on the grid (expands on hover with direct `×` delete)
 
 ---
 
 ## Security Hardening
 
-- **Auto-updater integrity:** `flim.exe` verifies downloaded binaries against `SHA256SUMS.txt` from GitHub
+- **Auto-updater integrity:** `flcoop.exe` verifies downloaded binaries against `SHA256SUMS.txt` from GitHub
   Releases before swapping files (with automatic rollback on failure).
 - **Local Host isolation:** integrated local server binds strictly to `127.0.0.1` on an ephemeral free port
   with a random per-session `FLIM_PASSWORD`, and sets `FLIM_TRUST_PROXY=cloudflare` only for its own tunnel.
-- **Native TLS support:** `flim-server` supports direct HTTPS/WSS when `FLIM_TLS_CERT` and `FLIM_TLS_KEY` are
+- **Native TLS support:** `flcoop-server` supports direct HTTPS/WSS when `FLIM_TLS_CERT` and `FLIM_TLS_KEY` are
   configured, and logs a warning on startup if bound to a non-loopback address without TLS or a trusted proxy.
 - **Anti-spoofing `clientIp`:** proxy headers (`fly-client-ip`, `cf-connecting-ip`) are ignored by default and
   require explicit opt-in via `FLIM_TRUST_PROXY=fly|cloudflare` from a loopback/private proxy socket.
@@ -81,22 +81,22 @@ into FL Studio's renderer). Expand or collapse it anytime with **`Ctrl+Alt+O`** 
 ## How it works
 
 ```
- you                                  server                         friend
-┌────────────────────────┐        ┌──────────────┐        ┌────────────────────────┐
-│ flim.exe starts FL and │   ws   │ flim-server  │   ws   │ flim.exe starts FL and │
-│ loads flim_engine.dll  │◄──────►│ orders edits │◄──────►│ loads flim_engine.dll  │
-│ into it                │        │ hands out    │        │ into it                │
-│  - notices your edits  │        │ edit locks   │        │  - applies your edits  │
-│  - applies theirs      │        │ (Node.js)    │        │  - sends theirs        │
-└────────────────────────┘        └──────────────┘        └────────────────────────┘
+ you                                    server                           friend
+┌──────────────────────────┐        ┌────────────────┐        ┌──────────────────────────┐
+│ flcoop.exe starts FL and │   ws   │ flcoop-server  │   ws   │ flcoop.exe starts FL and │
+│ loads flcoop_engine.dll  │◄──────►│ orders edits   │◄──────►│ loads flcoop_engine.dll  │
+│ into it                  │        │ hands out      │        │ into it                  │
+│  - notices your edits    │        │ edit locks     │        │  - applies your edits    │
+│  - applies theirs        │        │ (Node.js)      │        │  - sends theirs          │
+└──────────────────────────┘        └────────────────┘        └──────────────────────────┘
 ```
 
-- **`flim.exe`** (the launcher) starts your normal FL Studio and loads the flim engine into it. Nothing in
+- **`flcoop.exe`** (the launcher) starts your normal FL Studio and loads the flcoop engine into it. Nothing in
   your FL Studio installation is modified on disk.
-- **`flim_engine.dll`** (the engine) runs inside FL. It watches for local edits, sends them to the server,
+- **`flcoop_engine.dll`** (the engine) runs inside FL. It watches for local edits, sends them to the server,
   and applies everyone else's edits through FL's own internal functions, so FL's UI stays consistent.
-  It adds **Connect** and **Host** buttons to FL's top toolbar.
-- **`flim-server`** is a small WebSocket relay. It puts edits in one order for everyone and gives out locks,
+  It renders the floating **flcoop HUD** with **Connect** and **Host** controls.
+- **`flcoop-server`** is a small WebSocket relay. It puts edits in one order for everyone and gives out locks,
   so two people can't edit the same pattern or knob at the same moment. One person (or a server
   somewhere) runs it, and everyone connects to it.
 
@@ -167,14 +167,14 @@ FL draws its mixer and channel rack as one picture, and plugin windows are a clo
 ## Quick start
 
 ### Client
-1. Download `flim.exe`, `flim_engine.dll`, and `flim-server.exe` from [Releases](../../releases) into the
+1. Download `flcoop.exe`, `flcoop_engine.dll`, and `flcoop-server.exe` from [Releases](../../releases) into the
    same folder.
-2. Double-click **`flim.exe`**. The first time, it asks for:
+2. Double-click **`flcoop.exe`**. The first time, it asks for:
    - your **FL Studio 2025 folder** (the one that contains `FL64.exe`, usually
      `C:\Program Files (x86)\Image-Line\FL Studio 2025`). It is checked right away.
    - a **name** that the others will see (letters, digits, spaces, `- _ .`, up to 24 characters).
-3. FL Studio opens with the floating **flim HUD** (draggable via `::`, collapsible, and expandable via
-   `Ctrl+Alt+O` or `[=]`).
+3. FL Studio opens with the floating **flcoop HUD** (draggable by the top bar, collapsible, and expandable via
+   `Ctrl+Alt+O` or `Expandir`).
 4. **To start a session**, click **Host** (with **Host Local** enabled for automatic local server +
    Cloudflare tunnel, or enter your own self-hosted server address), pick **Merge** or **Lock** for notes,
    and click **Host**. Send the generated session link + password (or a 6-char one-time invite code from
@@ -183,11 +183,11 @@ FL draws its mixer and channel rack as one picture, and plugin windows are a clo
 6. Make music together. Click **Disconnect** to leave.
 
 ### Server
-For automatic hosting on your own PC, you don't need to run anything manually — just keep `flim-server.exe`
-next to `flim.exe` and use **Host Local**. To run a dedicated server manually:
+For automatic hosting on your own PC, you don't need to run anything manually — just keep `flcoop-server.exe`
+next to `flcoop.exe` and use **Host Local**. To run a dedicated server manually:
 ```bash
-git clone https://github.com/Offrain-code/flim.git
-cd flim/server
+git clone https://github.com/Offrain-code/flcoop.git
+cd flcoop/server
 npm install
 npm run build
 npm start
@@ -201,7 +201,7 @@ The server listens on port **8080**. Whoever hosts enters its address in the Hos
 
 ---
 
-## Using flim
+## Using flcoop
 
 ### Sessions
 - Every self-hosted server holds **one session (`01`)** with **no time limit** and **no cooldown**.
@@ -306,10 +306,10 @@ See [`server/README.md`](server/README.md) for the protocol and options.
   `FLIM_BLOB_FILE_MAX` a single file (default 2000 MB).
 - **Docker:** a `Dockerfile` is included:
   ```bash
-  docker build -t flim-server server
-  docker run -p 8080:8080 -e FLIM_PASSWORD=pick-a-password flim-server
+  docker build -t flcoop-server server
+  docker run -p 8080:8080 -e FLIM_PASSWORD=pick-a-password flcoop-server
   ```
-- **Health check:** `GET /health` answers `flim-server ok`.
+- **Health check:** `GET /health` answers `flcoop-server ok`.
 - Sessions live in memory only. Restarting the server ends all sessions; run a single instance.
 
 ---
@@ -321,7 +321,7 @@ Requires **Visual Studio 2022 Build Tools** (the "Desktop development with C++" 
 cd client
 build.bat
 ```
-`build.bat` writes `flim.exe` and `flim_engine.dll` to `client\out\`. If your Build Tools are not in the
+`build.bat` writes `flcoop.exe` and `flcoop_engine.dll` to `client\out\`. If your Build Tools are not in the
 default location, change `VCVARS` at the top of `build.bat`. The engine combines C (`flim_engine.c`) with
 C++ + Dear ImGui DX11 (`flim_imgui.cpp`), linked statically against Windows system libraries (`winhttp`,
 `d3d11`, `dxgi`, `bcrypt`).
@@ -333,7 +333,7 @@ These environment variables are read by the engine and skip the Connect / Host d
 |---|---|
 | `FLIM_AUTOCONNECT=<session link>` | join at startup (with `FLIM_PASSWORD=<session password>`) |
 | `FLIM_HOST=1` | `FLIM_AUTOCONNECT` is a server address to host on instead (`FLIM_OWNER_KEY=<key>`: the server's password, or the owner key = slot `00` on a public server) |
-| `FLIM_NAME=<name>` | override the name from `flim.ini` (e.g. to run two FLs on one PC) |
+| `FLIM_NAME=<name>` | override the name from `flcoop.ini` (e.g. to run two FLs on one PC) |
 | `FLIM_SAMPLE_NOLOCAL=1` | never use a local copy of a received sample, always download it (to test sample transfer on one PC) |
 
 `client\restart_test.ps1 [-Url localhost:8080] [-OwnerKey <server password>] [-Slot 01] [-Password test]`
@@ -345,19 +345,19 @@ Handy for testing sync on one machine with a local server (`npm start` in `serve
 ## Repository layout
 ```
 client/                 the FL side (C / C++ + Dear ImGui DX11, Win32)
-  launcher/flim.c       flim.exe: SHA-256 auto-updater, setup window, starts FL, loads the engine
+  launcher/flim.c       flcoop.exe: SHA-256 auto-updater, setup window, starts FL, loads the engine
   engine/flim_engine.c  the engine: edit detection, applying edits, locks, pattern ops, sample transfer,
                         networking, 60 FPS grid overlays (cursors, pings, cursor chat, sticky notes)
   engine/flim_imgui.cpp floating monochrome DX11 Dear ImGui HUD (STATUS, CHAT, VOTACAO, HISTORICO,
-                        PERSONALIZAR, ATALHOS)
+                        CONFIG)
   engine/flim_local_host.h integrated local server + automatic cloudflared tunnel manager
-  common/               settings (flim.ini), dark Win32 dialogs, version & resource IDs;
+  common/               settings (flcoop.ini), dark Win32 dialogs, version & resource IDs;
                         flim_notes_crdt.h = note merging, by cashflowbeatz
   third_party/imgui/    Dear ImGui (Win32 + DX11 backends)
   build.bat             build script (MSVC)
   restart_test.ps1      dev loop: rebuild and start two connected FLs
   dev/                  reverse-engineering and test tools (not built or shipped)
-server/                 flim-server (Node.js + TypeScript, WebSocket + HTTP/HTTPS)
+server/                 flcoop-server (Node.js + TypeScript, WebSocket + HTTP/HTTPS)
   src/                  server.ts (TLS, proxy IP trust, limits), session.ts (ordering, locks, salted scrypt,
                         coop state: chat, polls, history, claims, sticky notes, invites, handover/kick),
                         protocol.ts, blobs.ts (sample file store)
@@ -366,7 +366,7 @@ server/                 flim-server (Node.js + TypeScript, WebSocket + HTTP/HTTP
 ```
 
 ## Troubleshooting
-- **"This FL Studio is version X. flim supports these builds: ..."**: your FL build isn't supported yet.
+- **"This FL Studio is version X. flcoop supports these builds: ..."**: your FL build isn't supported yet.
   See [Other FL Studio builds](#other-fl-studio-builds).
 - **"Can't connect: server not found"** or **"nothing answers at that address"**: check the address, that
   the server is running, and (over the internet) that the port is forwarded.
@@ -380,7 +380,7 @@ server/                 flim-server (Node.js + TypeScript, WebSocket + HTTP/HTTP
 - **"Server password needed"**: the server has `FLIM_PASSWORD` set. Ctrl+click **Host** and enter it.
 - **"Everyone in a session needs the same FL Studio build"**: the host's FL build differs from yours.
   See [Other FL Studio builds](#other-fl-studio-builds).
-- **Something didn't sync or FL crashed**: please open an issue and attach `%TEMP%\flim_engine.log`.
+- **Something didn't sync or FL crashed**: please open an issue and attach `%TEMP%\flcoop_engine.log`.
 
 ---
 
@@ -398,7 +398,7 @@ update. So flim keeps a table for each FL build it knows. Check yours under **He
 states from a newer FL, and both travel in a session. So if the host's build differs from yours,
 flim doesn't load the host's project: it tells you and leaves the session.
 
-**Your build isn't listed?** `flim.exe` tells you when it starts. If you start FL anyway, flim stays
+**Your build isn't listed?** `flcoop.exe` tells you when it starts. If you start FL anyway, flcoop stays
 off and FL runs as usual: nothing breaks, it just doesn't sync. What you can do:
 1. **Ask for it:** [open an issue](../../issues) with your exact build number (Help → About). Adding
    a build means mapping flim's table onto it and testing it, which is mostly automated.

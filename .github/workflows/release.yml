@@ -1,4 +1,4 @@
-name: Build & Publish flim Release
+name: Build & Publish flcoop Release
 
 on:
   push:
@@ -34,22 +34,22 @@ jobs:
           "@ | Set-Content -Encoding ASCII client/common/flim_version.h
           }
 
-      - name: Build client (flim.exe + flim_engine.dll)
+      - name: Build client (flcoop.exe + flcoop_engine.dll)
         shell: cmd
         run: |
           mkdir client\out
           rc /nologo /fo client\out\flim_engine.res client\engine\flim_engine.rc
           cl /nologo /O2 /W3 /EHsc /c /Iclient\third_party\imgui client\third_party\imgui\imgui.cpp client\third_party\imgui\imgui_draw.cpp client\third_party\imgui\imgui_tables.cpp client\third_party\imgui\imgui_widgets.cpp client\third_party\imgui\imgui_impl_win32.cpp client\third_party\imgui\imgui_impl_dx11.cpp client\engine\flim_imgui.cpp /Foclient\out\
-          cl /nologo /O2 /W3 /LD client\engine\flim_engine.c client\out\flim_imgui.obj client\out\imgui.obj client\out\imgui_draw.obj client\out\imgui_tables.obj client\out\imgui_widgets.obj client\out\imgui_impl_win32.obj client\out\imgui_impl_dx11.obj client\out\flim_engine.res /Fe:client\out\flim_engine.dll /Fo:client\out\ winhttp.lib d3d11.lib dxgi.lib
+          cl /nologo /O2 /W3 /LD client\engine\flim_engine.c client\out\flim_imgui.obj client\out\imgui.obj client\out\imgui_draw.obj client\out\imgui_tables.obj client\out\imgui_widgets.obj client\out\imgui_impl_win32.obj client\out\imgui_impl_dx11.obj client\out\flim_engine.res /Fe:client\out\flcoop_engine.dll /Fo:client\out\ winhttp.lib d3d11.lib dxgi.lib
           rc /nologo /fo client\out\flim.res client\launcher\flim.rc
-          cl /nologo /O2 /W3 client\launcher\flim.c client\out\flim.res /Fe:client\out\flim.exe /Fo:client\out\ /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib winhttp.lib
+          cl /nologo /O2 /W3 client\launcher\flim.c client\out\flim.res /Fe:client\out\flcoop.exe /Fo:client\out\ /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib winhttp.lib
 
-      - name: Setup Node.js for standalone flim-server.exe
+      - name: Setup Node.js for standalone flcoop-server.exe
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
-      - name: Build standalone flim-server.exe (Node SEA)
+      - name: Build standalone flcoop-server.exe (Node SEA)
         shell: pwsh
         run: |
           Push-Location server
@@ -57,14 +57,14 @@ jobs:
           npx esbuild src/server.ts --bundle --platform=node --target=node22 --outfile=dist/bundle.cjs
           '{"main":"dist/bundle.cjs","output":"dist/sea-prep.blob","disableExperimentalSEAWarning":true}' | Set-Content -Encoding ASCII sea-config.json
           node --experimental-sea-config sea-config.json
-          Copy-Item (Get-Command node).Source ..\client\out\flim-server.exe
-          npx postject ..\client\out\flim-server.exe NODE_SEA_BLOB dist/sea-prep.blob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2
+          Copy-Item (Get-Command node).Source ..\client\out\flcoop-server.exe
+          npx postject ..\client\out\flcoop-server.exe NODE_SEA_BLOB dist/sea-prep.blob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2
           Pop-Location
 
       - name: Generate SHA256SUMS.txt
         shell: pwsh
         run: |
-          $files = @("flim.exe", "flim_engine.dll", "flim-server.exe")
+          $files = @("flcoop.exe", "flcoop_engine.dll", "flcoop-server.exe")
           $lines = foreach ($f in $files) {
             $h = (Get-FileHash -Algorithm SHA256 "client/out/$f").Hash.ToLower()
             "$h  $f"
@@ -95,7 +95,7 @@ jobs:
           body_path: release_notes.md
           generate_release_notes: true
           files: |
-            client/out/flim.exe
-            client/out/flim_engine.dll
-            client/out/flim-server.exe
+            client/out/flcoop.exe
+            client/out/flcoop_engine.dll
+            client/out/flcoop-server.exe
             client/out/SHA256SUMS.txt

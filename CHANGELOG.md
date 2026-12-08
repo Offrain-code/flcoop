@@ -1,5 +1,13 @@
 # Changelog
 
+## v26.12.08.2
+
+### Renomeação do projeto para `flcoop`
+- **Binários e build (`client/build.bat`, `.github/workflows/release.yml`):** executáveis renomeados para `flcoop.exe`, `flcoop_engine.dll` e `flcoop-server.exe` (evitando colisão com o `flim` original).
+- **Auto-updater (`flim_updater.h`):** apontado para `Offrain-code/flcoop`, verificando SHA-256 dos novos binários (`flcoop.exe` e `flcoop_engine.dll`).
+- **Configuração, logs e host local (`flim_config.h`, `flim_local_host.h`, `flim_engine.c`, `server.ts`):** config movida para `%APPDATA%\flcoop\flcoop.ini`, log em `%TEMP%\flcoop_engine.log`, `cloudflared.exe` em `%APPDATA%\flcoop\` e servidor identificado como `flcoop-server`.
+- **Documentação (`README.md`):** atualizado para `flcoop`, mantendo crédito claro ao projeto original (`fckwader/flim`).
+
 ## v26.12.08.1
 
 ### Redesign da HUD (ImKit 4.2.0 Monocromático) & 5 Abas

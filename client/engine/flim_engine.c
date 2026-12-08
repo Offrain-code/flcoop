@@ -479,7 +479,7 @@ static int g_qh = 0, g_qt = 0;
 static void logmsg(const char *fmt, ...) {
     char path[MAX_PATH];
     GetTempPathA(MAX_PATH, path);
-    strcat_s(path, MAX_PATH, "flim_engine.log");
+    strcat_s(path, MAX_PATH, "flcoop_engine.log");
     // shared: several FLs (and log readers) use the same file; fopen_s opens it exclusively and lines get lost
     FILE *f = _fsopen(path, "a", _SH_DENYNO);
     if (f) {
@@ -3085,7 +3085,7 @@ static int dlg_take_name(HWND dlg) {
     char n8[sizeof(g_myName)];
     GetDlgItemTextW(dlg, IDC_CNAME, w, 512);
     if (!flim_sanitize_name(w, name, FLIM_NAME_MAX + 1)) {
-        MessageBoxW(dlg, L"Enter a name with at least one letter or digit.", L"flim", MB_OK | MB_ICONWARNING);
+        MessageBoxW(dlg, L"Enter a name with at least one letter or digit.", L"flcoop", MB_OK | MB_ICONWARNING);
         SetFocus(GetDlgItem(dlg, IDC_CNAME));
         return 0;
     }
@@ -3131,12 +3131,12 @@ static INT_PTR CALLBACK connect_proc(HWND dlg, UINT m, WPARAM wp, LPARAM lp) {
         if (!parse_link(g_dlgUrl, &u, sess, invite)) {
             MessageBoxW(dlg, L"That doesn't look like a session link or short invite.\n\n"
                         L"Use the session link (e.g. https://flim.fly.dev/03), an invite link (/i/ABC123), or a 6-char invite code (ABC-123).",
-                        L"flim", MB_OK | MB_ICONWARNING);
+                        L"flcoop", MB_OK | MB_ICONWARNING);
             SetFocus(GetDlgItem(dlg, IDC_URL));
             return TRUE;
         }
         if (!invite[0] && !GetWindowTextLengthW(GetDlgItem(dlg, IDC_PASSWORD))) {
-            MessageBoxW(dlg, L"Enter the session password (or use a one-time invite link/code).", L"flim", MB_OK | MB_ICONWARNING);
+            MessageBoxW(dlg, L"Enter the session password (or use a one-time invite link/code).", L"flcoop", MB_OK | MB_ICONWARNING);
             SetFocus(GetDlgItem(dlg, IDC_PASSWORD));
             return TRUE;
         }
@@ -3257,18 +3257,18 @@ static INT_PTR CALLBACK host_proc(HWND dlg, UINT m, WPARAM wp, LPARAM lp) {
             dlg_text8(dlg, IDC_HSERVER, g_dlgUrl, sizeof(g_dlgUrl));
             if (!parse_url(g_dlgUrl, &u)) {
                 MessageBoxW(dlg, L"Endere\x00E7o de servidor inv\x00E1lido.\n\nExemplos:\n  flim.fly.dev\n  100.64.0.1:8080",
-                            L"flim", MB_OK | MB_ICONWARNING);
+                            L"flcoop", MB_OK | MB_ICONWARNING);
                 SetFocus(GetDlgItem(dlg, IDC_HSERVER));
                 return TRUE;
             }
         }
         if (!GetWindowTextLengthW(GetDlgItem(dlg, IDC_HPASSWORD))) {
-            MessageBoxW(dlg, L"Pick a session password.", L"flim", MB_OK | MB_ICONWARNING);
+            MessageBoxW(dlg, L"Pick a session password.", L"flcoop", MB_OK | MB_ICONWARNING);
             SetFocus(GetDlgItem(dlg, IDC_HPASSWORD));
             return TRUE;
         }
         if (g_dlgOwnerMode && !GetWindowTextLengthW(GetDlgItem(dlg, IDC_HOWNER))) {
-            MessageBoxW(dlg, L"Enter the owner key.", L"flim", MB_OK | MB_ICONWARNING);
+            MessageBoxW(dlg, L"Enter the owner key.", L"flcoop", MB_OK | MB_ICONWARNING);
             SetFocus(GetDlgItem(dlg, IDC_HOWNER));
             return TRUE;
         }
@@ -3339,7 +3339,7 @@ static void bar_clicked(HWND h) {
     if (st == NET_ON || st == NET_CONNECTING) {
         if (MessageBoxW(owner, L"Disconnect from the flim session?\n\n"
                         L"Your FL project stays as it is; nothing is synced until you connect again.",
-                        L"flim", MB_YESNO | MB_ICONQUESTION) == IDYES)
+                        L"flcoop", MB_YESNO | MB_ICONQUESTION) == IDYES)
             net_disconnect();
         return;
     }
@@ -3376,7 +3376,7 @@ static void host_clicked(HWND h, int ownerMode) {
         swprintf_s(msg, 200, L"COOLDOWN: you can host a session again in %u:%02u.\n\n"
                    L"After a session's time runs out, everyone in it waits 5 minutes, so others get a turn.",
                    cs / 60, cs % 60);
-        MessageBoxW(owner, msg, L"flim", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(owner, msg, L"flcoop", MB_OK | MB_ICONINFORMATION);
         return;
     }
     if (DialogBoxParamW(g_hinst, MAKEINTRESOURCEW(IDD_HOST), owner, host_proc, ownerMode) == IDOK) {
@@ -3510,7 +3510,7 @@ static void bar_show_menu(HWND h) {
     else if (cmd == 106) {
         wchar_t lp[MAX_PATH];
         GetTempPathW(MAX_PATH, lp);
-        wcscat_s(lp, MAX_PATH, L"flim_engine.log");
+        wcscat_s(lp, MAX_PATH, L"flcoop_engine.log");
         ShellExecuteW(NULL, L"open", lp, NULL, NULL, SW_SHOWNORMAL);
     }
 }
@@ -3588,7 +3588,7 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         LeaveCriticalSection(&g_netTextLock);
         if (!w[0]) return 0;
         g_modalOpen = 1;
-        MessageBoxW(g_mainForm ? g_mainForm : h, w, L"flim", MB_OK | (info ? MB_ICONINFORMATION : MB_ICONWARNING));
+        MessageBoxW(g_mainForm ? g_mainForm : h, w, L"flcoop", MB_OK | (info ? MB_ICONINFORMATION : MB_ICONWARNING));
         g_modalOpen = 0;
         return 0;
     }
@@ -3766,7 +3766,7 @@ static void ui_create(void) {
     wc.lpszClassName = L"FlimNetBar";
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
     RegisterClassW(&wc);
-    g_netBar = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"FlimNetBar", L"flim",
+    g_netBar = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"FlimNetBar", L"flcoop",
                                WS_POPUP | WS_VISIBLE, 0, 0, 1, 1, g_mainForm, NULL, g_hinst, NULL);
     if (!g_netBar) { logmsg("UI: CreateWindow failed %lu", GetLastError()); return; }
     bar_layout();
@@ -9106,7 +9106,7 @@ static int splash_write(void) {
     HANDLE f;
     if (!data || !n) return 0;
     GetTempPathW(MAX_PATH, dir);
-    wcscat_s(dir, MAX_PATH, L"flim");
+    wcscat_s(dir, MAX_PATH, L"flcoop");
     CreateDirectoryW(dir, NULL);
     swprintf_s(dir + wcslen(dir), MAX_PATH - wcslen(dir), L"\\%lu", GetCurrentProcessId());
     CreateDirectoryW(dir, NULL);

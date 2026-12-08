@@ -172,21 +172,21 @@ static int launch(const wchar_t *flDir) {
         if (!known) {
             wchar_t msg[768];
             swprintf_s(msg, 768,
-                L"This FL Studio is version %s. flim supports these builds: %s.\n\n"
-                L"flim needs to know where things are inside each FL build, so with this one it stays "
+                L"This FL Studio is version %s. flcoop supports these builds: %s.\n\n"
+                L"flcoop needs to know where things are inside each FL build, so with this one it stays "
                 L"off and FL runs as usual.\n\nStart FL Studio anyway?",
                 ver, FLIM_FL_BUILDS_TEXT);
-            if (MessageBoxW(NULL, msg, L"flim", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return 1;
+            if (MessageBoxW(NULL, msg, L"flcoop", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return 1;
         }
     }
     swprintf_s(fl, MAX_PATH * 2, L"%s\\FL64.exe", flDir);
 
-    // engine DLL sits next to flim.exe
+    // engine DLL sits next to flcoop.exe
     GetModuleFileNameW(NULL, dll, MAX_PATH);
     wchar_t *slash = wcsrchr(dll, L'\\');
-    if (slash) wcscpy_s(slash + 1, MAX_PATH - (size_t)(slash + 1 - dll), L"flim_engine.dll");
+    if (slash) wcscpy_s(slash + 1, MAX_PATH - (size_t)(slash + 1 - dll), L"flcoop_engine.dll");
     if (GetFileAttributesW(dll) == INVALID_FILE_ATTRIBUTES) {
-        fail_box(NULL, L"flim_engine.dll was not found next to flim.exe:\n%s", dll);
+        fail_box(NULL, L"flcoop_engine.dll was not found next to flcoop.exe:\n%s", dll);
         return 1;
     }
 
@@ -203,7 +203,7 @@ static int launch(const wchar_t *flDir) {
     SIZE_T nbytes = (wcslen(dll) + 1) * sizeof(wchar_t);
     void *remote = VirtualAllocEx(pi.hProcess, NULL, nbytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!remote || !WriteProcessMemory(pi.hProcess, remote, dll, nbytes, NULL)) {
-        fail_box(NULL, L"Could not load the flim engine into FL (alloc/write error %lu).", GetLastError());
+        fail_box(NULL, L"Could not load the flcoop engine into FL (alloc/write error %lu).", GetLastError());
         TerminateProcess(pi.hProcess, 1); return 1;
     }
 
@@ -211,7 +211,7 @@ static int launch(const wchar_t *flDir) {
     LPTHREAD_START_ROUTINE loadlib = (LPTHREAD_START_ROUTINE)GetProcAddress(k32, "LoadLibraryW");
     HANDLE th = CreateRemoteThread(pi.hProcess, NULL, 0, loadlib, remote, 0, NULL);
     if (!th) {
-        fail_box(NULL, L"Could not load the flim engine into FL (CreateRemoteThread error %lu).", GetLastError());
+        fail_box(NULL, L"Could not load the flcoop engine into FL (CreateRemoteThread error %lu).", GetLastError());
         TerminateProcess(pi.hProcess, 1); return 1;
     }
     WaitForSingleObject(th, 15000);

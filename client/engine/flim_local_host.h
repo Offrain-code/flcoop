@@ -86,10 +86,10 @@ static void flim_exe_dir(HMODULE mod, wchar_t *out, int cap) {
 static int flim_lhost_find_standalone_server(HMODULE mod, wchar_t *outExe, int cap) {
     wchar_t exeDir[MAX_PATH * 2], appdata[MAX_PATH], probe[MAX_PATH * 2];
     flim_exe_dir(mod, exeDir, MAX_PATH * 2);
-    swprintf_s(probe, MAX_PATH * 2, L"%s\\flim-server.exe", exeDir);
+    swprintf_s(probe, MAX_PATH * 2, L"%s\\flcoop-server.exe", exeDir);
     if (flim_file_exists(probe)) { wcscpy_s(outExe, cap, probe); return 1; }
     if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, appdata))) {
-        swprintf_s(probe, MAX_PATH * 2, L"%s\\flim\\flim-server.exe", appdata);
+        swprintf_s(probe, MAX_PATH * 2, L"%s\\flcoop\\flcoop-server.exe", appdata);
         if (flim_file_exists(probe)) { wcscpy_s(outExe, cap, probe); return 1; }
     }
     return 0;
@@ -122,12 +122,12 @@ static int flim_lhost_find_server(HMODULE mod, wchar_t *outDir, int cap) {
 static int flim_download_cloudflared(wchar_t *outPath, int cap) {
     wchar_t appdata[MAX_PATH], dir[MAX_PATH * 2], tmp[MAX_PATH * 2];
     if (FAILED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, appdata))) return 0;
-    swprintf_s(dir, MAX_PATH * 2, L"%s\\flim", appdata);
+    swprintf_s(dir, MAX_PATH * 2, L"%s\\flcoop", appdata);
     CreateDirectoryW(dir, NULL);
     swprintf_s(outPath, cap, L"%s\\cloudflared.exe", dir);
     swprintf_s(tmp, MAX_PATH * 2, L"%s\\cloudflared.exe.new", dir);
 
-    HINTERNET ses = WinHttpOpen(L"flim-lhost/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    HINTERNET ses = WinHttpOpen(L"flcoop-lhost/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!ses) return 0;
     WinHttpSetTimeouts(ses, 5000, 10000, 10000, 60000);
@@ -218,11 +218,11 @@ static int flim_lhost_start(HMODULE mod, char *outPublicUrl, int urlCap, char *o
         flim_exe_dir(mod, srvDir, MAX_PATH * 2);
     } else {
         if (!flim_lhost_find_server(mod, srvDir, MAX_PATH * 2)) {
-            strcpy_s(outErr, errCap, "flim-server.exe / server/dist/server.js nao encontrado.");
+            strcpy_s(outErr, errCap, "flcoop-server.exe / server/dist/server.js nao encontrado.");
             return 0;
         }
         if (SearchPathW(NULL, L"node.exe", NULL, MAX_PATH * 2, nodePath, NULL) == 0) {
-            strcpy_s(outErr, errCap, "node.exe nao encontrado (e sem flim-server.exe).");
+            strcpy_s(outErr, errCap, "node.exe nao encontrado (e sem flcoop-server.exe).");
             return 0;
         }
     }

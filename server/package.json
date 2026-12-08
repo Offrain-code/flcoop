@@ -1,5 +1,5 @@
 {
-  "name": "flim-server",
+  "name": "flcoop-server",
   "version": "0.1.0",
   "private": true,
   "description": "flim authority/relay server: WebSocket op-ordering + lock arbitration for multiplayer FL Studio",

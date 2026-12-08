@@ -12,15 +12,15 @@
 #pragma comment(lib, "bcrypt.lib")
 
 #ifndef FLIM_UPDATE_REPO
-#define FLIM_UPDATE_REPO L"Offrain-code/flim"
+#define FLIM_UPDATE_REPO L"Offrain-code/flcoop"
 #endif
 
 static void flim_upd_cleanup_old(const wchar_t *exeDir) {
     wchar_t p[MAX_PATH * 2];
-    swprintf_s(p, MAX_PATH * 2, L"%s\\flim.exe.old", exeDir);        DeleteFileW(p);
-    swprintf_s(p, MAX_PATH * 2, L"%s\\flim_engine.dll.old", exeDir); DeleteFileW(p);
-    swprintf_s(p, MAX_PATH * 2, L"%s\\flim.exe.new", exeDir);        DeleteFileW(p);
-    swprintf_s(p, MAX_PATH * 2, L"%s\\flim_engine.dll.new", exeDir); DeleteFileW(p);
+    swprintf_s(p, MAX_PATH * 2, L"%s\\flcoop.exe.old", exeDir);        DeleteFileW(p);
+    swprintf_s(p, MAX_PATH * 2, L"%s\\flcoop_engine.dll.old", exeDir); DeleteFileW(p);
+    swprintf_s(p, MAX_PATH * 2, L"%s\\flcoop.exe.new", exeDir);        DeleteFileW(p);
+    swprintf_s(p, MAX_PATH * 2, L"%s\\flcoop_engine.dll.new", exeDir); DeleteFileW(p);
 }
 
 // Compute lowercase hex SHA-256 of a file using Windows CNG (BCrypt). Returns 1 on success.
@@ -91,7 +91,7 @@ static int flim_http_fetch(const wchar_t *url, char **outBuf, DWORD *outLen, con
     if (!WinHttpCrackUrl(url, 0, 0, &uc)) return 0;
     if (uc.nScheme != INTERNET_SCHEME_HTTPS) return 0; // HTTPS strictly required
 
-    ses = WinHttpOpen(L"flim-updater/" FLIM_VERSION_W, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    ses = WinHttpOpen(L"flcoop-updater/" FLIM_VERSION_W, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                       WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!ses) return 0;
     WinHttpSetTimeouts(ses, connectMs, connectMs, connectMs, recvMs);
@@ -231,8 +231,8 @@ static int flim_check_and_update(void) {
     if (_stricmp(remoteVer, FLIM_VERSION) == 0) { free(json); return 0; }
 
     int hasSums = flim_find_asset_url(json, "SHA256SUMS.txt", sumsUrl, 1024);
-    if (!flim_find_asset_url(json, "flim.exe", exeUrl, 1024) ||
-        !flim_find_asset_url(json, "flim_engine.dll", dllUrl, 1024) || !hasSums) {
+    if (!flim_find_asset_url(json, "flcoop.exe", exeUrl, 1024) ||
+        !flim_find_asset_url(json, "flcoop_engine.dll", dllUrl, 1024) || !hasSums) {
         free(json);
         return 0;
     }
@@ -241,28 +241,28 @@ static int flim_check_and_update(void) {
     wchar_t remoteW[64], prompt[512];
     MultiByteToWideChar(CP_UTF8, 0, remoteVer, -1, remoteW, 64);
     swprintf_s(prompt, 512,
-               L"Nova vers\x00E3o do flim dispon\x00EDvel!\n\nAtual: v%s\nNova:  v%s\n\nDeseja atualizar automaticamente agora?",
+               L"Nova vers\x00E3o do flcoop dispon\x00EDvel!\n\nAtual: v%s\nNova:  v%s\n\nDeseja atualizar automaticamente agora?",
                FLIM_VERSION_W, remoteW);
-    if (MessageBoxW(NULL, prompt, L"flim - Atualiza\x00E7\x00E3o", MB_YESNO | MB_ICONINFORMATION) != IDYES)
+    if (MessageBoxW(NULL, prompt, L"flcoop - Atualiza\x00E7\x00E3o", MB_YESNO | MB_ICONINFORMATION) != IDYES)
         return 0;
 
     // Fetch SHA256SUMS.txt first and require hashes for both binaries.
     if (!flim_http_fetch(sumsUrl, &sums, NULL, NULL, 4000, 10000) || !sums ||
-        !flim_find_sha256(sums, "flim.exe", expExe) ||
-        !flim_find_sha256(sums, "flim_engine.dll", expDll)) {
+        !flim_find_sha256(sums, "flcoop.exe", expExe) ||
+        !flim_find_sha256(sums, "flcoop_engine.dll", expDll)) {
         free(sums);
         MessageBoxW(NULL, L"N\x00E3o foi poss\x00EDvel verificar a integridade (SHA256SUMS.txt) do release.",
-                    L"flim", MB_OK | MB_ICONWARNING);
+                    L"flcoop", MB_OK | MB_ICONWARNING);
         return 0;
     }
     free(sums);
 
     wchar_t exeNew[MAX_PATH * 2], dllNew[MAX_PATH * 2], exeOld[MAX_PATH * 2], dllOld[MAX_PATH * 2], dllPath[MAX_PATH * 2];
-    swprintf_s(exeNew, MAX_PATH * 2, L"%s\\flim.exe.new", exeDir);
-    swprintf_s(dllNew, MAX_PATH * 2, L"%s\\flim_engine.dll.new", exeDir);
-    swprintf_s(exeOld, MAX_PATH * 2, L"%s\\flim.exe.old", exeDir);
-    swprintf_s(dllOld, MAX_PATH * 2, L"%s\\flim_engine.dll.old", exeDir);
-    swprintf_s(dllPath, MAX_PATH * 2, L"%s\\flim_engine.dll", exeDir);
+    swprintf_s(exeNew, MAX_PATH * 2, L"%s\\flcoop.exe.new", exeDir);
+    swprintf_s(dllNew, MAX_PATH * 2, L"%s\\flcoop_engine.dll.new", exeDir);
+    swprintf_s(exeOld, MAX_PATH * 2, L"%s\\flcoop.exe.old", exeDir);
+    swprintf_s(dllOld, MAX_PATH * 2, L"%s\\flcoop_engine.dll.old", exeDir);
+    swprintf_s(dllPath, MAX_PATH * 2, L"%s\\flcoop_engine.dll", exeDir);
 
     if (!flim_http_fetch(exeUrl, NULL, NULL, exeNew, 5000, 30000) ||
         !flim_http_fetch(dllUrl, NULL, NULL, dllNew, 5000, 30000) ||
@@ -271,7 +271,7 @@ static int flim_check_and_update(void) {
         _stricmp(gotExe, expExe) != 0 || _stricmp(gotDll, expDll) != 0) {
         DeleteFileW(exeNew); DeleteFileW(dllNew);
         MessageBoxW(NULL, L"Falha na verifica\x00E7\x00E3o SHA-256 ou download da atualiza\x00E7\x00E3o. Mantendo vers\x00E3o atual.",
-                    L"flim", MB_OK | MB_ICONWARNING);
+                    L"flcoop", MB_OK | MB_ICONWARNING);
         return 0;
     }
 
@@ -286,7 +286,7 @@ static int flim_check_and_update(void) {
         if (GetFileAttributesW(dllOld) != INVALID_FILE_ATTRIBUTES) MoveFileExW(dllOld, dllPath, MOVEFILE_REPLACE_EXISTING);
         DeleteFileW(exeNew); DeleteFileW(dllNew);
         MessageBoxW(NULL, L"N\x00E3o foi poss\x00EDvel substituir os arquivos (feche o FL Studio se estiver aberto).",
-                    L"flim", MB_OK | MB_ICONWARNING);
+                    L"flcoop", MB_OK | MB_ICONWARNING);
         return 0;
     }
 

@@ -23,9 +23,9 @@ static const wchar_t *const FLIM_FL_BUILDS[] = { L"25.2.3.5171", L"25.1.6.4997" 
 static int flimcfg_path(wchar_t *out, int cap) {
     wchar_t dir[MAX_PATH];
     if (FAILED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, dir))) return 0;
-    swprintf_s(out, cap, L"%s\\flim", dir);
+    swprintf_s(out, cap, L"%s\\flcoop", dir);
     CreateDirectoryW(out, NULL);
-    wcscat_s(out, cap, L"\\flim.ini");
+    wcscat_s(out, cap, L"\\flcoop.ini");
     if (GetFileAttributesW(out) == INVALID_FILE_ATTRIBUTES) {
         HANDLE h = CreateFileW(out, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
         if (h != INVALID_HANDLE_VALUE) { DWORD w; WriteFile(h, "\xff\xfe", 2, &w, NULL); CloseHandle(h); }
@@ -36,12 +36,12 @@ static int flimcfg_path(wchar_t *out, int cap) {
 static void flimcfg_get(const wchar_t *key, wchar_t *out, int cap) {
     wchar_t ini[MAX_PATH];
     out[0] = 0;
-    if (flimcfg_path(ini, MAX_PATH)) GetPrivateProfileStringW(L"flim", key, L"", out, cap, ini);
+    if (flimcfg_path(ini, MAX_PATH)) GetPrivateProfileStringW(L"flcoop", key, L"", out, cap, ini);
 }
 
 static void flimcfg_set(const wchar_t *key, const wchar_t *val) {   // val NULL = delete the key
     wchar_t ini[MAX_PATH];
-    if (flimcfg_path(ini, MAX_PATH)) WritePrivateProfileStringW(L"flim", key, val, ini);
+    if (flimcfg_path(ini, MAX_PATH)) WritePrivateProfileStringW(L"flcoop", key, val, ini);
 }
 
 // Names travel to peers and into FL's hint bar: letters/digits (any script), space,
@@ -70,7 +70,7 @@ static void flimcfg_set_secret(const wchar_t *key, const char *utf8) {
     DWORD i;
     if (!utf8 || !*utf8) { flimcfg_set(key, NULL); return; }
     in.pbData = (BYTE *)utf8; in.cbData = (DWORD)strlen(utf8);
-    if (!CryptProtectData(&in, L"flim", NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &out)) return;
+    if (!CryptProtectData(&in, L"flcoop", NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &out)) return;
     hex = (wchar_t *)malloc(((size_t)out.cbData * 2 + 1) * sizeof(wchar_t));
     for (i = 0; i < out.cbData; i++) swprintf_s(hex + i * 2, 3, L"%02x", out.pbData[i]);
     hex[out.cbData * 2] = 0;
