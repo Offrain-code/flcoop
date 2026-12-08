@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+### HUD & UI (C++ + Dear ImGui DX11)
+- **HUD flutuante em Dear ImGui DX11 (`flim_imgui.cpp`, `flim_imgui.h`, `flim_overlay.h`):** substitui a toolbar antiga por uma barra flutuante monocromática arrastável (drag nativo Win32 via `HTCAPTION`), recolhível (`104 × 28 px`) e expansível (`560 × 400 px`, `Ctrl+Alt+O` ou `[=]`), rodando em swapchain DX11 próprio sem hook no renderer do FL Studio.
+- **Diálogos escuros Win32 (`flim_dark.h`, `flim_engine.rc`, `flim.rc`):** tema escuro unificado para Host, Conectar e Launcher, com ações modais adiadas fora do frame ImGui (`PostMessageW`) para evitar crashes de re-entrância.
+- **6 abas colaborativas:**
+  - **`STATUS`:** participantes online na cor escolhida por cada um, ping em tempo real, aviso de lag `U9` (>150 ms), catch-up de reconexão (`S9`), VSTs ausentes (`E6`), Claims ativos (`U7`), Sticky Notes da sala (com toggle `Mostrar pins`), convites curtos (`S11`) e ações de host (`Passar host` / `Remover`, `S10`).
+  - **`CHAT`:** chat global estilo WhatsApp com mensagens coloridas por autor, horário e envio com `Enter`.
+  - **`VOTACAO`:** enquetes rápidas (`30/45/60s` ou manual) com opção de voto cego (`S2`) e registro automático do vencedor no `HISTORICO`.
+  - **`HISTORICO`:** registrador automático somente leitura (entradas/saídas, edições agrupadas por autor, troca de `.flp`, resultados de votação) + exportação em Markdown (`S8`).
+  - **`PERSONALIZAR`:** nome e seletor de cor livre HSV/RGB estilo FL Studio (`U13`) sincronizados via servidor para cursor, tag, status e chat (salvos em `flim.ini`).
+  - **`ATALHOS`:** visualização, acionamento e remapeamento (`A–Z`) dos 5 atalhos `Ctrl+Alt+<tecla>` (`O, T, K, N, F`) salvos em `flim.ini`.
+
+### Recursos Colaborativos na Grade & Governança
+- **Ping visual (`Ctrl+Alt+Clique`):** pulso animado ancorado na coordenada musical da Playlist ou Piano Roll.
+- **Cursor Chat efêmero (`Ctrl+Alt+T`):** bolha rápida de ~5,5 s ao lado do cursor.
+- **Sticky Notes na grade (`Ctrl+Alt+N`):** pins discretos e semi-transparentes (~70% opacidade) na Playlist/Piano Roll que expandem em tooltip suave ao passar o mouse e acompanham zoom/scroll.
+- **Claim + fila de contenção (`Ctrl+Alt+K`, `U7`):** marca o Pattern atual ou bloco de 4 compassos na Playlist, com fila automática e promoção ao liberar/sair.
+- **Follow / Trazer todos para mim (`Ctrl+Alt+F`, `U6`):** beacon `[SIGA]` de 5 s na coordenada musical, banner na HUD e seta direcional na borda se fora do scroll.
+- **Aviso de VSTs ausentes (`E6`):** compara plugins do `.flp` recebido com a base local do FL/VST3/CLAP/VST2 e reporta para a sala.
+- **Handover de host + remoção (`S10`):** transferência de liderança sem derrubar a sessão (com rotação do `resume` token) e remoção de participantes.
+- **Convite curto de uso único (`S11`):** códigos de 6 caracteres (validade padrão de 5 min) aceitos no diálogo `Conectar` sem senha da sala.
+
+### Host Automático, Rede, Performance & Segurança
+- **Host local + túnel Cloudflare embutidos (`flim_local_host.h`):** sobe o servidor local automaticamente em porta efêmera livre (loopback + chave dedicada) e baixa/inicia o `cloudflared` sob demanda.
+- **Estabilidade de sessão (`server/`, `flim_engine.c`):** grace period de 20 s para o líder com `resume` token, reconexão automática, modo `Merge` padrão, ping ao vivo na HUD e version gate (`S12`).
+- **Cursores mais fluidos (`flim_engine.c`):** taxa de envio a 40 Hz, interpolação a 60 FPS e corte de `SetWindowPos` ocioso.
+- **Segurança & CI (`flim_updater.h`, `release.yml`, `build.bat`):** verificação SHA-256 no auto-updater, empacotamento SEA do servidor, build C++/DX11 no workflow de release e suíte de testes de integração (`server/test/coop_test.js`).
+
 ## v26.12.07
 
 ### Performance & Sync
