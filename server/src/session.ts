@@ -92,7 +92,7 @@ export function send(ws: WebSocket, msg: ServerMsg): void {
   sendRaw(ws, data, Buffer.byteLength(data));
 }
 
-const sha = (v: string) => crypto.createHash("sha256").update(v, "utf8").digest();
+const hashPassword = (pw: string, salt: Buffer) => crypto.scryptSync(pw, salt, 32);
 
 // One session = one slot. Everything a session holds (clients, locks, snapshot, ops, sample
 // files via blobKey) stays inside it: no message from one session ever reaches another.
@@ -105,7 +105,8 @@ export class Session {
   readonly endsAt: number | null; // time limit (null = none)
   readonly notesMode: NotesMode;   // the host's choice, fixed for the session
   readonly hostVersion: string;    // flim client version reported by the host (S12)
-  private pwHash: Buffer;
+  private readonly pwSalt = crypto.randomBytes(16);
+  private readonly pwHash: Buffer;
   private ended = false;
   private clients = new Set<Client>();
   private locks = new Map<UnitKey, Lock>();
@@ -136,14 +137,15 @@ export class Session {
     this.notesMode = notesMode;
     this.hostVersion = hostVersion;
     this.leaderGraceMs = leaderGraceMs;
-    this.pwHash = sha(password);
+    this.pwHash = hashPassword(password, this.pwSalt);
     this.leaderId = leader.user.id;
     this.onEmpty = onEmpty;
     this.add(leader);
   }
 
   passwordOk(given: unknown): boolean {
-    return crypto.timingSafeEqual(sha(typeof given === "string" ? given : ""), this.pwHash);
+    const raw = typeof given === "string" ? given : "";
+    return crypto.timingSafeEqual(hashPassword(raw, this.pwSalt), this.pwHash);
   }
 
   consumeInvite(rawCode: unknown): boolean {

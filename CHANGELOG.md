@@ -27,7 +27,12 @@
 - **Host local + túnel Cloudflare embutidos (`flim_local_host.h`):** sobe o servidor local automaticamente em porta efêmera livre (loopback + chave dedicada) e baixa/inicia o `cloudflared` sob demanda.
 - **Estabilidade de sessão (`server/`, `flim_engine.c`):** grace period de 20 s para o líder com `resume` token, reconexão automática, modo `Merge` padrão, ping ao vivo na HUD e version gate (`S12`).
 - **Cursores mais fluidos (`flim_engine.c`):** taxa de envio a 40 Hz, interpolação a 60 FPS e corte de `SetWindowPos` ocioso.
-- **Segurança & CI (`flim_updater.h`, `release.yml`, `build.bat`):** verificação SHA-256 no auto-updater, empacotamento SEA do servidor, build C++/DX11 no workflow de release e suíte de testes de integração (`server/test/coop_test.js`).
+- **Segurança & CI (`flim_updater.h`, `server.ts`, `session.ts`, `flim_engine.c`, `flim_local_host.h`, `release.yml`, `build.bat`):**
+  - Verificação SHA-256 no auto-updater, empacotamento SEA do servidor, build C++/DX11 no workflow de release e suíte de testes de integração (`server/test/coop_test.js`).
+  - Suporte nativo a TLS (`FLIM_TLS_CERT` + `FLIM_TLS_KEY`) com aviso no boot caso rode fora de loopback sem TLS/proxy confiável.
+  - Confiança em `fly-client-ip` / `cf-connecting-ip` desabilitada por padrão (opt-in explícito via `FLIM_TRUST_PROXY=fly|cloudflare`, passado pelo host local apenas quando sobe `cloudflared`).
+  - Hash de senha da sala com `scrypt` + salt aleatório de 16 bytes por sessão (e HMAC-SHA256 com chave aleatória de processo para `OWNER_KEY`).
+  - ID de cliente gerado com 128 bits criptográficos via `BCryptGenRandom` (`fl-<32hex>`) em vez de `rand()`.
 
 ## v26.12.07
 

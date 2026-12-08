@@ -239,6 +239,24 @@ function client(name, color) {
   // 16. Isolation
   ok(h2.msgs.length === 0, "Session 02 received zero leaks from Session 01");
 
+  // 17. Security: forged proxy headers ignored without FLIM_TRUST_PROXY (rate limit still trips)
+  let throttled = false;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const spoofIp = `203.0.113.${attempt + 1}`;
+    const ws = new WebSocket(`ws://127.0.0.1:${PORT}`, {
+      headers: { "cf-connecting-ip": spoofIp, "fly-client-ip": spoofIp },
+    });
+    const err = await new Promise((res) => {
+      ws.on("open", () => ws.send(JSON.stringify({ t: "join", session: "01", password: "wrong", user: { id: `atk-${attempt}`, name: "Atk" } })));
+      ws.on("message", (d) => { const m = JSON.parse(d.toString()); if (m.t === "error") res(m); });
+      ws.on("error", () => res(null));
+      setTimeout(() => res(null), 2000);
+    });
+    ws.close();
+    if (err && err.code === "too_many_attempts") { throttled = true; break; }
+  }
+  ok(throttled, "Security: forged cf-connecting-ip / fly-client-ip ignored when FLIM_TRUST_PROXY is unset");
+
   h.ws.close(); m2.ws.close(); g1.ws.close(); h2.ws.close();
   srv.kill();
   console.log(failed ? `${failed} FAILED` : "all coop tests passed");

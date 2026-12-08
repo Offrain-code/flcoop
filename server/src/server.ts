@@ -1,5 +1,7 @@
 import crypto from "crypto";
+import fs from "fs";
 import http from "http";
+import https from "https";
 import { WebSocketServer, WebSocket } from "ws";
 import { dropBlobs, handleBlob } from "./blobs";
 import { egressLimits, egressRefusal, setWsIp } from "./egress";
@@ -8,6 +10,9 @@ import { Client, Session, send } from "./session";
 
 const PORT = Number(process.env.PORT ?? 8080);
 const HOST = process.env.FLIM_HOST || "0.0.0.0";
+const TRUST_PROXY = (process.env.FLIM_TRUST_PROXY || "").trim().toLowerCase(); // "" | "fly" | "cloudflare"
+const TLS_CERT_PATH = (process.env.FLIM_TLS_CERT || "").trim();
+const TLS_KEY_PATH = (process.env.FLIM_TLS_KEY || "").trim();
 const DEBUG = process.env.FLIM_DEBUG === "1";
 const MAX_PAYLOAD = 64 * 1024 * 1024; // 64 MB — an .flp snapshot in base64
 
@@ -44,10 +49,12 @@ const FAIL_WINDOW_MS = 10 * 60_000;
 const RATE_PER_S = 400;
 const RATE_BURST = 4000;
 
-const sha = (v: string) => crypto.createHash("sha256").update(v, "utf8").digest();
+const OWNER_HMAC_KEY = crypto.randomBytes(32);
+const hmacOwner = (v: string) => crypto.createHmac("sha256", OWNER_HMAC_KEY).update(v, "utf8").digest();
+const OWNER_DIGEST = OWNER_KEY ? hmacOwner(OWNER_KEY) : null;
 function ownerKeyOk(given: unknown): boolean {
-  if (!OWNER_KEY || typeof given !== "string" || !given) return false;
-  return crypto.timingSafeEqual(sha(given), sha(OWNER_KEY));
+  if (!OWNER_DIGEST || typeof given !== "string" || !given) return false;
+  return crypto.timingSafeEqual(hmacOwner(given), OWNER_DIGEST);
 }
 
 const sessions = new Map<string, Session>(); // slot -> session
@@ -100,11 +107,32 @@ function addFail(ip: string): void {
   else f.n += 1;
 }
 
+function isLoopbackAddr(addr: string): boolean {
+  return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1" || addr === "localhost";
+}
+
+function isPrivateOrLoopbackAddr(addr: string): boolean {
+  if (isLoopbackAddr(addr)) return true;
+  const a = addr.startsWith("::ffff:") ? addr.slice(7) : addr;
+  return a.startsWith("10.") || a.startsWith("192.168.") || /^172\.(1[6-9]|2\d|3[01])\./.test(a) ||
+         a.startsWith("fc") || a.startsWith("fd") || a.startsWith("fe80:");
+}
+
+function firstHeaderIp(h: string | string[] | undefined): string {
+  const raw = Array.isArray(h) ? (h[0] ?? "") : (h ?? "");
+  return raw.split(",")[0].trim();
+}
+
 function clientIp(req: http.IncomingMessage): string {
   const remote = req.socket.remoteAddress ?? "?";
-  if (PUBLIC && req.headers["fly-client-ip"]) return String(req.headers["fly-client-ip"]);
-  const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
-  if (isLoopback && req.headers["cf-connecting-ip"]) return String(req.headers["cf-connecting-ip"]);
+  if (TRUST_PROXY === "fly" && isPrivateOrLoopbackAddr(remote)) {
+    const ip = firstHeaderIp(req.headers["fly-client-ip"]);
+    if (ip) return ip;
+  }
+  if (TRUST_PROXY === "cloudflare" && isLoopbackAddr(remote)) {
+    const ip = firstHeaderIp(req.headers["cf-connecting-ip"]);
+    if (ip) return ip;
+  }
   return remote;
 }
 
@@ -118,7 +146,7 @@ session password the host gave you.</p></body>`;
 
 // Health check for the Fly proxy (TCP connect here also wakes a stopped machine), the sample
 // file store (blobs.ts), and a short page for session links opened in a browser.
-const httpServer = http.createServer((req, res) => {
+const handleHttpRequest = (req: http.IncomingMessage, res: http.ServerResponse) => {
   if (handleBlob(req, res, (key) => blobKeys.has(key), clientIp(req))) return;
   const url = (req.url ?? "").split("?")[0];
   if (url === "/health" || url === "/") {
@@ -131,7 +159,15 @@ const httpServer = http.createServer((req, res) => {
     res.writeHead(404);
     res.end();
   }
-});
+};
+
+if ((TLS_CERT_PATH && !TLS_KEY_PATH) || (!TLS_CERT_PATH && TLS_KEY_PATH)) {
+  throw new Error("Both FLIM_TLS_CERT and FLIM_TLS_KEY must be set to enable TLS.");
+}
+const TLS_ENABLED = Boolean(TLS_CERT_PATH && TLS_KEY_PATH);
+const httpServer: http.Server | https.Server = TLS_ENABLED
+  ? https.createServer({ cert: fs.readFileSync(TLS_CERT_PATH), key: fs.readFileSync(TLS_KEY_PATH) }, handleHttpRequest)
+  : http.createServer(handleHttpRequest);
 
 const wss = new WebSocketServer({ server: httpServer, maxPayload: MAX_PAYLOAD, perMessageDeflate: false });
 
@@ -411,11 +447,15 @@ wss.on("close", () => {
 });
 
 httpServer.listen(PORT, HOST, () => {
+  const proto = TLS_ENABLED ? "https/wss" : "http/ws";
   console.log(
     PUBLIC
-      ? `flim-server listening on :${PORT} (public: slots ${OWNER_SLOT}, ${PUBLIC_SLOTS.join(" ")}; ` +
+      ? `flim-server listening on ${HOST}:${PORT} (${proto}, public: slots ${OWNER_SLOT}, ${PUBLIC_SLOTS.join(" ")}; ` +
           `${SESSION_MS / 60_000} min sessions, ${COOLDOWN_MS / 60_000} min cooldown)`
-      : `flim-server listening on :${PORT} (self-hosted: one session)`,
+      : `flim-server listening on ${HOST}:${PORT} (${proto}, self-hosted: one session)`,
     `| ${egressLimits()}`,
   );
+  if (!TLS_ENABLED && !isLoopbackAddr(HOST) && !TRUST_PROXY) {
+    console.warn("WARNING: listening on non-loopback host without TLS. Set FLIM_TLS_CERT + FLIM_TLS_KEY or run behind a TLS proxy with FLIM_TRUST_PROXY.");
+  }
 });

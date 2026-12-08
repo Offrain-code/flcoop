@@ -9223,7 +9223,21 @@ static DWORD WINAPI engineMain(LPVOID p) {
         if (flim_sanitize_name(w, clean, FLIM_NAME_MAX + 1))
             WideCharToMultiByte(CP_UTF8, 0, clean, -1, g_myName, sizeof(g_myName), NULL, NULL);
         else sprintf_s(g_myName, sizeof(g_myName), "FL-%lu", GetCurrentProcessId());
-        sprintf_s(g_myId, sizeof(g_myId), "fl-%lu-%u", GetCurrentProcessId(), (unsigned)rand());
+        {
+            unsigned char rnd[16];
+            if (BCryptGenRandom(NULL, rnd, sizeof(rnd), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0) {
+                static const char hx[] = "0123456789abcdef";
+                int i;
+                g_myId[0] = 'f'; g_myId[1] = 'l'; g_myId[2] = '-';
+                for (i = 0; i < 16; i++) {
+                    g_myId[3 + i * 2]     = hx[rnd[i] >> 4];
+                    g_myId[3 + i * 2 + 1] = hx[rnd[i] & 0xF];
+                }
+                g_myId[35] = 0;
+            } else {
+                sprintf_s(g_myId, sizeof(g_myId), "fl-%lu-%llu", GetCurrentProcessId(), (unsigned long long)GetTickCount64());
+            }
+        }
         logmsg("I am %s (%s); not connected until Connect is clicked", g_myName, g_myId);
 
         // dev / tests: connect right away

@@ -251,12 +251,14 @@ static int flim_lhost_start(HMODULE mod, char *outPublicUrl, int urlCap, char *o
         MultiByteToWideChar(CP_UTF8, 0, g_lhostOwnerKey, -1, keyW, 65);
         SetEnvironmentVariableW(L"PORT", portW);
         SetEnvironmentVariableW(L"FLIM_HOST", L"127.0.0.1");
+        SetEnvironmentVariableW(L"FLIM_TRUST_PROXY", L"cloudflare");
         SetEnvironmentVariableW(L"FLIM_PASSWORD", keyW);
         if (useStandalone) swprintf_s(cmd, MAX_PATH * 3, L"\"%s\"", standaloneExe);
         else               swprintf_s(cmd, MAX_PATH * 3, L"\"%s\" dist\\server.js", nodePath);
         BOOL started = CreateProcessW(useStandalone ? standaloneExe : nodePath, cmd, NULL, NULL, FALSE,
                                       CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, srvDir, &si, &pi);
         SetEnvironmentVariableW(L"FLIM_PASSWORD", NULL);
+        SetEnvironmentVariableW(L"FLIM_TRUST_PROXY", NULL);
         if (!started) {
             flim_lhost_stop();
             strcpy_s(outErr, errCap, "Falha ao iniciar servidor local.");
