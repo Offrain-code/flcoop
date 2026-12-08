@@ -30,6 +30,7 @@ const IDLE_MS = PUBLIC ? Number(process.env.FLIM_IDLE_MS ?? 5 * 60_000) : 0; // 
 const SESSION_MS = PUBLIC ? Number(process.env.FLIM_SESSION_MS ?? 15 * 60_000) : 0;
 const COOLDOWN_MS = PUBLIC ? Number(process.env.FLIM_COOLDOWN_MS ?? 5 * 60_000) : 0;
 const LEADER_GRACE_MS = Number(process.env.FLIM_LEADER_GRACE_MS ?? (PUBLIC ? 0 : 20_000));
+const STRICT_VERSION = process.env.FLIM_STRICT_VERSION === "1";
 const JOIN_TIMEOUT_MS = 20_000; // a connection must host/join this soon
 const MAX_MEMBERS = 8; // people per session (host included)
 const MAX_CONNS_PER_IP = Number(process.env.FLIM_MAX_CONNS_PER_IP ?? 12); // open WebSockets per IP: one visitor can't fill the machine
@@ -52,7 +53,7 @@ function ownerKeyOk(given: unknown): boolean {
 const sessions = new Map<string, Session>(); // slot -> session
 const blobKeys = new Map<string, Session>(); // blob key -> session
 
-function openSession(slot: string, password: string, leader: Client, notes: NotesMode): Session {
+function openSession(slot: string, password: string, leader: Client, notes: NotesMode, hostVer = ""): Session {
   const endsAt = slot === OWNER_SLOT || !SESSION_MS ? null : Date.now() + SESSION_MS;
   const session: Session = new Session(slot, password, leader, endsAt, () => {
     // only the session that holds the slot may free it (a stale one must not drop its successor)
@@ -60,7 +61,7 @@ function openSession(slot: string, password: string, leader: Client, notes: Note
     blobKeys.delete(session.blobKey);
     dropBlobs(session.blobKey);
     console.log(`[${slot}] session ended`);
-  }, notes, LEADER_GRACE_MS);
+  }, notes, LEADER_GRACE_MS, hostVer);
   sessions.set(slot, session);
   blobKeys.set(session.blobKey, session);
   return session;
@@ -210,7 +211,8 @@ function handlePreSession(ws: WebSocket, conn: Conn, msg: ClientMsg): void {
     const client: Client = { ws, user, role: "leader", alive: true, ip: conn.ip };
     conn.client = client;
     const notes: NotesMode = msg.notes === "merge" ? "merge" : "lock";
-    conn.session = openSession(slot, password, client, notes);
+    const hostVer = typeof msg.ver === "string" ? msg.ver.slice(0, 32) : "";
+    conn.session = openSession(slot, password, client, notes, hostVer);
     console.log(`[${slot}] hosted by ${user.name} (notes: ${notes})`);
     return;
   }
@@ -230,11 +232,15 @@ function handlePreSession(ws: WebSocket, conn: Conn, msg: ClientMsg): void {
   if (session.notesMode === "merge" && !(Array.isArray(msg.caps) && msg.caps.includes(CAP_NOTES_MERGE))) {
     return refuse(ws, "notes_merge", "This session merges simultaneous note edits, which your flim can't do yet. Update flim to join.");
   }
+  const clientVer = typeof msg.ver === "string" ? msg.ver.slice(0, 32) : "";
+  if (STRICT_VERSION && session.hostVersion && clientVer && session.hostVersion !== clientVer) {
+    return refuse(ws, "version_mismatch", `Host runs flim v${session.hostVersion}, you have v${clientVer}. Update flim to join.`);
+  }
   const client: Client = { ws, user, role: "member", alive: true, ip: conn.ip };
   conn.client = client;
   conn.session = session;
   session.touch();
-  session.add(client, typeof msg.resume === "string" ? msg.resume : undefined);
+  session.add(client, typeof msg.resume === "string" ? msg.resume : undefined, clientVer);
   console.log(`[${slot}] ${user.name} joined; peers=${session.size}`);
 }
 

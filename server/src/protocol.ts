@@ -42,8 +42,8 @@ export interface Op {
 export type ClientMsg =
   // host: take the first free public slot (01..08) with a new session password. `owner` = the
   // server's owner key (FLIM_OWNER_KEY) asks for the reserved slot 00 instead.
-  | { t: "host"; user: UserInfo; password: string; owner?: string; notes?: NotesMode }
-  | { t: "join"; user: UserInfo; session: string; password: string; caps?: string[]; resume?: string } // session = slot id ("03")
+  | { t: "host"; user: UserInfo; password: string; owner?: string; notes?: NotesMode; ver?: string }
+  | { t: "join"; user: UserInfo; session: string; password: string; caps?: string[]; resume?: string; ver?: string } // session = slot id ("03")
   | { t: "snapshot"; flp: string } // leader seeds/updates the project blob
   | { t: "project_swap"; flp: string } // leader only; replaces the project
   | { t: "op"; op: Op }
@@ -56,7 +56,7 @@ export type ClientMsg =
 export type ServerMsg =
   // blob: this session's key for the sample store (header x-flim-key, see blobs.ts)
   // ends_in: ms until the session's time limit ends it (0 = no limit, slot 00)
-  | { t: "welcome"; session: string; role: Role; you: UserInfo; peers: PeerInfo[]; blob: string; ends_in: number; notes: NotesMode; resume?: string }
+  | { t: "welcome"; session: string; role: Role; you: UserInfo; peers: PeerInfo[]; blob: string; ends_in: number; notes: NotesMode; resume?: string; host_ver?: string; ver_mismatch?: boolean }
   | { t: "snapshot"; flp: string | null; epoch: number }
   | { t: "op"; seq: number; from: string; op: Op }
   | { t: "lock"; key: UnitKey; granted: boolean; owner: string | null }

@@ -40,6 +40,7 @@ export class Session {
   lastActive = Date.now(); // any message from any member; idle sessions are closed
   readonly endsAt: number | null; // time limit (null = none)
   readonly notesMode: NotesMode;   // the host's choice, fixed for the session
+  readonly hostVersion: string;    // flim client version reported by the host (S12)
   private pwHash: Buffer;
   private ended = false;
   private clients = new Set<Client>();
@@ -52,10 +53,11 @@ export class Session {
   private leaderGraceMs: number;
 
   constructor(code: string, password: string, leader: Client, endsAt: number | null, onEmpty: () => void,
-              notesMode: NotesMode = "lock", leaderGraceMs = 0) {
+              notesMode: NotesMode = "lock", leaderGraceMs = 0, hostVersion = "") {
     this.code = code;
     this.endsAt = endsAt;
     this.notesMode = notesMode;
+    this.hostVersion = hostVersion;
     this.leaderGraceMs = leaderGraceMs;
     this.pwHash = sha(password);
     this.leaderId = leader.user.id;
@@ -119,7 +121,7 @@ export class Session {
     return undefined;
   }
 
-  add(client: Client, resumeToken?: string): void {
+  add(client: Client, resumeToken?: string, clientVer = ""): void {
     // Leader returning within grace period must present the secret resume token.
     if (client.user.id === this.leaderId && this.leaderGraceTimer && resumeToken &&
         resumeToken.length === this.leaderResumeToken.length &&
@@ -129,10 +131,13 @@ export class Session {
       client.role = "leader";
     }
     this.clients.add(client);
+    const mismatch = Boolean(this.hostVersion && clientVer && this.hostVersion !== clientVer);
     send(client.ws, {
       t: "welcome", session: this.code, role: client.role, you: client.user, peers: this.peers(), blob: this.blobKey,
       ends_in: this.endsAt === null ? 0 : Math.max(1, this.endsAt - Date.now()), notes: this.notesMode,
       ...(client.role === "leader" ? { resume: this.leaderResumeToken } : {}),
+      ...(this.hostVersion ? { host_ver: this.hostVersion } : {}),
+      ...(mismatch ? { ver_mismatch: true } : {}),
     });
     send(client.ws, { t: "snapshot", flp: this.flp, epoch: this.epoch });
     send(client.ws, { t: "lock_state", locks: [...this.locks].map(([key, l]) => ({ key, owner: l.owner })) });
