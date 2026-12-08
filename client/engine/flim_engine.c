@@ -43,6 +43,7 @@
 #include "../common/flim_dark.h"
 #include "flim_local_host.h"
 #include "flim_overlay.h"
+#include "flim_imgui.h"
 #include "../common/flim_version.h"
 #include "../common/flim_notes_crdt.h"
 #include <bcrypt.h>
@@ -2736,9 +2737,113 @@ static void net_show_connected(const char *m) {
 
 static char g_peersJson[4096];
 
+// Forward declarations for Dear ImGui HUD callbacks
+static void bar_clicked(HWND h);
+static void host_clicked(HWND h, int ownerMode);
+static void hud_save_prefs(void);
+static void bar_layout(void);
+static void cursors_repaint_all(void);
+static void bar_show_menu(HWND h);
+static int  cur_from_screen(int pl, POINT s, int *ctx, int *x, int *y);
+
+static void cb_imgui_ws_send(const char *json) { if (json && json[0]) ws_send(json); }
+static void cb_imgui_connect(void) { if (g_netBar) bar_clicked(g_netBar); }
+static void cb_imgui_host(int ctrlHeld) { if (g_netBar) host_clicked(g_netBar, ctrlHeld); }
+static void cb_imgui_toggle_collapse(void) {
+    g_hudCollapsed = !g_hudCollapsed;
+    if (g_hudCollapsed) g_hudExpanded = 0;
+    hud_save_prefs();
+    bar_layout();
+    if (g_netBar) InvalidateRect(g_netBar, NULL, FALSE);
+}
+static void cb_imgui_toggle_expand(void) {
+    if (g_hudCollapsed) g_hudCollapsed = 0;
+    g_hudExpanded = !g_hudExpanded;
+    bar_layout();
+    if (g_netBar) InvalidateRect(g_netBar, NULL, FALSE);
+}
+static void cb_imgui_save_u13(void) { u13_save_prefs(); cursors_repaint_all(); }
+static void cb_imgui_drag_start(void) {
+    if (!g_netBar || g_hudDragging) return;
+    RECT wr; GetWindowRect(g_netBar, &wr);
+    GetCursorPos(&g_hudDragStart);
+    g_hudDragOrigX = wr.left; g_hudDragOrigY = wr.top;
+    g_hudDragging = 1;
+    SetCapture(g_netBar);
+}
+static void cb_imgui_open_menu(void) { if (g_netBar) bar_show_menu(g_netBar); }
+static int cb_imgui_capture_grid(char *targetOut, int targetCap, int *patOut, int *tickOut, int *yOut) {
+    POINT pt; int ctx = -1, x = 0, y = 0;
+    GetCursorPos(&pt);
+    if (cur_from_screen(1, pt, &ctx, &x, &y)) {
+        int bar = (x >= 0 ? x / 384 : 0) + 1;
+        int trk = y / 100;
+        if (targetOut && targetCap > 0) sprintf_s(targetOut, (size_t)targetCap, "PL T%d B:%d", trk, bar);
+        if (patOut) *patOut = ctx;
+        if (tickOut) *tickOut = x;
+        if (yOut) *yOut = y;
+        return 1;
+    }
+    if (cur_from_screen(0, pt, &ctx, &x, &y)) {
+        int bar = (x >= 0 ? x / 384 : 0) + 1;
+        if (targetOut && targetCap > 0) sprintf_s(targetOut, (size_t)targetCap, "Pat %d B:%d", ctx, bar);
+        if (patOut) *patOut = ctx;
+        if (tickOut) *tickOut = x;
+        if (yOut) *yOut = y;
+        return 1;
+    }
+    if (targetOut && targetCap > 0) strncpy_s(targetOut, (size_t)targetCap, "Geral", _TRUNCATE);
+    if (patOut) *patOut = -1;
+    if (tickOut) *tickOut = 0;
+    if (yOut) *yOut = 0;
+    return 0;
+}
+
+static void bar_render_imgui(HWND h) {
+    if (!g_imguiReady || !h) return;
+    char stUtf8[192] = "";
+    char peersCopy[4096] = "";
+    EnterCriticalSection(&g_netTextLock);
+    WideCharToMultiByte(CP_UTF8, 0, g_netText, -1, stUtf8, sizeof(stUtf8), NULL, NULL);
+    strncpy_s(peersCopy, sizeof(peersCopy), g_peersJson, _TRUNCATE);
+    LeaveCriticalSection(&g_netTextLock);
+
+    FlimImGuiCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.netState = g_netState;
+    ctx.isLeader = g_isLeader ? 1 : 0;
+    ctx.collapsed = g_hudCollapsed;
+    ctx.expanded = g_hudExpanded;
+    ctx.pingMs = g_pingMs;
+    ctx.statusUtf8 = stUtf8[0] ? stUtf8 : (g_netState == NET_ON ? "online" : "offline");
+    ctx.peersJson = peersCopy;
+    ctx.myName = g_myName;
+    ctx.myId = g_myId;
+    ctx.curShape = &g_curShape;
+    ctx.curColorAuto = &g_curColorAuto;
+    ctx.curCustomRgb = &g_curCustomRgb;
+    ctx.lagNudgeActive = &g_lagNudgeActive;
+    ctx.lagNudgeDismissed = &g_lagNudgeDismissed;
+    ctx.on_ws_send = cb_imgui_ws_send;
+    ctx.on_connect_click = cb_imgui_connect;
+    ctx.on_host_click = cb_imgui_host;
+    ctx.on_toggle_collapse = cb_imgui_toggle_collapse;
+    ctx.on_toggle_expand = cb_imgui_toggle_expand;
+    ctx.on_save_u13 = cb_imgui_save_u13;
+    ctx.on_drag_start = cb_imgui_drag_start;
+    ctx.on_open_menu = cb_imgui_open_menu;
+    ctx.on_capture_grid_target = cb_imgui_capture_grid;
+    flim_imgui_render(&ctx);
+}
+
 static void bar_paint(HWND h) {
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(h, &ps);
+    if (g_imguiReady) {
+        EndPaint(h, &ps);
+        bar_render_imgui(h);
+        return;
+    }
     RECT rc; GetClientRect(h, &rc);
     int W = rc.right, H = rc.bottom, st = g_netState;
     if (W <= 0 || H <= 0) { EndPaint(h, &ps); return; }
@@ -2882,13 +2987,6 @@ static void bar_paint(HWND h) {
         DrawTextW(mem, g_hudCollapsed ? L"+" : L"-", -1, &cr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
-    // Expanded 6-tab Discord-style overlay body (y = 28..H)
-    if (g_hudExpanded && !g_hudCollapsed && H > hdrH) {
-        EnterCriticalSection(&g_netTextLock);
-        ov_paint_panel(mem, W, H, g_barFont, g_verFont, st, g_pingMs, g_peersJson);
-        LeaveCriticalSection(&g_netTextLock);
-    }
-
     BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
     SelectObject(mem, oldFont);
     SelectObject(mem, oldBmp);
@@ -2917,10 +3015,17 @@ static void bar_layout(void) {
     flW = flRc.right - flRc.left;
     flH = flRc.bottom - flRc.top;
 
-    w = g_hudCollapsed ? 104 : (g_hudExpanded ? 484 : 380);
-    h = (!g_hudCollapsed && g_hudExpanded) ? 330 : 28;
+    w = g_hudCollapsed ? 104 : (g_hudExpanded ? 540 : 380);
+    h = (!g_hudCollapsed && g_hudExpanded) ? 390 : 28;
     if (!g_hudCollapsed && w > flW - 32) w = flW - 32;
     if (w < 104) w = 104;
+
+    // Allow keyboard focus only when expanded so ImGui inputs work without stealing focus when collapsed.
+    {
+        LONG_PTR ex = GetWindowLongPtrW(g_netBar, GWL_EXSTYLE);
+        LONG_PTR want = g_hudExpanded ? (ex & ~WS_EX_NOACTIVATE) : (ex | WS_EX_NOACTIVATE);
+        if (want != ex) SetWindowLongPtrW(g_netBar, GWL_EXSTYLE, want);
+    }
 
     g_colW = 22;
     g_colX = w - g_colW - 4;
@@ -2947,6 +3052,7 @@ static void bar_layout(void) {
     GetWindowRect(g_netBar, &cur);
     if (cur.left != x || cur.top != y || cur.right - cur.left != w || cur.bottom - cur.top != h) {
         SetWindowPos(g_netBar, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        if (g_imguiReady) flim_imgui_resize(w, h);
         InvalidateRect(g_netBar, NULL, FALSE);
     }
 }
@@ -3399,6 +3505,13 @@ static void bar_show_menu(HWND h) {
 static void cursors_repaint_all(void);
 
 static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    if (g_imguiReady && !g_hudDragging && flim_imgui_wndproc(h, m, wp, lp)) {
+        if (m == WM_LBUTTONDOWN || m == WM_LBUTTONUP || m == WM_MOUSEMOVE || m == WM_MOUSEWHEEL ||
+            m == WM_KEYDOWN || m == WM_KEYUP || m == WM_CHAR) {
+            bar_render_imgui(h);
+        }
+        return TRUE;
+    }
     switch (m) {
     case WM_PAINT: bar_paint(h); return 0;
     case WM_ERASEBKGND: return 1;
@@ -3437,23 +3550,48 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             return 0;
         }
         break;
+    case WM_DESTROY:
+        if (g_imguiReady) { flim_imgui_shutdown(); g_imguiReady = 0; }
+        return 0;
     case WM_TIMER:
         if (wp == CUR_TIMER) {
             if (g_netState == NET_ON) { cursor_update(); glow_update(); }
+            if (g_imguiReady && IsWindowVisible(h)) {
+                POINT pt; RECT wr;
+                GetCursorPos(&pt); GetWindowRect(h, &wr);
+                if (g_hudExpanded || PtInRect(&wr, pt)) bar_render_imgui(h);
+            }
         } else {
             wchar_t tt[48];
             int cool, last;
             bar_layout();
             u9_update_ping(g_pingMs, g_netState == NET_ON);
-            {   // Global toggle shortcut: Ctrl+Alt+O when FL Studio is active
+            {   // Global toggle shortcut: Ctrl+Alt+O when FL Studio or overlay is active
                 static int prevOvKey = 0;
                 int down = (GetAsyncKeyState(VK_CONTROL) < 0) && (GetAsyncKeyState(VK_MENU) < 0) && (GetAsyncKeyState('O') < 0);
-                if (down && !prevOvKey && g_mainForm && GetForegroundWindow() == g_mainForm) {
+                HWND fg = GetForegroundWindow();
+                if (down && !prevOvKey && (fg == g_mainForm || fg == h)) {
                     if (g_hudCollapsed) g_hudCollapsed = 0;
                     g_hudExpanded = !g_hudExpanded;
                     bar_layout(); InvalidateRect(h, NULL, FALSE);
                 }
                 prevOvKey = down;
+            }
+            {   // Quick Sticky Note shortcut: Ctrl+Alt+N captures Piano Roll / Playlist coordinate
+                static int prevStickyKey = 0;
+                int down = (GetAsyncKeyState(VK_CONTROL) < 0) && (GetAsyncKeyState(VK_MENU) < 0) && (GetAsyncKeyState('N') < 0);
+                HWND fg = GetForegroundWindow();
+                if (down && !prevStickyKey && (fg == g_mainForm || fg == h)) {
+                    char target[48]; int pat = -1, tick = 0, gy = 0;
+                    cb_imgui_capture_grid(target, sizeof(target), &pat, &tick, &gy);
+                    g_hudCollapsed = 0;
+                    g_hudExpanded = 1;
+                    bar_layout();
+                    flim_imgui_open_sticky_tab(target, pat, tick, gy);
+                    SetForegroundWindow(h);
+                    InvalidateRect(h, NULL, FALSE);
+                }
+                prevStickyKey = down;
             }
             if (g_netState == NET_ON) {
                 ULONGLONG now64 = GetTickCount64();
@@ -3464,19 +3602,15 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                     ws_send(pm);
                 }
             }
-            if (bar_timer_text(tt, 48, &cool, &last) || g_timerRc.right) InvalidateRect(h, NULL, FALSE);   // the countdown
+            if (g_imguiReady && IsWindowVisible(h)) bar_render_imgui(h);
+            else if (bar_timer_text(tt, 48, &cool, &last) || g_timerRc.right) InvalidateRect(h, NULL, FALSE);
         }
         return 0;
     case WM_SETCURSOR: {
+        if (g_imguiReady) return DefWindowProcW(h, m, wp, lp);
         POINT p; GetCursorPos(&p); ScreenToClient(h, &p);
-        if (p.y < 28) {
-            int b = bar_btn_at(p.x);
-            SetCursor(LoadCursor(NULL, b ? IDC_HAND : IDC_SIZEALL));
-        } else {
-            int overHit = 0;
-            for (int k = 0; k < g_ovHitCount; k++) if (PtInRect(&g_ovHits[k].rc, p)) { overHit = 1; break; }
-            SetCursor(LoadCursor(NULL, overHit ? IDC_HAND : IDC_ARROW));
-        }
+        int b = bar_btn_at(p.x);
+        SetCursor(LoadCursor(NULL, b ? IDC_HAND : IDC_SIZEALL));
         return TRUE;
     }
     case WM_MOUSEMOVE: {
@@ -3493,6 +3627,7 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             SetWindowPos(h, NULL, nx, ny, w, hh, SWP_NOZORDER | SWP_NOACTIVATE);
             return 0;
         }
+        if (g_imguiReady) { bar_render_imgui(h); return 0; }
         int x = (short)LOWORD(lp), on = bar_btn_at(x);
         if (on != g_btnHover) { g_btnHover = on; InvalidateRect(h, NULL, FALSE); }
         if (on) { TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE, h, 0 }; TrackMouseEvent(&t); }
@@ -3507,23 +3642,8 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     }
     case WM_MOUSELEAVE: g_btnHover = 0; InvalidateRect(h, NULL, FALSE); return 0;
     case WM_LBUTTONDOWN: {
-        int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
-        if (g_hudExpanded && !g_hudCollapsed && y >= 28) {
-            POINT pt = { x, y };
-            for (int k = 0; k < g_ovHitCount; k++) {
-                if (PtInRect(&g_ovHits[k].rc, pt)) {
-                    int kind = g_ovHits[k].kind, val = g_ovHits[k].val;
-                    if (kind == 1) g_hudTab = val;
-                    else if (kind == 2) { g_curShape = val; u13_save_prefs(); cursors_repaint_all(); }
-                    else if (kind == 3) { g_curColorIdx = val; u13_save_prefs(); cursors_repaint_all(); }
-                    else if (kind == 4) { g_curTextIdx = val; u13_save_prefs(); cursors_repaint_all(); }
-                    else if (kind == 5) { g_lagNudgeDismissed = 1; g_lagNudgeActive = 0; }
-                    InvalidateRect(h, NULL, FALSE);
-                    break;
-                }
-            }
-            return 0;
-        }
+        if (g_imguiReady) { bar_render_imgui(h); return 0; }
+        int x = (short)LOWORD(lp);
         int b = bar_btn_at(x);
         if (b) {
             g_btnDown = b; SetCapture(h); InvalidateRect(h, NULL, FALSE);
@@ -3588,6 +3708,11 @@ static void ui_create(void) {
                                WS_POPUP | WS_VISIBLE, 0, 0, 1, 1, g_mainForm, NULL, g_hinst, NULL);
     if (!g_netBar) { logmsg("UI: CreateWindow failed %lu", GetLastError()); return; }
     bar_layout();
+    {
+        RECT cr; GetClientRect(g_netBar, &cr);
+        g_imguiReady = flim_imgui_init(g_netBar, cr.right, cr.bottom);
+        logmsg("UI Dear ImGui DX11 init: %s (%ldx%ld)", g_imguiReady ? "OK" : "fallback GDI", cr.right, cr.bottom);
+    }
     SetTimer(g_netBar, 1, 120, NULL);        // follow FL's window moves/resizes smoothly
     SetTimer(g_netBar, CUR_TIMER, CUR_TIMER_MS, NULL);   // other people's arrows follow our scroll / zoom
     {   // tooltip over the timer (its rect follows the paint)
@@ -4914,12 +5039,13 @@ static LRESULT CALLBACK cursor_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         SIZE ts;
         wchar_t name[64];
         int sc = (int)(intptr_t)GetPropW(h, L"sc"), n, k;
-        COLORREF baseClr = g_curColorIdx > 0 && g_curColorIdx < 7 ? U13_COLOR_VALS[g_curColorIdx]
-                                                                  : (COLORREF)GetWindowLongPtrW(h, GWLP_USERDATA);
-        COLORREF txtClr  = g_curTextIdx >= 0 && g_curTextIdx < 4 ? U13_TCOLOR_VALS[g_curTextIdx] : RGB(0x10, 0x10, 0x10);
+        COLORREF baseClr = !g_curColorAuto ? g_curCustomRgb
+                                           : (COLORREF)GetWindowLongPtrW(h, GWLP_USERDATA);
         HBRUSH bk = CreateSolidBrush(CUR_KEY), br = CreateSolidBrush(baseClr);
+        HBRUSH pillBr = CreateSolidBrush(RGB(0x14, 0x16, 0x1A));
         HPEN pen = CreatePen(PS_SOLID, 1, RGB(0x20, 0x20, 0x20));
         HPEN clrPen = CreatePen(PS_SOLID, 2, baseClr);
+        HPEN pillPen = CreatePen(PS_SOLID, 1, baseClr);
         HFONT f = cursor_font(sc);
         HGDIOBJ of, op, ob;
         GetClientRect(h, &rc);
@@ -4947,12 +5073,14 @@ static LRESULT CALLBACK cursor_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         GetTextExtentPoint32W(dc, name, n, &ts);
         lb.left = 12 * sc / 100; lb.top = 16 * sc / 100;
         lb.right = lb.left + ts.cx + 8 * sc / 100; lb.bottom = lb.top + ts.cy + 2 * sc / 100;
+        // Dark pill with baseClr border & text so cursor and chat/label color stay synced & legible
+        SelectObject(dc, pillBr); SelectObject(dc, pillPen);
         RoundRect(dc, lb.left, lb.top, lb.right, lb.bottom, 6 * sc / 100, 6 * sc / 100);
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, txtClr);
+        SetTextColor(dc, baseClr);
         TextOutW(dc, lb.left + 4 * sc / 100, lb.top + 1 * sc / 100, name, n);
         SelectObject(dc, of); SelectObject(dc, op); SelectObject(dc, ob);
-        DeleteObject(f); DeleteObject(clrPen); DeleteObject(pen); DeleteObject(br); DeleteObject(bk);
+        DeleteObject(f); DeleteObject(clrPen); DeleteObject(pillPen); DeleteObject(pillBr); DeleteObject(pen); DeleteObject(br); DeleteObject(bk);
         EndPaint(h, &ps);
         return 0;
     }
@@ -6576,6 +6704,12 @@ static void handle_msg(const char *m) {
         InterlockedExchange(&g_focusResend, 1);           // a newcomer: tell them where we are
         logmsg("server: %.300s", m);
         net_show_connected(m);
+    } else if (strstr(m, "\"t\":\"coop_state\"")) {
+        flim_imgui_on_coop_state(m);
+        if (g_netBar) PostMessageW(g_netBar, WM_FLIM_STATUS, 0, 0);
+    } else if (strstr(m, "\"t\":\"coop_export\"")) {
+        flim_imgui_on_coop_export(m);
+        if (g_netBar) PostMessageW(g_netBar, WM_FLIM_STATUS, 0, 0);
     } else if (strstr(m, "\"t\":\"error\"")) {
         logmsg("server: %.300s", m);
         net_server_error(m);
@@ -7695,6 +7829,7 @@ static void net_reset(void) {
     EnterCriticalSection(&g_ulockLock);
     for (i = 0; i < g_nulocks; i++) { g_ulocks[i].mine = g_ulocks[i].granted = g_ulocks[i].peer = 0; g_ulocks[i].owner[0] = 0; }
     g_peersJson[0] = 0;
+    flim_imgui_reset_state();
     LeaveCriticalSection(&g_ulockLock);
 }
 

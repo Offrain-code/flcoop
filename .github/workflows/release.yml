@@ -39,7 +39,8 @@ jobs:
         run: |
           mkdir client\out
           rc /nologo /fo client\out\flim_engine.res client\engine\flim_engine.rc
-          cl /nologo /O2 /W3 /LD client\engine\flim_engine.c client\out\flim_engine.res /Fe:client\out\flim_engine.dll /Fo:client\out\ winhttp.lib
+          cl /nologo /O2 /W3 /EHsc /c /Iclient\third_party\imgui client\third_party\imgui\imgui.cpp client\third_party\imgui\imgui_draw.cpp client\third_party\imgui\imgui_tables.cpp client\third_party\imgui\imgui_widgets.cpp client\third_party\imgui\imgui_impl_win32.cpp client\third_party\imgui\imgui_impl_dx11.cpp client\engine\flim_imgui.cpp /Foclient\out\
+          cl /nologo /O2 /W3 /LD client\engine\flim_engine.c client\out\flim_imgui.obj client\out\imgui.obj client\out\imgui_draw.obj client\out\imgui_tables.obj client\out\imgui_widgets.obj client\out\imgui_impl_win32.obj client\out\imgui_impl_dx11.obj client\out\flim_engine.res /Fe:client\out\flim_engine.dll /Fo:client\out\ winhttp.lib d3d11.lib dxgi.lib
           rc /nologo /fo client\out\flim.res client\launcher\flim.rc
           cl /nologo /O2 /W3 client\launcher\flim.c client\out\flim.res /Fe:client\out\flim.exe /Fo:client\out\ /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib winhttp.lib
 

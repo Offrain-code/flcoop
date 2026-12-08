@@ -8,7 +8,7 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/server.js",
     "dev": "tsx watch src/server.ts",
-    "test": "npm run build && node test/slots_test.js"
+    "test": "npm run build && node test/slots_test.js && node test/coop_test.js"
   },
   "dependencies": {
     "ws": "8.18.0"

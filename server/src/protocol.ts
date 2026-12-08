@@ -49,8 +49,61 @@ export type ClientMsg =
   | { t: "op"; op: Op }
   | { t: "lock_acquire"; key: UnitKey }
   | { t: "lock_release"; key: UnitKey }
+  | { t: "coop"; action: string; data?: Record<string, unknown> }
   | { t: "ping"; ts: number }
   | { t: "bye" };
+
+export interface CoopPollView {
+  id: number;
+  question: string;
+  options: string[];
+  blind: boolean;
+  by: string;
+  closesInSec: number;
+  closed: boolean;
+  votedCount: number;
+  counts: number[]; // empty while blind && !closed
+  myVote: number;   // -1 if not voted
+}
+
+export interface CoopComment {
+  id: number;
+  by: string;
+  text: string;
+  kind: "comment" | "nomination" | "sticky";
+  target: string;
+  pat: number;
+  tick: number;
+  y: number;
+  resolved: boolean;
+  at: number;
+}
+
+export interface CoopDecision {
+  id: number;
+  by: string;
+  text: string;
+  at: number;
+}
+
+export interface CoopCheckItem {
+  id: number;
+  label: string;
+  done: boolean;
+  locked: boolean;
+  by: string;
+}
+
+export interface CoopSplitEntry {
+  id: string;
+  name: string;
+  ops: number;
+  notes: number;
+  params: number;
+  clips: number;
+  other: number;
+  pct: number;
+}
 
 // ---- server -> client ----
 export type ServerMsg =
@@ -64,6 +117,8 @@ export type ServerMsg =
   | { t: "lock_released"; key: UnitKey }
   | { t: "project_swap"; flp: string; epoch: number } // members: show resync notice, reload
   | { t: "presence"; peers: PeerInfo[] }
+  | { t: "coop_state"; polls: CoopPollView[]; comments: CoopComment[]; decisions: CoopDecision[]; checklist: CoopCheckItem[]; splits: CoopSplitEntry[]; catchup: string; totalOps: number; startedAt: number }
+  | { t: "coop_export"; format: "csv" | "md"; filename: string; content: string }
   | { t: "pong"; ts: number }
   | { t: "leader_left" } // session is ending
   // codes: bad_json, bad_password, bad_owner, owner_required, no_session, full, in_use, id_in_use, session_full,

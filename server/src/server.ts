@@ -266,6 +266,10 @@ function handleInSession(ws: WebSocket, client: Client, session: Session, msg: C
     case "lock_release":
       session.release(client, msg.key);
       break;
+    case "coop":
+      if (typeof msg.action !== "string") return fail(ws, "bad_request", "Malformed coop action.");
+      session.handleCoop(client, msg.action, msg.data);
+      break;
     case "ping":
       send(ws, { t: "pong", ts: typeof msg.ts === "number" ? msg.ts : 0 });
       break;
