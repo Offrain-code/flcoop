@@ -1,5 +1,10 @@
 # Changelog
 
+## v26.12.08.4
+
+### Distribuição
+- **Pacote único `.zip` (`.github/workflows/release.yml`, `README.md`):** adicionado `flcoop-windows-x64.zip` contendo `flcoop.exe`, `flcoop_engine.dll` e `flcoop-server.exe` juntos na release (mantendo os arquivos soltos + `SHA256SUMS.txt` para o auto-updater).
+
 ## v26.12.08.3
 
 ### Identidade Visual (`flcoop`)

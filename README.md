@@ -24,9 +24,9 @@ samples) is kept in sync over the internet. It works a bit like [Drawpile](https
 
 1. Both participants need **FL Studio 2025, build 25.2.3.5171** (Help > About) on Windows 10/11. Different
    build? See [Other FL Studio builds](#other-fl-studio-builds).
-2. Download the binaries (`flcoop.exe`, `flcoop_engine.dll`, `flcoop-server.exe`) from the [latest release](../../releases/latest)
-   into the same folder and run **`flcoop.exe`**. On first launch, it checks for updates (verified via `SHA256SUMS.txt`)
-   and asks for your FL Studio folder and display name.
+2. Download and extract **`flcoop-windows-x64.zip`** from the [latest release](../../releases/latest)
+   (contains `flcoop.exe`, `flcoop_engine.dll`, and `flcoop-server.exe`) and run **`flcoop.exe`**. On first launch,
+   it checks for updates (verified via `SHA256SUMS.txt`) and asks for your FL Studio folder and display name.
 3. **One-click Local Host:** click **Host** in the floating HUD and leave **Host Local** checked. `flcoop`
    automatically starts `flcoop-server` bound to `127.0.0.1` on a free ephemeral port with a random server password,
    opens an encrypted Cloudflare tunnel (`cloudflared`, downloaded automatically if absent), and gives you a
@@ -171,8 +171,7 @@ FL draws its mixer and channel rack as one picture, and plugin windows are a clo
 ## Quick start
 
 ### Client
-1. Download `flcoop.exe`, `flcoop_engine.dll`, and `flcoop-server.exe` from [Releases](../../releases) into the
-   same folder.
+1. Download and extract **`flcoop-windows-x64.zip`** from [Releases](../../releases) into any folder.
 2. Double-click **`flcoop.exe`**. The first time, it asks for:
    - your **FL Studio 2025 folder** (the one that contains `FL64.exe`, usually
      `C:\Program Files (x86)\Image-Line\FL Studio 2025`). It is checked right away.

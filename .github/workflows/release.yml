@@ -61,10 +61,15 @@ jobs:
           npx postject ..\client\out\flcoop-server.exe NODE_SEA_BLOB dist/sea-prep.blob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2
           Pop-Location
 
+      - name: Package flcoop-windows-x64.zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path client/out/flcoop.exe, client/out/flcoop_engine.dll, client/out/flcoop-server.exe -DestinationPath client/out/flcoop-windows-x64.zip -Force
+
       - name: Generate SHA256SUMS.txt
         shell: pwsh
         run: |
-          $files = @("flcoop.exe", "flcoop_engine.dll", "flcoop-server.exe")
+          $files = @("flcoop.exe", "flcoop_engine.dll", "flcoop-server.exe", "flcoop-windows-x64.zip")
           $lines = foreach ($f in $files) {
             $h = (Get-FileHash -Algorithm SHA256 "client/out/$f").Hash.ToLower()
             "$h  $f"
@@ -95,6 +100,7 @@ jobs:
           body_path: release_notes.md
           generate_release_notes: true
           files: |
+            client/out/flcoop-windows-x64.zip
             client/out/flcoop.exe
             client/out/flcoop_engine.dll
             client/out/flcoop-server.exe
