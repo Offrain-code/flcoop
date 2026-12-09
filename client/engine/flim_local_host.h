@@ -190,6 +190,8 @@ static int flim_lhost_find_cloudflared(HMODULE mod, wchar_t *outPath, int cap) {
     if (flim_file_exists(probe)) { wcscpy_s(outPath, cap, probe); return 1; }
 
     if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, appdata))) {
+        swprintf_s(probe, MAX_PATH * 2, L"%s\\flcoop\\cloudflared.exe", appdata);
+        if (flim_file_exists(probe)) { wcscpy_s(outPath, cap, probe); return 1; }
         swprintf_s(probe, MAX_PATH * 2, L"%s\\flim\\cloudflared.exe", appdata);
         if (flim_file_exists(probe)) { wcscpy_s(outPath, cap, probe); return 1; }
     }
@@ -203,6 +205,39 @@ static int flim_lhost_find_cloudflared(HMODULE mod, wchar_t *outPath, int cap) {
     }
     if (SearchPathW(NULL, L"cloudflared.exe", NULL, cap, outPath, NULL) > 0) return 1;
     return flim_download_cloudflared(outPath, cap);
+}
+
+// Build an isolated Unicode environment block for the child server process without mutating FL64.exe's env.
+static wchar_t *flim_lhost_build_env(int port, const wchar_t *keyW, size_t *outChars) {
+    LPWCH base = GetEnvironmentStringsW();
+    if (!base) return NULL;
+    size_t baseLen = 0;
+    for (const wchar_t *p = base; *p; p += wcslen(p) + 1) baseLen += wcslen(p) + 1;
+    wchar_t extra[256];
+    int eLen = swprintf_s(extra, 256, L"PORT=%d%cFLIM_HOST=127.0.0.1%cFLIM_TRUST_PROXY=cloudflare%cFLIM_PASSWORD=%s%c",
+                          port, L'\0', L'\0', L'\0', keyW, L'\0');
+    if (eLen < 0) { FreeEnvironmentStringsW(base); return NULL; }
+    size_t cap = baseLen + (size_t)eLen + 2;
+    wchar_t *buf = (wchar_t *)malloc(cap * sizeof(wchar_t));
+    if (!buf) { FreeEnvironmentStringsW(base); return NULL; }
+    size_t o = 0;
+    for (const wchar_t *p = base; *p; ) {
+        size_t l = wcslen(p);
+        if (_wcsnicmp(p, L"PORT=", 5) != 0 &&
+            _wcsnicmp(p, L"FLIM_HOST=", 10) != 0 &&
+            _wcsnicmp(p, L"FLIM_TRUST_PROXY=", 17) != 0 &&
+            _wcsnicmp(p, L"FLIM_PASSWORD=", 14) != 0) {
+            memcpy(buf + o, p, (l + 1) * sizeof(wchar_t));
+            o += l + 1;
+        }
+        p += l + 1;
+    }
+    FreeEnvironmentStringsW(base);
+    memcpy(buf + o, extra, (size_t)eLen * sizeof(wchar_t));
+    o += (size_t)eLen;
+    buf[o++] = L'\0';
+    if (outChars) *outChars = o;
+    return buf;
 }
 
 // Start local server (127.0.0.1:<freePort> + ephemeral FLIM_PASSWORD) + cloudflared tunnel.
@@ -243,22 +278,20 @@ static int flim_lhost_start(HMODULE mod, char *outPublicUrl, int urlCap, char *o
     g_lhostPort = flim_pick_free_port();
     flim_gen_ephemeral_key(g_lhostOwnerKey);
     {
-        wchar_t cmd[MAX_PATH * 3], portW[16], keyW[65];
+        wchar_t cmd[MAX_PATH * 3], keyW[65];
         STARTUPINFOW si; PROCESS_INFORMATION pi;
         ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
         ZeroMemory(&pi, sizeof(pi));
-        swprintf_s(portW, 16, L"%d", g_lhostPort);
         MultiByteToWideChar(CP_UTF8, 0, g_lhostOwnerKey, -1, keyW, 65);
-        SetEnvironmentVariableW(L"PORT", portW);
-        SetEnvironmentVariableW(L"FLIM_HOST", L"127.0.0.1");
-        SetEnvironmentVariableW(L"FLIM_TRUST_PROXY", L"cloudflare");
-        SetEnvironmentVariableW(L"FLIM_PASSWORD", keyW);
+        size_t envChars = 0;
+        wchar_t *envBlock = flim_lhost_build_env(g_lhostPort, keyW, &envChars);
         if (useStandalone) swprintf_s(cmd, MAX_PATH * 3, L"\"%s\"", standaloneExe);
         else               swprintf_s(cmd, MAX_PATH * 3, L"\"%s\" dist\\server.js", nodePath);
-        BOOL started = CreateProcessW(useStandalone ? standaloneExe : nodePath, cmd, NULL, NULL, FALSE,
-                                      CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, srvDir, &si, &pi);
-        SetEnvironmentVariableW(L"FLIM_PASSWORD", NULL);
-        SetEnvironmentVariableW(L"FLIM_TRUST_PROXY", NULL);
+        BOOL started = envBlock && CreateProcessW(useStandalone ? standaloneExe : nodePath, cmd, NULL, NULL, FALSE,
+                                                  CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+                                                  envBlock, srvDir, &si, &pi);
+        if (envBlock) { SecureZeroMemory(envBlock, envChars * sizeof(wchar_t)); free(envBlock); }
+        SecureZeroMemory(keyW, sizeof(keyW));
         if (!started) {
             flim_lhost_stop();
             strcpy_s(outErr, errCap, "Falha ao iniciar servidor local.");

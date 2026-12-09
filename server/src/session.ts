@@ -92,7 +92,16 @@ export function send(ws: WebSocket, msg: ServerMsg): void {
   sendRaw(ws, data, Buffer.byteLength(data));
 }
 
-const hashPassword = (pw: string, salt: Buffer) => crypto.scryptSync(pw, salt, 32);
+export function hashPasswordAsync(pw: string, salt: Buffer): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(pw, salt, 32, (err, derivedKey) => {
+      if (err) reject(err);
+      else resolve(derivedKey);
+    });
+  });
+}
+
+const MAX_CLAIMS = 64;
 
 // One session = one slot. Everything a session holds (clients, locks, snapshot, ops, sample
 // files via blobKey) stays inside it: no message from one session ever reaches another.
@@ -105,7 +114,7 @@ export class Session {
   readonly endsAt: number | null; // time limit (null = none)
   readonly notesMode: NotesMode;   // the host's choice, fixed for the session
   readonly hostVersion: string;    // flim client version reported by the host (S12)
-  private readonly pwSalt = crypto.randomBytes(16);
+  private readonly pwSalt: Buffer;
   private readonly pwHash: Buffer;
   private ended = false;
   private clients = new Set<Client>();
@@ -127,25 +136,63 @@ export class Session {
   private claims = new Map<string, CoopClaim>();
   private missingVsts = new Map<string, CoopMissingVstReport>();
   private leaveMarks = new Map<string, LeaveMark>();
+  private memberResumeTokens = new Map<string, string>();
   private totalEditOps = 0;
+  private chatSeq = 0;
+  private historySeq = 0;
   private lastOpHistoryBroadcast = 0;
+  private coopRev = 0;
+  private lastBroadcastCoopRev = 0;
 
-  constructor(code: string, password: string, leader: Client, endsAt: number | null, onEmpty: () => void,
+  constructor(code: string, pwSalt: Buffer, pwHash: Buffer, leader: Client, endsAt: number | null, onEmpty: () => void,
               notesMode: NotesMode = "lock", leaderGraceMs = 0, hostVersion = "") {
     this.code = code;
     this.endsAt = endsAt;
     this.notesMode = notesMode;
     this.hostVersion = hostVersion;
     this.leaderGraceMs = leaderGraceMs;
-    this.pwHash = hashPassword(password, this.pwSalt);
+    this.pwSalt = pwSalt;
+    this.pwHash = pwHash;
     this.leaderId = leader.user.id;
     this.onEmpty = onEmpty;
     this.add(leader);
   }
 
-  passwordOk(given: unknown): boolean {
+  get isEnded(): boolean {
+    return this.ended;
+  }
+
+  async passwordOk(given: unknown): Promise<boolean> {
     const raw = typeof given === "string" ? given : "";
-    return crypto.timingSafeEqual(hashPassword(raw, this.pwSalt), this.pwHash);
+    const derived = await hashPasswordAsync(raw, this.pwSalt);
+    return crypto.timingSafeEqual(derived, this.pwHash);
+  }
+
+  hasValidInvite(rawCode: unknown): boolean {
+    const code = normalizeInviteCode(rawCode);
+    if (!code) return false;
+    const inv = this.invites.get(code);
+    if (!inv) return false;
+    if (Date.now() >= inv.expiresAt) {
+      this.invites.delete(code);
+      return false;
+    }
+    return true;
+  }
+
+  isLeaderInGrace(userId: string): boolean {
+    return userId === this.leaderId && this.leaderGraceTimer !== null;
+  }
+
+  leaderResumeOk(resumeToken: unknown): boolean {
+    if (typeof resumeToken !== "string" || resumeToken.length !== this.leaderResumeToken.length) return false;
+    return crypto.timingSafeEqual(Buffer.from(resumeToken, "utf8"), Buffer.from(this.leaderResumeToken, "utf8"));
+  }
+
+  memberResumeOk(userId: string, resumeToken: unknown): boolean {
+    const expected = this.memberResumeTokens.get(userId);
+    if (!expected || typeof resumeToken !== "string" || resumeToken.length !== expected.length) return false;
+    return crypto.timingSafeEqual(Buffer.from(resumeToken, "utf8"), Buffer.from(expected, "utf8"));
   }
 
   consumeInvite(rawCode: unknown): boolean {
@@ -218,10 +265,16 @@ export class Session {
     return undefined;
   }
 
+  private markCoopDirty(): void {
+    this.coopRev += 1;
+  }
+
   private pushHistory(by: string, color: string, text: string): void {
     const now = Date.now();
+    this.historySeq += 1;
     this.history.push({ id: this.nextCoopId++, by, color, text, time: fmtHHMM(now), at: now });
     if (this.history.length > 80) this.history.shift();
+    this.markCoopDirty();
   }
 
   private recordEditHistory(user: UserInfo, kind: string): void {
@@ -244,6 +297,7 @@ export class Session {
       last.at = now;
       last.time = fmtHHMM(now);
     } else {
+      this.historySeq += 1;
       this.history.push({
         id: this.nextCoopId++,
         by: user.name,
@@ -257,18 +311,17 @@ export class Session {
       });
       if (this.history.length > 80) this.history.shift();
     }
+    this.markCoopDirty();
     if (now - this.lastOpHistoryBroadcast >= 2500) {
       this.lastOpHistoryBroadcast = now;
-      this.broadcastCoopState();
+      this.broadcastCoopState(false);
     }
   }
 
   add(client: Client, resumeToken?: string, clientVer = "", viaInvite = false): void {
     // Leader returning within grace period must present the secret resume token.
-    if (client.user.id === this.leaderId && this.leaderGraceTimer && resumeToken &&
-        resumeToken.length === this.leaderResumeToken.length &&
-        crypto.timingSafeEqual(Buffer.from(resumeToken, "utf8"), Buffer.from(this.leaderResumeToken, "utf8"))) {
-      clearTimeout(this.leaderGraceTimer);
+    if (this.isLeaderInGrace(client.user.id) && this.leaderResumeOk(resumeToken)) {
+      clearTimeout(this.leaderGraceTimer!);
       this.leaderGraceTimer = null;
       client.role = "leader";
     }
@@ -277,10 +330,19 @@ export class Session {
     const joinText = client.role === "leader" ? "abriu a sessao" : (viaInvite ? "entrou por convite curto" : "entrou na sessao");
     this.pushHistory(client.user.name, client.user.color ?? "", joinText);
     const mismatch = Boolean(this.hostVersion && clientVer && this.hostVersion !== clientVer);
+    let resumeForClient = this.leaderResumeToken;
+    if (client.role !== "leader") {
+      let tok = this.memberResumeTokens.get(client.user.id);
+      if (!tok) {
+        tok = crypto.randomBytes(32).toString("hex");
+        this.memberResumeTokens.set(client.user.id, tok);
+      }
+      resumeForClient = tok;
+    }
     send(client.ws, {
       t: "welcome", session: this.code, role: client.role, you: client.user, peers: this.peers(), blob: this.blobKey,
       ends_in: this.endsAt === null ? 0 : Math.max(1, this.endsAt - Date.now()), notes: this.notesMode,
-      ...(client.role === "leader" ? { resume: this.leaderResumeToken } : {}),
+      resume: resumeForClient,
       ...(this.hostVersion ? { host_ver: this.hostVersion } : {}),
       ...(mismatch ? { ver_mismatch: true } : {}),
     });
@@ -289,6 +351,7 @@ export class Session {
     this.sendCoopState(client, catchup);
     this.broadcast({ t: "presence", peers: this.peers() }, client);
     for (const c of this.clients) if (c !== client) this.sendCoopState(c);
+    this.lastBroadcastCoopRev = this.coopRev;
   }
 
   // Leader seeds the initial project blob (host upload).
@@ -376,7 +439,12 @@ export class Session {
         coopChanged = true;
       }
     }
-    if (coopChanged) this.broadcastCoopState();
+    if (coopChanged) {
+      this.broadcastCoopState(true);
+    } else if (this.coopRev !== this.lastBroadcastCoopRev && now - this.lastOpHistoryBroadcast >= 2500) {
+      this.lastOpHistoryBroadcast = now;
+      this.broadcastCoopState(false);
+    }
   }
 
   // Refresh a lock's timestamp while its owner keeps editing (op heartbeat).
@@ -390,8 +458,8 @@ export class Session {
     if (!client) return;
     this.leaveMarks.set(client.user.id, {
       ops: this.totalEditOps,
-      chat: this.chat.length,
-      history: this.history.length,
+      chat: this.chatSeq,
+      history: this.historySeq,
       at: Date.now(),
     });
     this.clients.delete(client);
@@ -456,8 +524,8 @@ export class Session {
     if (!mark) return "";
     this.leaveMarks.delete(userId);
     const dOps = Math.max(0, this.totalEditOps - mark.ops);
-    const dChat = Math.max(0, this.chat.length - mark.chat);
-    const dHist = Math.max(0, this.history.length - mark.history);
+    const dChat = Math.max(0, this.chatSeq - mark.chat);
+    const dHist = Math.max(0, this.historySeq - mark.history);
     if (dOps === 0 && dChat === 0 && dHist === 0) return "";
     return `Enquanto fora: +${dOps} edicoes, +${dChat} msgs no chat, +${dHist} eventos`;
   }
@@ -548,14 +616,18 @@ export class Session {
     });
   }
 
-  private broadcastCoopState(): void {
+  private broadcastCoopState(force = true): void {
+    if (force) this.markCoopDirty();
+    if (this.coopRev === this.lastBroadcastCoopRev) return;
+    this.lastBroadcastCoopRev = this.coopRev;
+    if (this.clients.size === 0) return;
     for (const c of this.clients) this.sendCoopState(c);
   }
 
   private buildMdExport(): string {
     const durMin = Math.max(1, Math.round((Date.now() - this.startedAt) / 60_000));
     const lines: string[] = [
-      `# flim Session History (Slot ${this.code})`,
+      `# flcoop Session History (Slot ${this.code})`,
       `- Duration: ~${durMin} min | Total edits: ${this.totalEditOps}`,
       `- Online now: ${this.peers().map((p) => p.name).join(", ") || "none"}`,
       "",
@@ -634,6 +706,7 @@ export class Session {
         const text = cleanText(data.text, 240);
         if (!text) return;
         const now = Date.now();
+        this.chatSeq += 1;
         this.chat.push({
           id: this.nextCoopId++,
           fromId: from.user.id,
@@ -810,6 +883,7 @@ export class Session {
           }
         }
         this.missingVsts.delete(target.user.id);
+        this.memberResumeTokens.delete(target.user.id);
         this.releaseClaimsOf(target.user.id);
         send(target.ws, { t: "error", code: "kicked", msg: `Voce foi removido da sessao por ${from.user.name}.` });
         target.ws.close(4004, "kicked");
@@ -853,6 +927,10 @@ export class Session {
         if (!key) return;
         const existing = this.claims.get(key);
         if (!existing) {
+          if (this.claims.size >= MAX_CLAIMS) {
+            const oldest = this.claims.keys().next().value;
+            if (oldest) this.claims.delete(oldest);
+          }
           this.claims.set(key, {
             key,
             label,
@@ -901,7 +979,7 @@ export class Session {
 
       case "export": {
         const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
-        const filename = `flim-historico-${this.code}-${ts}.md`;
+        const filename = `flcoop-historico-${this.code}-${ts}.md`;
         const content = this.buildMdExport();
         send(from.ws, { t: "coop_export", format: "md", filename, content });
         return;

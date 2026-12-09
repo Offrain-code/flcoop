@@ -72,6 +72,7 @@ static void flimcfg_set_secret(const wchar_t *key, const char *utf8) {
     in.pbData = (BYTE *)utf8; in.cbData = (DWORD)strlen(utf8);
     if (!CryptProtectData(&in, L"flcoop", NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &out)) return;
     hex = (wchar_t *)malloc(((size_t)out.cbData * 2 + 1) * sizeof(wchar_t));
+    if (!hex) { LocalFree(out.pbData); return; }
     for (i = 0; i < out.cbData; i++) swprintf_s(hex + i * 2, 3, L"%02x", out.pbData[i]);
     hex[out.cbData * 2] = 0;
     flimcfg_set(key, hex);
@@ -88,6 +89,7 @@ static void flimcfg_get_secret(const wchar_t *key, char *out, int cap) {
     n = wcslen(hex) / 2;
     if (!n) return;
     in.pbData = (BYTE *)malloc(n); in.cbData = (DWORD)n;
+    if (!in.pbData) return;
     for (i = 0; i < n; i++) { unsigned v = 0; swscanf_s(hex + i * 2, L"%2x", &v); in.pbData[i] = (BYTE)v; }
     if (CryptUnprotectData(&in, NULL, NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &plain)) {
         if ((int)plain.cbData < cap) { memcpy(out, plain.pbData, plain.cbData); out[plain.cbData] = 0; }

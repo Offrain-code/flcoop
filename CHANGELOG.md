@@ -1,5 +1,27 @@
 # Changelog
 
+## v26.12.09
+
+### Estabilidade & Servidor (`server/src/`)
+- **Blobs resilientes (`blobs.ts`):** tratamento de erro no `ReadStream` de `GET /blob/:hex` (evitando crash do servidor), limpeza automática de `.tmp` órfãos em uploads abortados e contabilidade/eviction assíncronos sem travar o Event Loop.
+- **Autenticação e convites (`server.ts`, `session.ts`):** validação de senha com `crypto.scrypt` assíncrono, convites one-time consumidos apenas após admissão confirmada, recusa explícita (`bad_resume`) se o host tentar voltar na janela de graça sem `resumeToken` válido e emissão de token `resume` também para membros (reconexão sem reusar convite consumido).
+- **Catch-Up, claims e broadcast (`session.ts`):** contadores monotônicos `chatSeq`/`historySeq` mantendo o Catch-Up preciso após o cap de 100/80 itens, teto de 64 claims ativos e dirty-flag em `broadcastCoopState()` evitando broadcasts periódicos vazios.
+- **Novos testes de regressão (`blobs_test.js`, `reconnect_test.js`):** cobertura automatizada para blobs concorrentes/abortados, convites, reconexão, Catch-Up e limites de claims.
+
+### Cliente Nativo & Engine (`client/`)
+- **Segurança de memória e WebSocket (`flim_engine.c`, `flim_config.h`):** teto de `64 MB` no buffer WebSocket com encolhimento automático após frames grandes e checagem de `NULL` nas alocações críticas.
+- **Sincronização e corrida (`flim_engine.c`):** serialização de `handle_msg()` via `g_handleMsgLock` com replay FIFO dos ops retidos na `inThread`, recuperação segura de `do_projload()` em falha, eliminação do TOCTOU em `add_slot()`, proteção de `g_peersJson` com `g_netTextLock` e envio síncrono de `bye` ao desconectar.
+- **Launcher & Local Host (`flim.c`, `flim_local_host.h`):** validação completa da injeção da DLL (`WAIT_OBJECT_0` + `GetExitCodeThread`), reutilização correta do `cloudflared.exe` em `%APPDATA%\flcoop\` e ambiente isolado (`CREATE_UNICODE_ENVIRONMENT`) para o servidor filho sem alterar o processo do `FL64.exe`.
+- **Otimizações e higiene (`flim_engine.c`):** cálculo de glow em `notes_merge_remote()` reduzido para `O(na + nb)`, fechamento de handles de threads e `DLL_PROCESS_DETACH` seguro contra deadlock; caminhos residuais atualizados para `flcoop`.
+
+### HUD DX11 / Dear ImGui (`flim_imgui.cpp`)
+- **Performance e robustez:** cache por geração para `OvState` e `peersJson`, recuperação automática de `DXGI_ERROR_DEVICE_REMOVED`/`RESET`, suporte completo a emojis UTF-16 (surrogate pairs) e exportação para `%APPDATA%\flcoop\exports\`.
+- **Melhorias nas 5 abas:** confirmação inline em 2 passos para passar host/remover (`STATUS`), bloqueio de envio offline com feedback claro (`CHAT`), enquetes dinâmicas de 2 a 4 opções com encerramento restrito a host/criador (`VOTACAO`), toast de exportação (`HISTORICO`) e validação de nome/atalhos duplicados + restaurar padrões (`CONFIG`).
+
+### Distribuição & Auto-Updater (`flim_updater.h`, `.github/workflows/release.yml`)
+- **Release única em `.zip`:** workflow publica apenas `flcoop-windows-x64.zip` (com `SHA256SUMS.txt` embutido) e aceita tags de 3 ou 4 partes.
+- **Auto-updater atualizado:** baixa e extrai `flcoop-windows-x64.zip`, valida SHA-256 e cabeçalho PE de todos os binários e aplica swap atômico com rollback em falha.
+
 ## v26.12.08.4
 
 ### Distribuição

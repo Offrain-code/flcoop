@@ -24,7 +24,7 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}".TrimStart('v', '.')
           $parts = $tag.Split('.')
-          if ($parts.Length -eq 3) {
+          if ($parts.Length -ge 3 -and $parts.Length -le 4) {
             @"
           #define FLIM_VER_Y $($parts[0])
           #define FLIM_VER_M $($parts[1])
@@ -61,16 +61,20 @@ jobs:
           npx postject ..\client\out\flcoop-server.exe NODE_SEA_BLOB dist/sea-prep.blob --sentinel-fuse NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2
           Pop-Location
 
-      - name: Package flcoop-windows-x64.zip
-        shell: pwsh
-        run: |
-          Compress-Archive -Path client/out/flcoop.exe, client/out/flcoop_engine.dll, client/out/flcoop-server.exe -DestinationPath client/out/flcoop-windows-x64.zip -Force
-
       - name: Generate SHA256SUMS.txt
         shell: pwsh
         run: |
-          $h = (Get-FileHash -Algorithm SHA256 "client/out/flcoop-windows-x64.zip").Hash.ToLower()
-          "$h  flcoop-windows-x64.zip" | Set-Content -Encoding ASCII client/out/SHA256SUMS.txt
+          $files = @("flcoop.exe", "flcoop_engine.dll", "flcoop-server.exe")
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Algorithm SHA256 "client/out/$f").Hash.ToLower()
+            "$h  $f"
+          }
+          $lines | Set-Content -Encoding ASCII client/out/SHA256SUMS.txt
+
+      - name: Package flcoop-windows-x64.zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path client/out/flcoop.exe, client/out/flcoop_engine.dll, client/out/flcoop-server.exe, client/out/SHA256SUMS.txt -DestinationPath client/out/flcoop-windows-x64.zip -Force
 
       - name: Extract changelog section
         if: startsWith(github.ref, 'refs/tags/v')

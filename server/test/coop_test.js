@@ -109,7 +109,7 @@ function client(name, color) {
   h.msgs.length = 0;
   h.send({ t: "coop", action: "export", data: { format: "md" } });
   const mdExp = await h.waitLast((x) => x.t === "coop_export" && x.format === "md");
-  ok(mdExp && mdExp.content.includes("# flim Session History") && mdExp.content.includes("salve, sobe o 808 no drop"),
+  ok(mdExp && mdExp.content.includes("# flcoop Session History") && mdExp.content.includes("salve, sobe o 808 no drop"),
      "Markdown export includes History and Chat");
 
   // 7. Phase 3 Step 3: Visual Ping + Ephemeral Cursor Chat (coop_fx)

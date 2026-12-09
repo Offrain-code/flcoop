@@ -27,6 +27,18 @@ const HEX = /^[0-9a-f]{64}$/;
 fs.rmSync(ROOT, { recursive: true, force: true });
 fs.mkdirSync(ROOT, { recursive: true });
 
+// In-memory byte accounting to avoid synchronous directory scans on the Event Loop.
+let totalStoreBytes = 0;
+const dirBytes = new Map<string, number>();
+
+function addDirBytes(dir: string, delta: number): void {
+  const prev = dirBytes.get(dir) ?? 0;
+  const next = Math.max(0, prev + delta);
+  if (next === 0) dirBytes.delete(dir);
+  else dirBytes.set(dir, next);
+  totalStoreBytes = Math.max(0, totalStoreBytes + (next - prev));
+}
+
 // The session's folder. Named by a hash of its key, so it can't be guessed from anything sent.
 export function blobDir(blobKey: string): string {
   return path.join(ROOT, crypto.createHash("sha256").update(blobKey).digest("hex").slice(0, 32));
@@ -34,51 +46,47 @@ export function blobDir(blobKey: string): string {
 
 // Session ended: its files go with it.
 export function dropBlobs(blobKey: string): void {
-  fs.rm(blobDir(blobKey), { recursive: true, force: true }, () => {});
-}
-
-function dirSize(dir: string): number {
-  let total = 0;
-  try {
-    for (const name of fs.readdirSync(dir)) {
-      try {
-        total += fs.statSync(path.join(dir, name)).size;
-      } catch {
-        /* raced with a delete */
-      }
-    }
-  } catch {
-    /* no folder yet */
+  const dir = blobDir(blobKey);
+  const prev = dirBytes.get(dir) ?? 0;
+  if (prev > 0) {
+    dirBytes.delete(dir);
+    totalStoreBytes = Math.max(0, totalStoreBytes - prev);
   }
-  return total;
-}
-
-function storeSize(): number {
-  let total = 0;
-  for (const d of fs.readdirSync(ROOT)) total += dirSize(path.join(ROOT, d));
-  return total;
+  fs.rm(dir, { recursive: true, force: true }, () => {});
 }
 
 // Keep one session's folder under SESSION_MAX: drop its least recently used files.
-function evict(DIR: string): void {
-  let entries: { p: string; size: number; t: number }[] = [];
-  for (const name of fs.readdirSync(DIR)) {
+async function evict(DIR: string): Promise<void> {
+  if ((dirBytes.get(DIR) ?? 0) <= SESSION_MAX) return;
+  let names: string[];
+  try {
+    names = await fs.promises.readdir(DIR);
+  } catch {
+    return;
+  }
+  const entries: { p: string; size: number; t: number }[] = [];
+  for (const name of names) {
     if (!HEX.test(name)) continue;
     try {
-      const st = fs.statSync(path.join(DIR, name));
-      entries.push({ p: path.join(DIR, name), size: st.size, t: st.atimeMs });
+      const p = path.join(DIR, name);
+      const st = await fs.promises.stat(p);
+      entries.push({ p, size: st.size, t: st.atimeMs });
     } catch {
       /* raced with a delete */
     }
   }
   let total = entries.reduce((a, e) => a + e.size, 0);
+  // Reconcile tracked dir size with disk reality
+  const tracked = dirBytes.get(DIR) ?? 0;
+  if (total !== tracked) addDirBytes(DIR, total - tracked);
   if (total <= SESSION_MAX) return;
-  entries = entries.sort((a, b) => a.t - b.t);
+  entries.sort((a, b) => a.t - b.t);
   for (const e of entries) {
     if (total <= SESSION_MAX) break;
     try {
-      fs.unlinkSync(e.p);
+      await fs.promises.unlink(e.p);
       total -= e.size;
+      addDirBytes(DIR, -e.size);
       console.log(`[blob] evicted ${path.basename(e.p).slice(0, 12)} (${e.size} B)`);
     } catch {
       /* ignore */
@@ -123,9 +131,9 @@ export function handleBlob(
   }
   const DIR = blobDir(key);
   const file = (hex: string) => path.join(DIR, hex);
-  const exists = (hex: string): fs.Stats | null => {
+  const existsAsync = async (hex: string): Promise<fs.Stats | null> => {
     try {
-      return fs.statSync(file(hex));
+      return await fs.promises.stat(file(hex));
     } catch {
       return null;
     }
@@ -137,47 +145,73 @@ export function handleBlob(
       res.end();
       return true;
     }
-    readBody(req, 1024 * 1024).then((body) => {
+    readBody(req, 1024 * 1024).then(async (body) => {
       if (body === null) {
         res.writeHead(413);
         res.end();
         return;
       }
-      const missing = body
-        .split(/\s+/)
-        .filter((h) => HEX.test(h) && !exists(h));
-      res.writeHead(200, { "content-type": "text/plain" });
-      res.end(missing.join("\n"));
+      const candidates = body.split(/\s+/).filter((h) => HEX.test(h));
+      const missing: string[] = [];
+      for (const h of candidates) {
+        if (!(await existsAsync(h))) missing.push(h);
+      }
+      if (!res.headersSent) {
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end(missing.join("\n"));
+      }
     });
     return true;
   }
 
   const hex = m![1];
   if (req.method === "HEAD" || req.method === "GET") {
-    const st = exists(hex);
-    if (!st) {
-      res.writeHead(404);
-      res.end();
-      return true;
-    }
-    if (req.method === "GET") {
+    existsAsync(hex).then((st) => {
+      if (res.writableEnded || res.destroyed) return;
+      if (!st) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      if (req.method === "HEAD") {
+        res.writeHead(200, { "content-type": "application/octet-stream", "content-length": st.size });
+        res.end();
+        return;
+      }
       const why = egressRefusal(ip); // data budget (egress.ts)
       if (why) {
         console.log(`[blob] download refused (${ip}): ${why}`);
         res.writeHead(429, { "content-type": "text/plain" });
         res.end(why);
-        return true;
+        return;
       }
-      addEgress(ip, st.size);
-    }
-    res.writeHead(200, { "content-type": "application/octet-stream", "content-length": st.size });
-    if (req.method === "HEAD") {
-      res.end();
-      return true;
-    }
-    const now = new Date();
-    fs.utimes(file(hex), now, st.mtime, () => {}); // LRU: recently fetched files stay
-    fs.createReadStream(file(hex)).pipe(res);
+      const rs = fs.createReadStream(file(hex));
+      rs.on("error", (err: NodeJS.ErrnoException) => {
+        if (!res.headersSent) {
+          res.writeHead(err.code === "ENOENT" ? 404 : 500);
+          res.end();
+        } else {
+          res.destroy();
+        }
+      });
+      res.on("close", () => {
+        if (!rs.destroyed) rs.destroy();
+      });
+      res.on("error", () => {
+        if (!rs.destroyed) rs.destroy();
+      });
+      rs.once("open", () => {
+        if (res.writableEnded || res.destroyed) {
+          rs.destroy();
+          return;
+        }
+        addEgress(ip, st.size);
+        res.writeHead(200, { "content-type": "application/octet-stream", "content-length": st.size });
+        const now = new Date();
+        fs.utimes(file(hex), now, st.mtime, () => {}); // LRU: recently fetched files stay
+        rs.pipe(res);
+      });
+    });
     return true;
   }
 
@@ -189,62 +223,84 @@ export function handleBlob(
       req.resume();
       return true;
     }
-    if (exists(hex)) {
-      res.writeHead(200);
-      res.end();
-      req.resume();
-      return true;
-    }
-    if (storeSize() + len > STORE_MAX) {
+    if (totalStoreBytes + len > STORE_MAX) {
       console.log(`[blob] store full: refused ${hex.slice(0, 12)} (${len} B)`);
       res.writeHead(507);
       res.end();
       req.resume();
       return true;
     }
-    fs.mkdirSync(DIR, { recursive: true });
-    const tmp = path.join(DIR, `.${hex}.${process.pid}.${Math.random().toString(36).slice(2)}`);
-    const out = fs.createWriteStream(tmp);
-    const hash = crypto.createHash("sha256");
-    let got = 0;
-    let failed = false;
-    const fail = (code: number) => {
-      if (failed) return;
-      failed = true;
-      out.destroy();
-      fs.unlink(tmp, () => {});
-      if (!res.headersSent) {
-        res.writeHead(code);
-        res.end();
-      }
-    };
-    req.on("data", (c: Buffer) => {
-      got += c.length;
-      if (got > len) return fail(400);
-      hash.update(c);
-    });
-    req.on("error", () => fail(400));
-    req.pipe(out);
-    out.on("error", () => fail(500));
-    out.on("finish", () => {
-      if (failed) return;
-      if (got !== len || hash.digest("hex") !== hex) {
-        console.log(`[blob] rejected ${hex.slice(0, 12)}: content does not match`);
-        return fail(400);
-      }
-      if (!sessionKeyOk(key)) return fail(410); // the session ended during the upload
-      fs.rename(tmp, file(hex), (err) => {
-        if (err) return fail(500);
-        console.log(`[blob] stored ${hex.slice(0, 12)} (${got} B)`);
-        res.writeHead(201);
-        res.end();
-        try {
-          evict(DIR);
-        } catch {
-          /* ignore */
+    // Pause request stream until async dir/exists checks finish so no data chunks are lost.
+    req.pause();
+    (async () => {
+      if (await existsAsync(hex)) {
+        if (!res.headersSent) {
+          res.writeHead(200);
+          res.end();
         }
+        req.resume();
+        return;
+      }
+      try {
+        await fs.promises.mkdir(DIR, { recursive: true });
+      } catch {
+        if (!res.headersSent) {
+          res.writeHead(500);
+          res.end();
+        }
+        req.resume();
+        return;
+      }
+      if (req.destroyed || res.destroyed) return;
+      const tmp = path.join(DIR, `.${hex}.${process.pid}.${Math.random().toString(36).slice(2)}`);
+      const out = fs.createWriteStream(tmp);
+      const hash = crypto.createHash("sha256");
+      let got = 0;
+      let failed = false;
+      let completed = false;
+      const fail = (code: number) => {
+        if (failed || completed) return;
+        failed = true;
+        out.destroy();
+        fs.unlink(tmp, () => {});
+        if (!res.headersSent && !res.destroyed) {
+          res.writeHead(code);
+          res.end();
+        }
+      };
+      req.on("aborted", () => fail(499));
+      res.on("close", () => {
+        if (!completed && !res.writableEnded) fail(499);
       });
-    });
+      req.on("data", (c: Buffer) => {
+        got += c.length;
+        if (got > len) return fail(400);
+        hash.update(c);
+      });
+      req.on("error", () => fail(400));
+      out.on("error", () => fail(500));
+      out.on("finish", () => {
+        if (failed) return;
+        if (got !== len || hash.digest("hex") !== hex) {
+          console.log(`[blob] rejected ${hex.slice(0, 12)}: content does not match`);
+          return fail(400);
+        }
+        if (!sessionKeyOk(key)) return fail(410); // the session ended during the upload
+        fs.rename(tmp, file(hex), (err) => {
+          if (err) return fail(500);
+          completed = true;
+          addDirBytes(DIR, got);
+          console.log(`[blob] stored ${hex.slice(0, 12)} (${got} B)`);
+          if (!res.headersSent && !res.destroyed) {
+            res.writeHead(201);
+            res.end();
+          }
+          evict(DIR).catch(() => {});
+        });
+      });
+      req.pipe(out);
+      req.resume();
+    })();
     return true;
   }
 

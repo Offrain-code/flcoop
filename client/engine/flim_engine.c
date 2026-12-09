@@ -557,15 +557,23 @@ static int add_slot(uint32_t id) {
     uint32_t v = read_value(id);
     if (v == REC_NONE) return 0;
     EnterCriticalSection(&g_slotLock);
-    if (g_nslot < MAX_SLOTS) {
-        Slot *s = &g_slots[g_nslot];
-        memset(s, 0, sizeof(*s));
-        s->id = id;
-        s->last = v;
+    {
         unsigned h = hash_id(id);
-        while (g_hash[h]) h = (h + 1) % HASH_SIZE;
-        g_hash[h] = g_nslot + 1;
-        InterlockedIncrement(&g_nslot);   // publish after the slot is filled
+        while (g_hash[h]) {
+            if (g_slots[g_hash[h] - 1].id == id) {
+                LeaveCriticalSection(&g_slotLock);
+                return 1;
+            }
+            h = (h + 1) % HASH_SIZE;
+        }
+        if (g_nslot < MAX_SLOTS) {
+            Slot *s = &g_slots[g_nslot];
+            memset(s, 0, sizeof(*s));
+            s->id = id;
+            s->last = v;
+            g_hash[h] = g_nslot + 1;
+            InterlockedIncrement(&g_nslot);   // publish after the slot is filled
+        }
     }
     LeaveCriticalSection(&g_slotLock);
     return 1;
@@ -3819,6 +3827,9 @@ static volatile DWORD g_projSince = 0;
 static volatile DWORD g_closingUntil = 0;      // FL is closing: never broadcast what teardown does
 static volatile DWORD g_lastHookTick = 0;
 static CRITICAL_SECTION g_heldLock;            // member: ops that arrived during a project load
+static CRITICAL_SECTION g_handleMsgLock;       // serializes handle_msg across netThread / inThread
+static volatile LONG g_pendingStateReq = 0;    // leader: deferred state.req received while g_projBusy
+static void replay_held_and_end(void);
 static char **g_held = NULL;
 static int    g_nheld = 0, g_capheld = 0;
 
@@ -3905,16 +3916,29 @@ static const wchar_t *base_name(const wchar_t *p) {
     if (c && (!b || c > b)) b = c;
     return b ? b + 1 : p;
 }
-// "<stem>_flim.flp" or "<stem>_flim_MMDD_hhmm.flp": already a session copy, work on it directly.
+// "<stem>_flim.flp", "<stem>_flcoop.flp", "<stem>_flim_MMDD_hhmm.flp" or "<stem>_flcoop_MMDD_hhmm.flp":
+// already a session copy, work on it directly.
 static int is_flim_name(const wchar_t *p) {
     size_t n = wcslen(p);
     int i;
-    if (ends_with_ci(p, L"_flim.flp")) return 1;
-    if (n < 19 || _wcsicmp(p + n - 4, L".flp") != 0) return 0;
-    const wchar_t *t = p + n - 19;                     // "_flim_MMDD_hhmm.flp"
-    if (_wcsnicmp(t, L"_flim_", 6) != 0 || t[10] != L'_') return 0;
-    for (i = 6; i < 15; i++) if (i != 10 && !iswdigit(t[i])) return 0;
-    return 1;
+    if (ends_with_ci(p, L"_flim.flp") || ends_with_ci(p, L"_flcoop.flp")) return 1;
+    if (n >= 19 && _wcsicmp(p + n - 4, L".flp") == 0) {
+        const wchar_t *t = p + n - 19;                 // "_flim_MMDD_hhmm.flp"
+        if (_wcsnicmp(t, L"_flim_", 6) == 0 && t[10] == L'_') {
+            int ok = 1;
+            for (i = 6; i < 15; i++) if (i != 10 && !iswdigit(t[i])) { ok = 0; break; }
+            if (ok) return 1;
+        }
+    }
+    if (n >= 21 && _wcsicmp(p + n - 4, L".flp") == 0) {
+        const wchar_t *t = p + n - 21;                 // "_flcoop_MMDD_hhmm.flp"
+        if (_wcsnicmp(t, L"_flcoop_", 8) == 0 && t[12] == L'_') {
+            int ok = 1;
+            for (i = 8; i < 17; i++) if (i != 12 && !iswdigit(t[i])) { ok = 0; break; }
+            if (ok) return 1;
+        }
+    }
+    return 0;
 }
 // path with its extension replaced by "_flim_MMDD_hhmm.flp" (local time).
 static void flim_name(const wchar_t *path, wchar_t *out, int cap) {
@@ -3983,6 +4007,7 @@ static void send_project(const unsigned char *d, size_t n, const wchar_t *name) 
     esc[o] = 0;
     size_t cap = strlen(esc) + (n + 2) / 3 * 4 + 128;
     char *m = (char *)malloc(cap);
+    if (!m) { logmsg("PROJECT send_project out of memory (%zu bytes)", cap); return; }
     int len = sprintf_s(m, cap, "{\"t\":\"op\",\"op\":{\"kind\":\"project.load\",\"name\":\"%s\",\"data\":\"", esc);
     b64enc(d, (int)n, m + len);
     strcat_s(m, cap, "\"}}");
@@ -4035,18 +4060,6 @@ static void proj_end(void) {
     InterlockedExchange(&g_projBusy, 0);
 }
 
-static void replay_held(void) {
-    char **h;
-    int n, i;
-    EnterCriticalSection(&g_heldLock);
-    h = g_held; n = g_nheld;
-    g_held = NULL; g_nheld = g_capheld = 0;
-    LeaveCriticalSection(&g_heldLock);
-    if (n) logmsg("PROJECT replaying %d ops that arrived during the load", n);
-    for (i = 0; i < n; i++) { handle_msg(h[i]); free(h[i]); }
-    free(h);
-}
-
 static void do_projdone(void) {
     int remote = g_projRemote, same = 0;
     {
@@ -4064,14 +4077,17 @@ static void do_projdone(void) {
     if (same && !remote && !closing_now()) {
         logmsg("PROJECT unchanged after %lu ms (open cancelled?): nothing sent", GetTickCount() - g_projSince);
         proj_end();
+        if (g_isLeader && InterlockedExchange(&g_pendingStateReq, 0)) enqueue_unit(T_PROJSNAP, 0, 0, 0, 0, NULL);
         return;
     }
     if (closing_now()) { logmsg("PROJECT settled while FL is closing: nothing sent"); proj_end(); return; }
     logmsg("PROJECT settled after %lu ms (%d channels, %ld params)", GetTickCount() - g_projSince, g_nChKnown, g_nslot);
-    if (remote) { proj_end(); replay_held(); return; }
+    if (remote) { replay_held_and_end(); return; }
     proj_end();
-    if (g_isLeader) leader_project_loaded();
-    else {
+    if (g_isLeader) {
+        InterlockedExchange(&g_pendingStateReq, 0); // leader_project_loaded broadcasts project.load to everyone
+        leader_project_loaded();
+    } else {
         logmsg("PROJECT loaded locally on a member: re-syncing to the leader's project");
         ws_send("{\"t\":\"op\",\"op\":{\"kind\":\"state.req\"}}");
     }
@@ -4082,14 +4098,35 @@ static void do_projload(const QItem *it) {
     const wchar_t *path = (const wchar_t *)it->path;
     void *form = fl_form(), *proj = fl_project();
     char r = 0;
+    int busyBegun = 0, faulted = 0;
     DWORD t0 = GetTickCount();
-    if (!form || !proj) { logmsg("PROJECT load: FL objects not found"); return; }
+    if (!form || !proj) {
+        logmsg("PROJECT load: FL objects not found");
+        replay_held_and_end();
+        fl_hint("FLCoop: falha ao carregar projeto (FL indisponivel)");
+        return;
+    }
     wchar_t *w = dstr_keep(path);
     __try {
         ((formfn_t)(g_flBase + (BUSYBEGIN_VA - IMG_BASE)))(form);
+        busyBegun = 1;
         r = ((projload_t)(*(void ***)proj)[FLPROJ_LOAD_SLOT])(proj, w, 0);   // flags 0: no "save changes?" prompt
         ((formfn_t)(g_flBase + (BUSYEND_VA - IMG_BASE)))(form);
-    } __except (EXCEPTION_EXECUTE_HANDLER) { logmsg("PROJECT load faulted"); }
+        busyBegun = 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        faulted = 1;
+        logmsg("PROJECT load faulted");
+    }
+    if (busyBegun) {
+        __try { ((formfn_t)(g_flBase + (BUSYEND_VA - IMG_BASE)))(form); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { logmsg("PROJECT BUSYEND faulted"); }
+    }
+    if (faulted || !r) {
+        logmsg("PROJECT load failed (fault=%d ret=%d) for %S: recovering sync state", faulted, r, path);
+        replay_held_and_end();
+        fl_hint("FLCoop: erro ao abrir projeto recebido do host");
+        return;
+    }
     if (it->mode) set_project_file(path);                     // named: Ctrl+S saves the member's own copy
     logmsg("PROJECT opened %S ret=%d in %lu ms", path, r, GetTickCount() - t0);
 }
@@ -4140,7 +4177,7 @@ static void on_project_load(const char *m) {
             net_disconnect();
             net_status(NET_ERR, "Host has another FL build (%s)", theirs);
             net_alert("Everyone in a session needs the same FL Studio build.\n\n"
-                      "The host has %s, you have %s, so flim left the session. Use the same FL build, "
+                      "The host has %s, you have %s, so flcoop left the session. Use the same FL build, "
                       "or have someone with your build host.", theirs, mine);
             return;
         }
@@ -4150,7 +4187,7 @@ static void on_project_load(const char *m) {
     if (name[0]) {
         DWORD k = GetEnvironmentVariableW(L"USERPROFILE", dir, MAX_PATH);
         if (!k || k >= MAX_PATH) wcscpy_s(dir, MAX_PATH, L"C:");
-        wcscat_s(dir, MAX_PATH, L"\\Documents\\flim");
+        wcscat_s(dir, MAX_PATH, L"\\Documents\\flcoop");
         SHCreateDirectoryExW(NULL, dir, NULL);
         swprintf_s(path, MAX_PATH * 2, L"%s\\%s", dir, name);
         backup_existing(path);
@@ -4176,10 +4213,23 @@ static void on_project_load(const char *m) {
 
 // Member (recv thread): keep ops for after the load. Returns 1 if held.
 static int hold_if_loading(const char *m) {
-    if (!g_projBusy || g_isLeader || !strstr(m, "\"t\":\"op\"")) return 0;
+    if (g_isLeader || !strstr(m, "\"t\":\"op\"")) return 0;
     EnterCriticalSection(&g_heldLock);
-    if (g_nheld == g_capheld) { g_capheld = g_capheld ? g_capheld * 2 : 64; g_held = (char **)realloc(g_held, sizeof(char *) * g_capheld); }
-    g_held[g_nheld++] = _strdup(m);
+    if (!g_projBusy) { LeaveCriticalSection(&g_heldLock); return 0; }
+    if (g_nheld == g_capheld) {
+        int newCap = g_capheld ? g_capheld * 2 : 64;
+        char **nh = (char **)realloc(g_held, sizeof(char *) * (size_t)newCap);
+        if (!nh) {
+            logmsg("PROJECT hold_if_loading out of memory (%d ops)", newCap);
+            LeaveCriticalSection(&g_heldLock);
+            return 1;
+        }
+        g_held = nh;
+        g_capheld = newCap;
+    }
+    char *dup = _strdup(m);
+    if (dup) g_held[g_nheld++] = dup;
+    else logmsg("PROJECT hold_if_loading _strdup failed");
     LeaveCriticalSection(&g_heldLock);
     return 1;
 }
@@ -4428,6 +4478,11 @@ static int    g_clipLastArr = -1;
 static void ustate_set(UState *s, const unsigned char *d, unsigned n, size_t rec) {
     free(s->d);
     s->d = n ? (unsigned char *)malloc((size_t)n * rec) : NULL;
+    if (n && !s->d) {
+        logmsg("ustate_set out of memory (%u * %zu)", n, rec);
+        s->n = 0; s->known = 0;
+        return;
+    }
     if (n) memcpy(s->d, d, (size_t)n * rec);
     s->n = n; s->known = 1;
 }
@@ -4446,9 +4501,11 @@ static void peer_name(const char *id, char *out, int cap) {
     char pat[96];
     const char *p, *q;
     sprintf_s(pat, sizeof(pat), "\"id\":\"%s\",\"name\":\"", id);
+    EnterCriticalSection(&g_netTextLock);
     p = strstr(g_peersJson, pat);
     if (p && (p += strlen(pat), q = strchr(p, '"')) && q - p < cap) { memcpy(out, p, q - p); out[q - p] = 0; }
     else strcpy_s(out, cap, "another user");
+    LeaveCriticalSection(&g_netTextLock);
 }
 
 // FL's hint bar (top left). Main thread. The string is kept: FL may hold on to it.
@@ -4894,12 +4951,14 @@ static void on_focus(const char *m) {
         where[o++] = *w;
     }
     where[o] = 0;
+    char peersCopy[4096] = "";
     EnterCriticalSection(&g_netTextLock);
     for (i = 0; i < g_nfocus && strcmp(g_focus[i].id, id) != 0; i++) {}
     if (i == g_nfocus && g_nfocus < FOCUS_MAX) strcpy_s(g_focus[g_nfocus++].id, sizeof(g_focus[0].id), id);
     if (i < g_nfocus) strcpy_s(g_focus[i].where, sizeof(g_focus[0].where), where);
+    if (g_peersJson[0]) strncpy_s(peersCopy, sizeof(peersCopy), g_peersJson, _TRUNCATE);
     LeaveCriticalSection(&g_netTextLock);
-    if (g_peersJson[0]) net_show_connected(g_peersJson);
+    if (peersCopy[0]) net_show_connected(peersCopy);
 }
 
 // "Alex: Piano roll - Kick<sep>Bo: Mixer" for the people in the session now (any thread).
@@ -5079,21 +5138,28 @@ static void on_cursor(const char *m) {
 static COLORREF cursor_color(const char *id) {
     static const COLORREF pal[] = { RGB(0xff, 0x8a, 0x3d), RGB(0x3d, 0xc8, 0xff), RGB(0xb4, 0x6c, 0xff), RGB(0x5c, 0xe0, 0x7a),
                                     RGB(0xff, 0x5c, 0x8a), RGB(0xff, 0xd2, 0x3d), RGB(0x3d, 0xff, 0xd8), RGB(0xff, 0x6c, 0xff) };
-    if (id && id[0] && g_peersJson[0]) {
+    if (id && id[0]) {
         char pat[96];
+        COLORREF found = 0;
+        int hasFound = 0;
         sprintf_s(pat, sizeof(pat), "\"id\":\"%s\"", id);
-        const char *p = strstr(g_peersJson, pat);
-        if (p) {
-            const char *end = strchr(p, '}');
-            const char *cp = strstr(p, "\"color\":\"#");
-            if (cp && (!end || cp < end)) {
-                char hx[7];
-                memcpy(hx, cp + 10, 6); hx[6] = 0;
-                char *ep = NULL;
-                unsigned long rgb = strtoul(hx, &ep, 16);
-                if (ep && *ep == 0) return RGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF);
+        EnterCriticalSection(&g_netTextLock);
+        if (g_peersJson[0]) {
+            const char *p = strstr(g_peersJson, pat);
+            if (p) {
+                const char *end = strchr(p, '}');
+                const char *cp = strstr(p, "\"color\":\"#");
+                if (cp && (!end || cp < end)) {
+                    char hx[7];
+                    memcpy(hx, cp + 10, 6); hx[6] = 0;
+                    char *ep = NULL;
+                    unsigned long rgb = strtoul(hx, &ep, 16);
+                    if (ep && *ep == 0) { found = RGB((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF); hasFound = 1; }
+                }
             }
         }
+        LeaveCriticalSection(&g_netTextLock);
+        if (hasFound) return found;
     }
     uint64_t h = fnv_add(1469598103934665603ull, id, strlen(id));
     return pal[h % (sizeof(pal) / sizeof(pal[0]))];
@@ -6654,6 +6720,7 @@ static FncState *fnc_state(int p) {
 static void notes_merge_send(const char *kind, int p, const unsigned char *wire, unsigned bytes) {
     size_t cap = 96 + ((size_t)bytes + 2) / 3 * 4;
     char *m = (char *)malloc(cap);
+    if (!m) { logmsg("NOTES merge_send out of memory (%zu bytes)", cap); return; }
     int o = sprintf_s(m, cap, "{\"t\":\"op\",\"op\":{\"kind\":\"%s\",\"pat\":%d,\"data\":\"", kind, p);
     b64enc(wire, (int)bytes, m + o);
     strcat_s(m, cap, "\"}}");
@@ -6723,6 +6790,13 @@ static void notes_merge_remote(int p, const unsigned char *wire, unsigned bytes,
     if (full) {
         FncState mine = g_fnc[p];                   // keep ours to merge our own edits back in
         FncEntry *copy = cnt ? (FncEntry *)malloc((size_t)cnt * sizeof(FncEntry)) : NULL;
+        if (cnt && !copy) {
+            LeaveCriticalSection(&g_fncLock);
+            free(before);
+            logmsg("NOTES merge_remote out of memory (%u entries)", cnt);
+            notes_merge_repair(p, "out of memory");
+            return;
+        }
         if (cnt) memcpy(copy, in, (size_t)cnt * sizeof(FncEntry));
         memset(&g_fnc[p], 0, sizeof(FncState));
         memcpy(g_fnc[p].scope, scope, 16); g_fnc[p].entries = copy; g_fnc[p].count = cnt; g_fnc[p].known = 1;
@@ -6734,14 +6808,13 @@ static void notes_merge_remote(int p, const unsigned char *wire, unsigned bytes,
     LeaveCriticalSection(&g_fncLock);
     if (!ok || na == UINT32_MAX) { free(before); free(after); notes_merge_repair(p, "merge failed"); return; }
     notes_apply(p, after, na);
-    for (i = 0; i < na; i++) {                      // what they added glows
+    if (before && nb > 1) qsort(before, nb, NOTE_SIZE, fnc_notecmp);
+    for (i = 0, j = 0; i < na; i++) {               // what they added glows (O(na + nb) two-pointer)
         const unsigned char *r = after + (size_t)i * NOTE_SIZE;
-        int seen = 0;
-        for (j = 0; j < nb && !seen; j++) seen = memcmp(before + (size_t)j * NOTE_SIZE, r, NOTE_SIZE) == 0;
-        if (!seen) {
-            int pos = *(const int32_t *)r, len = *(const int32_t *)(r + 8);
-            glow_add(0, p, pos, pos + (len > 0 ? len : 96), *(const uint16_t *)(r + 12), g_lastFrom);
-        }
+        while (j < nb && memcmp(before + (size_t)j * NOTE_SIZE, r, NOTE_SIZE) < 0) j++;
+        if (j < nb && memcmp(before + (size_t)j * NOTE_SIZE, r, NOTE_SIZE) == 0) { j++; continue; }
+        int pos = *(const int32_t *)r, len = *(const int32_t *)(r + 8);
+        glow_add(0, p, pos, pos + (len > 0 ? len : 96), *(const uint16_t *)(r + 12), g_lastFrom);
     }
     logmsg("NOTES merge: applied %s for pattern %d (%u notes now)", full ? "the host's full state" : "a change", p, na);
     free(before); free(after);
@@ -7176,6 +7249,7 @@ static int jget_paramkey(const char *s, uint32_t *id) {
 static void send_full_state(void) {
     int i, n = 0, cap = 64 + g_nslot * 24;
     char *buf = (char *)malloc(cap);
+    if (!buf) { logmsg("STATE send_full_state out of memory (%d bytes)", cap); return; }
     int o = sprintf_s(buf, cap, "{\"t\":\"op\",\"op\":{\"kind\":\"state.full\",\"vals\":[");
     for (i = 0; i < g_nslot; i++) {
         uint32_t v = g_slots[i].last;
@@ -7261,6 +7335,7 @@ static int b64val(char c) {
 // Decode base64 [s, s+n) into a new temp .fst; returns its path (malloc'd) or NULL.
 static char *b64_to_tmpfile(const char *s, size_t n) {
     unsigned char *out = (unsigned char *)malloc(n / 4 * 3 + 3);
+    if (!out) { logmsg("b64_to_tmpfile out of memory (%zu bytes)", n); return NULL; }
     size_t o = 0, i;
     int acc = 0, bits = 0;
     for (i = 0; i < n; i++) {
@@ -7271,6 +7346,7 @@ static char *b64_to_tmpfile(const char *s, size_t n) {
     }
     samples_rewrite(&out, &o);
     char *path = tmp_path("in");
+    if (!path) { free(out); return NULL; }
     FILE *f = NULL;
     if (fopen_s(&f, path, "wb") != 0 || !f) { free(out); free(path); return NULL; }
     fwrite(out, 1, o, f); fclose(f); free(out);
@@ -7344,9 +7420,10 @@ static const struct { const char *code, *status, *alert; } k_netErrors[] = {
     { "data_limit", "Daily data limit reached",
       "The server's daily data limit is used up (for everyone, or for your connection). "
       "It resets at midnight UTC.\n\nTry again tomorrow." },
-    { "too_many_connections", "Too many connections", "Too many flim connections from your network right now." },
+    { "too_many_connections", "Too many connections", "Too many flcoop connections from your network right now." },
     { "bad_request", "Bad session password", "The session password must be 1 to 128 characters." },
     { "bad_invite", "Convite invalido ou expirado", "Esse convite curto ja foi usado, expirou ou nao existe." },
+    { "bad_resume", "Falha ao retomar host", "Token de retomada do host invalido ou ausente." },
     { "kicked", "Removido da sessao", "Voce foi removido da sessao pelo host." },
     { "idle", "Session closed: 5 minutes idle",
       "The session was closed after 5 minutes without activity.\n\nHost again to start a new one." },
@@ -7394,7 +7471,7 @@ static void hosted_ready(void) {
     if (g_netBar) PostMessageW(g_netBar, WM_FLIM_HOSTED, 0, 0);
 }
 
-static void handle_msg(const char *m) {
+static void handle_msg_inner(const char *m) {
     uint32_t id, v;
     int unit, a, b;
     char *path;
@@ -7416,8 +7493,11 @@ static void handle_msg(const char *m) {
     }
     if (hold_if_loading(m)) return;
     if (strstr(m, "\"t\":\"op\"") && strstr(m, "\"kind\":\"state.req\"")) {
-        // join / member re-sync: send the project (mid-load, the load's own broadcast covers it)
-        if (g_isLeader && !g_projBusy) enqueue_unit(T_PROJSNAP, 0, 0, 0, 0, NULL);
+        // join / member re-sync: send the project (if leader is busy loading, defer until proj_done)
+        if (g_isLeader) {
+            if (g_projBusy) InterlockedExchange(&g_pendingStateReq, 1);
+            else enqueue_unit(T_PROJSNAP, 0, 0, 0, 0, NULL);
+        }
     } else if (strstr(m, "\"t\":\"op\"") && strstr(m, "\"kind\":\"plug.full\"")) {
         if (!g_isLeader) apply_plug_full(m);
     } else if (strstr(m, "\"t\":\"op\"") && strstr(m, "\"kind\":\"plug.state\"")) {
@@ -7469,15 +7549,21 @@ static void handle_msg(const char *m) {
             QItem q; memset(&q, 0, sizeof(q));
             q.type = T_ORDER;
             q.order = (int *)malloc(sizeof(int) * (size_t)(n + 1));
-            q.order[0] = n;
-            f += 8;
-            for (a = 0; a < n; a++) { q.order[a + 1] = (int)strtol(f, (char **)&f, 10); if (*f == ',') f++; }
-            enqueue(&q);
+            if (q.order) {
+                q.order[0] = n;
+                f += 8;
+                for (a = 0; a < n; a++) { q.order[a + 1] = (int)strtol(f, (char **)&f, 10); if (*f == ',') f++; }
+                enqueue(&q);
+            } else {
+                logmsg("chan.order out of memory (%d channels)", n);
+            }
         }
     } else if (strstr(m, "\"t\":\"op\"") && strstr(m, "\"kind\":\"state.full\"")) {
         if (!g_isLeader) apply_full_state(m);
     } else if (strstr(m, "\"t\":\"welcome\"")) {
+        EnterCriticalSection(&g_netTextLock);
         strncpy_s(g_peersJson, sizeof(g_peersJson), m, _TRUNCATE);
+        LeaveCriticalSection(&g_netTextLock);
         logmsg("server: %.300s", m);
         // our own role is the first "role" field; later ones belong to the peers list
         const char *r = strstr(m, "\"role\":\"");
@@ -7487,10 +7573,12 @@ static void handle_msg(const char *m) {
         logmsg("NOTES this session %s simultaneous note edits", g_notesMerge ? "merges" : "locks per pattern + channel for");
         {   // our slot, and the session's key for the sample store
             const char *q = strstr(m, "\"session\":\""), *b = strstr(m, "\"blob\":\"");
+            EnterCriticalSection(&g_netTextLock);
             if (q && isdigit((unsigned char)q[11]) && isdigit((unsigned char)q[12]) && q[13] == '"') {
                 g_session[0] = q[11]; g_session[1] = q[12]; g_session[2] = 0;
             }
             sprintf_s(g_netShown, sizeof(g_netShown), "%s/%s", g_netRoot, g_session);
+            LeaveCriticalSection(&g_netTextLock);
             if (b) samples_key(b + 8);
             const char *rt = strstr(m, "\"resume\":\"");
             if (rt) {
@@ -7506,7 +7594,7 @@ static void handle_msg(const char *m) {
                     while (vp[vi] && vp[vi] != '"' && vi < (int)sizeof(hv) - 1) { hv[vi] = vp[vi]; vi++; }
                     hv[vi] = 0;
                 }
-                net_info("Aviso de versao (S12): o host usa flim v%s e voce esta na v%s. Atualize o flim para evitar incompatibilidades.", hv, FLIM_VERSION);
+                net_info("Aviso de versao (S12): o host usa flcoop v%s e voce esta na v%s. Atualize o flcoop para evitar incompatibilidades.", hv, FLIM_VERSION);
             }
         }
         {   // time limit: counted down in the bar; members get the note now, the host in the hosted dialog
@@ -7540,11 +7628,14 @@ static void handle_msg(const char *m) {
         Slot *s = slot_by_id(id);
         if (s) s->lockedByPeer = 0;
     } else if (strstr(m, "\"t\":\"presence\"")) {
+        EnterCriticalSection(&g_netTextLock);
         strncpy_s(g_peersJson, sizeof(g_peersJson), m, _TRUNCATE);
+        LeaveCriticalSection(&g_netTextLock);
         InterlockedExchange(&g_focusResend, 1);           // a newcomer: tell them where we are
         logmsg("server: %.300s", m);
         net_show_connected(m);
     } else if (strstr(m, "\"t\":\"role_change\"")) {
+        char peersCopy[4096] = "";
         int newLeader = strstr(m, "\"role\":\"leader\"") != NULL;
         InterlockedExchange(&g_isLeader, newLeader ? 1 : 0);
         if (newLeader) {
@@ -7559,7 +7650,10 @@ static void handle_msg(const char *m) {
             g_resumeToken[0] = 0;
             fl_hint("Host transferido para outro participante.");
         }
-        net_show_connected(g_peersJson);
+        EnterCriticalSection(&g_netTextLock);
+        strncpy_s(peersCopy, sizeof(peersCopy), g_peersJson, _TRUNCATE);
+        LeaveCriticalSection(&g_netTextLock);
+        net_show_connected(peersCopy);
         if (g_netBar) PostMessageW(g_netBar, WM_FLIM_STATUS, 0, 0);
     } else if (strstr(m, "\"t\":\"coop_state\"")) {
         flim_imgui_on_coop_state(m);
@@ -7577,6 +7671,12 @@ static void handle_msg(const char *m) {
         strcpy_s(g_netErr, sizeof(g_netErr), "The host left: session ended");
         net_alert("The host left: the session ended.");
     }
+}
+
+static void handle_msg(const char *m) {
+    EnterCriticalSection(&g_handleMsgLock);
+    handle_msg_inner(m);
+    LeaveCriticalSection(&g_handleMsgLock);
 }
 
 // ---------------- samples ----------------
@@ -7665,7 +7765,13 @@ static void xfer_show(int force) {
     g_xferShown = now;
     net_status(NET_ON, "%s samples: %.1f / %.1f MB", g_xferWhat, g_xferDone / 1048576.0, g_xferTotal / 1048576.0);
 }
-static void xfer_end(void) { if (g_peersJson[0]) net_show_connected(g_peersJson); }
+static void xfer_end(void) {
+    char peersCopy[4096] = "";
+    EnterCriticalSection(&g_netTextLock);
+    strncpy_s(peersCopy, sizeof(peersCopy), g_peersJson, _TRUNCATE);
+    LeaveCriticalSection(&g_netTextLock);
+    if (peersCopy[0]) net_show_connected(peersCopy);
+}
 
 static int file_info(const wchar_t *p, uint64_t *size, FILETIME *mt) {
     WIN32_FILE_ATTRIBUTE_DATA a;
@@ -8653,7 +8759,10 @@ done:
 }
 
 static void out_push(char *msg, unsigned char *blob, size_t n) {   // caller holds g_outLock
-    OutItem *it = (OutItem *)calloc(1, sizeof(OutItem));
+    OutItem *it;
+    if (!msg) { free(blob); return; }
+    it = (OutItem *)calloc(1, sizeof(OutItem));
+    if (!it) { free(msg); free(blob); return; }
     it->msg = msg; it->blob = blob; it->blobn = n;
     if (g_outTail) g_outTail->next = it; else g_outHead = it;
     g_outTail = it;
@@ -8671,8 +8780,9 @@ static void ws_send(const char *msg) {
 // An op whose data (an .flp / .fst image) may reference samples. Takes ownership of msg.
 static void ws_send_samples(char *msg, const unsigned char *blob, size_t n) {
     unsigned char *copy;
-    if (!g_ws) { free(msg); return; }
+    if (!g_ws || !msg) { free(msg); return; }
     copy = (unsigned char *)malloc(n ? n : 1);
+    if (!copy) { logmsg("ws_send_samples out of memory (%zu bytes)", n); free(msg); return; }
     if (n) memcpy(copy, blob, n);
     EnterCriticalSection(&g_outLock);
     out_push(msg, copy, n);
@@ -8811,6 +8921,41 @@ static void samples_resolve(const char *m) {
     free(R);
 }
 
+// Drain held ops in strict FIFO order into inThread before clearing g_projBusy,
+// so handle_msg() never runs on FL's Main Thread or concurrently with netThread.
+static void replay_held_and_end(void) {
+    int n = 0, i;
+    EnterCriticalSection(&g_handleMsgLock);
+    EnterCriticalSection(&g_inLock);
+    EnterCriticalSection(&g_heldLock);
+    if (g_nheld > 0) {
+        InItem *head = NULL, *tail = NULL;
+        for (i = 0; i < g_nheld; i++) {
+            InItem *it = (InItem *)calloc(1, sizeof(InItem));
+            if (!it) { free(g_held[i]); continue; }
+            it->msg = g_held[i];
+            if (tail) tail->next = it; else head = it;
+            tail = it;
+            n++;
+        }
+        if (tail) {
+            tail->next = g_inHead;
+            g_inHead = head;
+            if (!g_inTail) g_inTail = tail;
+        }
+        free(g_held);
+        g_held = NULL; g_nheld = g_capheld = 0;
+    }
+    proj_end();
+    LeaveCriticalSection(&g_heldLock);
+    LeaveCriticalSection(&g_inLock);
+    LeaveCriticalSection(&g_handleMsgLock);
+    if (n) {
+        logmsg("PROJECT replaying %d ops that arrived during the load", n);
+        SetEvent(g_inEvt);
+    }
+}
+
 // Every inbound message comes through here (receive thread).
 static void inbox_msg(const char *m) {
     int queue;
@@ -8818,9 +8963,16 @@ static void inbox_msg(const char *m) {
     queue = g_inBusy || g_inHead || strstr(m, "\"samples\":[") != NULL;
     if (queue) {
         InItem *it = (InItem *)calloc(1, sizeof(InItem));
-        it->msg = _strdup(m);
-        if (g_inTail) g_inTail->next = it; else g_inHead = it;
-        g_inTail = it;
+        char *dup = it ? _strdup(m) : NULL;
+        if (it && dup) {
+            it->msg = dup;
+            if (g_inTail) g_inTail->next = it; else g_inHead = it;
+            g_inTail = it;
+        } else {
+            free(dup); free(it);
+            queue = 0;
+            logmsg("inbox_msg out of memory");
+        }
     }
     LeaveCriticalSection(&g_inLock);
     if (queue) SetEvent(g_inEvt);
@@ -8905,18 +9057,19 @@ static void net_reset(void) {
     EnterCriticalSection(&g_netTextLock);
     g_nfocus = 0;                                         // where the others were: belongs to the session
     g_session[0] = 0;
+    g_peersJson[0] = 0;
     g_endsAt = 0;
     SecureZeroMemory(g_hostedText, sizeof(g_hostedText));
     SecureZeroMemory(g_hostPw, sizeof(g_hostPw));
     LeaveCriticalSection(&g_netTextLock);
     int i;
     InterlockedExchange(&g_isLeader, 0);
+    InterlockedExchange(&g_pendingStateReq, 0);
     EnterCriticalSection(&g_slotLock);
     for (i = 0; i < g_nslot; i++) { g_slots[i].lockedByMe = 0; g_slots[i].lockedByPeer = 0; }
     LeaveCriticalSection(&g_slotLock);
     EnterCriticalSection(&g_ulockLock);
     for (i = 0; i < g_nulocks; i++) { g_ulocks[i].mine = g_ulocks[i].granted = g_ulocks[i].peer = 0; g_ulocks[i].owner[0] = 0; }
-    g_peersJson[0] = 0;
     flim_imgui_reset_state();
     fx_reset();
     LeaveCriticalSection(&g_ulockLock);
@@ -8989,7 +9142,21 @@ static DWORD WINAPI netThread(LPVOID p) {
     for (;;) {
         DWORD got = 0, e;
         WINHTTP_WEB_SOCKET_BUFFER_TYPE type;
-        if (cap - len < 65536) { cap = cap ? cap * 2 : 262144; buf = (unsigned char *)realloc(buf, cap); }
+        if (cap - len < 65536) {
+            enum { WS_MAX_FRAME_BYTES = 64u * 1024u * 1024u };
+            if (cap >= WS_MAX_FRAME_BYTES) {
+                logmsg("NET frame exceeded max cap (%u bytes): closing", (unsigned)WS_MAX_FRAME_BYTES);
+                break;
+            }
+            DWORD newCap = cap ? (cap > WS_MAX_FRAME_BYTES / 2 ? WS_MAX_FRAME_BYTES : cap * 2) : 262144;
+            unsigned char *nb = (unsigned char *)realloc(buf, newCap);
+            if (!nb) {
+                logmsg("NET receive buffer out of memory (%lu bytes)", newCap);
+                break;
+            }
+            buf = nb;
+            cap = newCap;
+        }
         e = WinHttpWebSocketReceive(c.ws, buf + len, cap - len - 1, &got, &type);
         if (e) { logmsg("NET receive ended (%lu)", e); break; }
         if (type == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) {
@@ -9003,6 +9170,10 @@ static DWORD WINAPI netThread(LPVOID p) {
             continue;                               // more of the same message follows
         if (type == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE) { buf[len] = 0; inbox_msg((char *)buf); }
         len = 0;
+        if (cap > 2u * 1024u * 1024u) {
+            unsigned char *shrunk = (unsigned char *)realloc(buf, 262144);
+            if (shrunk) { buf = shrunk; cap = 262144; }
+        }
     }
 
     EnterCriticalSection(&g_sendLock);
@@ -9010,8 +9181,10 @@ static DWORD WINAPI netThread(LPVOID p) {
     LeaveCriticalSection(&g_sendLock);
     samples_disconnected();
     if (r->gen == g_netGen) {
-        char prevSess[4];
+        char prevSess[4] = "";
+        EnterCriticalSection(&g_netTextLock);
         strcpy_s(prevSess, sizeof(prevSess), g_session);
+        LeaveCriticalSection(&g_netTextLock);
         net_reset();
         if (g_netErr[0]) {
             net_status(NET_ERR, "%s", g_netErr);
@@ -9027,10 +9200,22 @@ static DWORD WINAPI netThread(LPVOID p) {
                     nr->retry = attempt;
                     strncpy_s(nr->pw, sizeof(nr->pw), r->pw, _TRUNCATE);
                     strncpy_s(nr->owner, sizeof(nr->owner), r->owner, _TRUNCATE);
-                    // If we were hosting and already had a slot, rejoin that slot to reclaim leadership in grace period.
-                    if (r->host && prevSess[0]) {
+                    // Build clean base URL (strip trailing slashes and any /i/<CODE> invite path).
+                    char baseUrl[512];
+                    strncpy_s(baseUrl, sizeof(baseUrl), r->url, _TRUNCATE);
+                    if (prevSess[0]) {
+                        char *invPos = strstr(baseUrl, "/i/");
+                        if (invPos) *invPos = 0;
+                    }
+                    {
+                        size_t bl = strlen(baseUrl);
+                        while (bl > 0 && baseUrl[bl - 1] == '/') baseUrl[--bl] = 0;
+                    }
+                    // If we were hosting (or joined via one-time invite) and already had a slot,
+                    // rejoin that slot directly using resumeToken instead of re-hosting or reusing a consumed invite.
+                    if (prevSess[0] && (r->host || invite[0])) {
                         nr->host = 0;
-                        sprintf_s(nr->url, sizeof(nr->url), "%s/%s", r->url, prevSess);
+                        sprintf_s(nr->url, sizeof(nr->url), "%s/%s", baseUrl, prevSess);
                     } else {
                         nr->host = r->host;
                         strncpy_s(nr->url, sizeof(nr->url), r->url, _TRUNCATE);
@@ -9055,6 +9240,7 @@ done:
 static void net_connect(const char *url, const char *pw, int host, const char *owner) {
     NetReq *r = (NetReq *)calloc(1, sizeof(NetReq));
     HANDLE th;
+    if (!r) { logmsg("net_connect out of memory"); return; }
     r->gen = InterlockedIncrement(&g_netGen);
     r->host = host;
     strncpy_s(r->url, sizeof(r->url), url, _TRUNCATE);
@@ -9066,15 +9252,17 @@ static void net_connect(const char *url, const char *pw, int host, const char *o
     }
     th = CreateThread(NULL, 0, netThread, r, 0, NULL);
     if (th) CloseHandle(th);
+    else { SecureZeroMemory(r, sizeof(*r)); free(r); }
 }
 
 // Main thread. Sends a close frame; the net thread sees the server's reply and cleans up.
 static void net_disconnect(void) {
+    static const char kBye[] = "{\"t\":\"bye\"}";
     flim_lhost_stop();
     InterlockedIncrement(&g_netGen);
-    ws_send("{\"t\":\"bye\"}");
     EnterCriticalSection(&g_sendLock);
     if (g_ws) {
+        WinHttpWebSocketSend(g_ws, WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, (PVOID)kBye, (DWORD)(sizeof(kBye) - 1));
         WinHttpWebSocketShutdown(g_ws, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, NULL, 0);
         g_ws = NULL;
     }
@@ -9301,8 +9489,9 @@ static DWORD WINAPI engineMain(LPVOID p) {
     for (;;) Sleep(INFINITE);
 }
 
+static volatile LONG g_locksInit = 0;
+
 BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
-    (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
         g_hinst = h;
         DisableThreadLibraryCalls(h);
@@ -9311,12 +9500,14 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
         InitializeCriticalSection(&g_slotLock);
         InitializeCriticalSection(&g_qLock);
         InitializeCriticalSection(&g_heldLock);
+        InitializeCriticalSection(&g_handleMsgLock);
         InitializeCriticalSection(&g_ulockLock);
-    InitializeCriticalSection(&g_fncLock);
+        InitializeCriticalSection(&g_fncLock);
         InitializeCriticalSection(&g_netTextLock);
         InitializeCriticalSection(&g_sampleLock);
         InitializeCriticalSection(&g_outLock);
         InitializeCriticalSection(&g_inLock);
+        InterlockedExchange(&g_locksInit, 1);
         g_outEvt = CreateEventW(NULL, FALSE, FALSE, NULL);
         g_inEvt = CreateEventW(NULL, FALSE, FALSE, NULL);
         {
@@ -9324,9 +9515,31 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
             g_noLocal = GetEnvironmentVariableA("FLIM_SAMPLE_NOLOCAL", v, sizeof(v)) && v[0] == '1';
             g_curNoCover = GetEnvironmentVariableA("FLIM_CURSOR_NOCOVER", v, sizeof(v)) && v[0] == '1';
         }
-        CreateThread(NULL, 0, outThread, NULL, 0, NULL);
-        CreateThread(NULL, 0, inThread, NULL, 0, NULL);
-        CreateThread(NULL, 0, engineMain, NULL, 0, NULL);
+        {
+            HANDLE th;
+            th = CreateThread(NULL, 0, outThread, NULL, 0, NULL); if (th) CloseHandle(th);
+            th = CreateThread(NULL, 0, inThread, NULL, 0, NULL);  if (th) CloseHandle(th);
+            th = CreateThread(NULL, 0, engineMain, NULL, 0, NULL); if (th) CloseHandle(th);
+        }
+    } else if (reason == DLL_PROCESS_DETACH) {
+        // Keep DllMain detach strictly deadlock-safe: never wait on threads under Loader Lock.
+        // Only release handles/locks on explicit FreeLibrary (reserved == NULL); on process exit
+        // the OS reclaims all resources safely.
+        if (!reserved && InterlockedExchange(&g_locksInit, 0)) {
+            if (g_outEvt) { CloseHandle(g_outEvt); g_outEvt = NULL; }
+            if (g_inEvt)  { CloseHandle(g_inEvt);  g_inEvt  = NULL; }
+            DeleteCriticalSection(&g_inLock);
+            DeleteCriticalSection(&g_outLock);
+            DeleteCriticalSection(&g_sampleLock);
+            DeleteCriticalSection(&g_netTextLock);
+            DeleteCriticalSection(&g_fncLock);
+            DeleteCriticalSection(&g_ulockLock);
+            DeleteCriticalSection(&g_handleMsgLock);
+            DeleteCriticalSection(&g_heldLock);
+            DeleteCriticalSection(&g_qLock);
+            DeleteCriticalSection(&g_slotLock);
+            DeleteCriticalSection(&g_sendLock);
+        }
     }
     return TRUE;
 }

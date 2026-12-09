@@ -214,11 +214,27 @@ static int launch(const wchar_t *flDir) {
         fail_box(NULL, L"Could not load the flcoop engine into FL (CreateRemoteThread error %lu).", GetLastError());
         TerminateProcess(pi.hProcess, 1); return 1;
     }
-    WaitForSingleObject(th, 15000);
+    DWORD wr = WaitForSingleObject(th, 15000);
+    if (wr != WAIT_OBJECT_0) {
+        fail_box(NULL, L"Timed out loading flcoop_engine.dll into FL Studio (wait=%lu, err=%lu).\n\n"
+                       L"Check if antivirus is blocking DLL loading.", wr, GetLastError());
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(th); CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        return 1;
+    }
+    DWORD exitCode = 0;
+    BOOL gotExit = GetExitCodeThread(th, &exitCode);
+    VirtualFreeEx(pi.hProcess, remote, 0, MEM_RELEASE);
+    if (!gotExit || exitCode == 0) {
+        fail_box(NULL, L"FL Studio failed to load flcoop_engine.dll (LoadLibraryW returned 0).\n\n"
+                       L"Make sure flcoop_engine.dll is in the same folder as flcoop.exe.");
+        TerminateProcess(pi.hProcess, 1);
+        CloseHandle(th); CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        return 1;
+    }
 
     ResumeThread(pi.hThread);
 
-    VirtualFreeEx(pi.hProcess, remote, 0, MEM_RELEASE);
     CloseHandle(th); CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     return 0;
 }

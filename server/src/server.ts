@@ -6,7 +6,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import { dropBlobs, handleBlob } from "./blobs";
 import { egressLimits, egressRefusal, setWsIp } from "./egress";
 import { CAP_NOTES_MERGE, ClientMsg, NotesMode, PING_INTERVAL_MS, UserInfo } from "./protocol";
-import { Client, Session, send } from "./session";
+import { Client, Session, hashPasswordAsync, send } from "./session";
 
 const PORT = Number(process.env.PORT ?? 8080);
 const HOST = process.env.FLIM_HOST || "0.0.0.0";
@@ -60,9 +60,9 @@ function ownerKeyOk(given: unknown): boolean {
 const sessions = new Map<string, Session>(); // slot -> session
 const blobKeys = new Map<string, Session>(); // blob key -> session
 
-function openSession(slot: string, password: string, leader: Client, notes: NotesMode, hostVer = ""): Session {
+function openSession(slot: string, pwSalt: Buffer, pwHash: Buffer, leader: Client, notes: NotesMode, hostVer = ""): Session {
   const endsAt = slot === OWNER_SLOT || !SESSION_MS ? null : Date.now() + SESSION_MS;
-  const session: Session = new Session(slot, password, leader, endsAt, () => {
+  const session: Session = new Session(slot, pwSalt, pwHash, leader, endsAt, () => {
     // only the session that holds the slot may free it (a stale one must not drop its successor)
     if (sessions.get(slot) === session) sessions.delete(slot);
     blobKeys.delete(session.blobKey);
@@ -179,6 +179,7 @@ interface Conn {
   tokens: number;
   tokensAt: number;
   refused?: boolean; // hanging up: nothing more is read from it
+  joining?: boolean; // async auth in flight
 }
 const conns = new WeakMap<WebSocket, Conn>();
 const connsPerIp = new Map<string, number>();
@@ -203,7 +204,8 @@ function rateOk(conn: Conn): boolean {
   return true;
 }
 
-function handlePreSession(ws: WebSocket, conn: Conn, msg: ClientMsg): void {
+async function handlePreSession(ws: WebSocket, conn: Conn, msg: ClientMsg): Promise<void> {
+  if (conn.joining) return;
   if (msg.t !== "host" && msg.t !== "join") return fail(ws, "not_joined", "Host or join a session first.");
   const budget = egressRefusal(conn.ip); // data budget (egress.ts): no new sessions / members
   if (budget) return refuse(ws, "data_limit", budget);
@@ -213,90 +215,120 @@ function handlePreSession(ws: WebSocket, conn: Conn, msg: ClientMsg): void {
   const user = sanitizeUser(msg.user);
   const password = typeof msg.password === "string" ? msg.password : "";
   const inviteCode = msg.t === "join" && typeof msg.invite === "string" ? msg.invite.trim() : "";
-  if (!inviteCode && (!password || password.length > PW_MAX)) {
+  const resumeToken = msg.t === "join" && typeof msg.resume === "string" ? msg.resume.trim() : "";
+  if (!inviteCode && !resumeToken && (!password || password.length > PW_MAX)) {
     return refuse(ws, "bad_request", `The session password must be 1 to ${PW_MAX} characters.`);
   }
 
-  if (msg.t === "host") {
-    let slot: string | undefined;
-    if (!PUBLIC) {
-      // self-hosted: the one session, for whoever has the server's password (if it has one)
-      if (OWNER_KEY && !ownerKeyOk(msg.owner)) {
-        if (!msg.owner) {
-          return refuse(ws, "owner_required", "This server needs its password to host: Ctrl+click Host and enter it.");
+  conn.joining = true;
+  try {
+    if (msg.t === "host") {
+      let slot: string | undefined;
+      if (!PUBLIC) {
+        // self-hosted: the one session, for whoever has the server's password (if it has one)
+        if (OWNER_KEY && !ownerKeyOk(msg.owner)) {
+          if (!msg.owner) {
+            return refuse(ws, "owner_required", "This server needs its password to host: Ctrl+click Host and enter it.");
+          }
+          addFail(conn.ip);
+          console.log(`[auth] wrong server password from ${user.name} (${conn.ip})`);
+          return refuse(ws, "bad_owner", "Wrong server password.", 1000);
         }
-        addFail(conn.ip);
-        console.log(`[auth] wrong server password from ${user.name} (${conn.ip})`);
-        return refuse(ws, "bad_owner", "Wrong server password.", 1000);
+        slot = PUBLIC_SLOTS[0];
+        if (sessions.has(slot)) return refuse(ws, "full", "A session is already running on this server.");
+      } else if (msg.owner !== undefined && msg.owner !== "") {
+        if (!ownerKeyOk(msg.owner)) {
+          addFail(conn.ip);
+          console.log(`[auth] wrong owner key from ${user.name} (${conn.ip})`);
+          return refuse(ws, "bad_owner", "Wrong owner key.", 1000);
+        }
+        if (sessions.has(OWNER_SLOT)) return refuse(ws, "in_use", `Session ${OWNER_SLOT} is already running.`);
+        slot = OWNER_SLOT;
+      } else {
+        const cool = cooldownLeft(conn.ip);
+        if (cool) return refuse(ws, "cooldown", `Cooldown: you can host again in ${mmss(cool)}.`, 0, cool);
+        slot = PUBLIC_SLOTS.find((s) => !sessions.has(s));
+        if (!slot) return refuse(ws, "full", `All ${PUBLIC_SLOTS.length} sessions are in use. Try again later.`);
       }
-      slot = PUBLIC_SLOTS[0];
-      if (sessions.has(slot)) return refuse(ws, "full", "A session is already running on this server.");
-    } else if (msg.owner !== undefined && msg.owner !== "") {
-      if (!ownerKeyOk(msg.owner)) {
-        addFail(conn.ip);
-        console.log(`[auth] wrong owner key from ${user.name} (${conn.ip})`);
-        return refuse(ws, "bad_owner", "Wrong owner key.", 1000);
+      const pwSalt = crypto.randomBytes(16);
+      const pwHash = await hashPasswordAsync(password, pwSalt);
+      if (ws.readyState !== WebSocket.OPEN || conn.refused) return;
+      if (sessions.has(slot)) {
+        return refuse(ws, slot === OWNER_SLOT ? "in_use" : "full", "A session is already running on this slot.");
       }
-      if (sessions.has(OWNER_SLOT)) return refuse(ws, "in_use", `Session ${OWNER_SLOT} is already running.`);
-      slot = OWNER_SLOT;
-    } else {
-      const cool = cooldownLeft(conn.ip);
-      if (cool) return refuse(ws, "cooldown", `Cooldown: you can host again in ${mmss(cool)}.`, 0, cool);
-      slot = PUBLIC_SLOTS.find((s) => !sessions.has(s));
-      if (!slot) return refuse(ws, "full", `All ${PUBLIC_SLOTS.length} sessions are in use. Try again later.`);
+      const client: Client = { ws, user, role: "leader", alive: true, ip: conn.ip };
+      conn.client = client;
+      const notes: NotesMode = msg.notes === "merge" ? "merge" : "lock";
+      const hostVer = typeof msg.ver === "string" ? msg.ver.slice(0, 32) : "";
+      conn.session = openSession(slot, pwSalt, pwHash, client, notes, hostVer);
+      console.log(`[${slot}] hosted by ${user.name} (notes: ${notes})`);
+      return;
     }
-    const client: Client = { ws, user, role: "leader", alive: true, ip: conn.ip };
-    conn.client = client;
-    const notes: NotesMode = msg.notes === "merge" ? "merge" : "lock";
-    const hostVer = typeof msg.ver === "string" ? msg.ver.slice(0, 32) : "";
-    conn.session = openSession(slot, password, client, notes, hostVer);
-    console.log(`[${slot}] hosted by ${user.name} (notes: ${notes})`);
-    return;
-  }
 
-  let slot: string | null = null;
-  let session: Session | undefined;
-  let viaInvite = false;
-  if (inviteCode) {
-    for (const [sCode, sObj] of sessions) {
-      if (sObj.consumeInvite(inviteCode)) {
-        slot = sCode;
-        session = sObj;
-        viaInvite = true;
-        break;
+    let slot: string | null = null;
+    let session: Session | undefined;
+    let viaInvite = false;
+    if (inviteCode) {
+      for (const [sCode, sObj] of sessions) {
+        if (sObj.hasValidInvite(inviteCode)) {
+          slot = sCode;
+          session = sObj;
+          viaInvite = true;
+          break;
+        }
+      }
+      if (!slot || !session) {
+        addFail(conn.ip);
+        return refuse(ws, "bad_invite", "Convite invalido ou expirado.", 500);
+      }
+    } else {
+      slot = slotId(msg.session);
+      session = slot ? sessions.get(slot) : undefined;
+      if (!slot || !session) return refuse(ws, "no_session", "That session isn't running (check the link).");
+    }
+    const cool = slot === OWNER_SLOT ? 0 : cooldownLeft(conn.ip);
+    if (cool) return refuse(ws, "cooldown", `Cooldown: you can join again in ${mmss(cool)}.`, 0, cool);
+    const viaMemberResume = !viaInvite && Boolean(resumeToken) && session.memberResumeOk(user.id, resumeToken);
+    if (!viaInvite && !viaMemberResume) {
+      if (!password || password.length > PW_MAX) {
+        return refuse(ws, "bad_request", `The session password must be 1 to ${PW_MAX} characters.`);
+      }
+      const ok = await session.passwordOk(password);
+      if (ws.readyState !== WebSocket.OPEN || conn.refused) return;
+      if (session.isEnded || sessions.get(slot) !== session) {
+        return refuse(ws, "no_session", "That session isn't running (check the link).");
+      }
+      if (!ok) {
+        addFail(conn.ip);
+        console.log(`[${slot}] wrong password from ${user.name} (${conn.ip})`);
+        return refuse(ws, "bad_password", "Wrong session password.", 1000);
       }
     }
-    if (!slot || !session) {
+    if (session.hasUser(user.id)) return refuse(ws, "id_in_use", "You are already in this session.");
+    if (session.isLeaderInGrace(user.id) && !session.leaderResumeOk(msg.resume)) {
+      return refuse(ws, "bad_resume", "Invalid or missing host resume token.");
+    }
+    if (session.size >= MAX_MEMBERS) return refuse(ws, "session_full", `That session already has ${MAX_MEMBERS} people.`);
+    if (session.notesMode === "merge" && !(Array.isArray(msg.caps) && msg.caps.includes(CAP_NOTES_MERGE))) {
+      return refuse(ws, "notes_merge", "This session merges simultaneous note edits, which your flim can't do yet. Update flim to join.");
+    }
+    const clientVer = typeof msg.ver === "string" ? msg.ver.slice(0, 32) : "";
+    if (STRICT_VERSION && session.hostVersion && clientVer && session.hostVersion !== clientVer) {
+      return refuse(ws, "version_mismatch", `Host runs flim v${session.hostVersion}, you have v${clientVer}. Update flim to join.`);
+    }
+    if (viaInvite && !session.consumeInvite(inviteCode)) {
       addFail(conn.ip);
       return refuse(ws, "bad_invite", "Convite invalido ou expirado.", 500);
     }
-  } else {
-    slot = slotId(msg.session);
-    session = slot ? sessions.get(slot) : undefined;
-    if (!slot || !session) return refuse(ws, "no_session", "That session isn't running (check the link).");
+    const client: Client = { ws, user, role: "member", alive: true, ip: conn.ip };
+    conn.client = client;
+    conn.session = session;
+    session.touch();
+    session.add(client, typeof msg.resume === "string" ? msg.resume : undefined, clientVer, viaInvite);
+    console.log(`[${slot}] ${user.name} joined${viaInvite ? " (invite)" : ""}; peers=${session.size}`);
+  } finally {
+    conn.joining = false;
   }
-  const cool = slot === OWNER_SLOT ? 0 : cooldownLeft(conn.ip);
-  if (cool) return refuse(ws, "cooldown", `Cooldown: you can join again in ${mmss(cool)}.`, 0, cool);
-  if (!viaInvite && !session.passwordOk(password)) {
-    addFail(conn.ip);
-    console.log(`[${slot}] wrong password from ${user.name} (${conn.ip})`);
-    return refuse(ws, "bad_password", "Wrong session password.", 1000);
-  }
-  if (session.hasUser(user.id)) return refuse(ws, "id_in_use", "You are already in this session.");
-  if (session.size >= MAX_MEMBERS) return refuse(ws, "session_full", `That session already has ${MAX_MEMBERS} people.`);
-  if (session.notesMode === "merge" && !(Array.isArray(msg.caps) && msg.caps.includes(CAP_NOTES_MERGE))) {
-    return refuse(ws, "notes_merge", "This session merges simultaneous note edits, which your flim can't do yet. Update flim to join.");
-  }
-  const clientVer = typeof msg.ver === "string" ? msg.ver.slice(0, 32) : "";
-  if (STRICT_VERSION && session.hostVersion && clientVer && session.hostVersion !== clientVer) {
-    return refuse(ws, "version_mismatch", `Host runs flim v${session.hostVersion}, you have v${clientVer}. Update flim to join.`);
-  }
-  const client: Client = { ws, user, role: "member", alive: true, ip: conn.ip };
-  conn.client = client;
-  conn.session = session;
-  session.touch();
-  session.add(client, typeof msg.resume === "string" ? msg.resume : undefined, clientVer, viaInvite);
-  console.log(`[${slot}] ${user.name} joined${viaInvite ? " (invite)" : ""}; peers=${session.size}`);
 }
 
 function handleInSession(ws: WebSocket, client: Client, session: Session, msg: ClientMsg): void {
@@ -369,8 +401,13 @@ wss.on("connection", (ws, req) => {
     }
     if (!msg || typeof msg !== "object") return fail(ws, "bad_json", "Malformed message.");
     try {
-      if (!conn.session || !conn.client) handlePreSession(ws, conn, msg);
-      else handleInSession(ws, conn.client, conn.session, msg);
+      if (!conn.session || !conn.client) {
+        handlePreSession(ws, conn, msg).catch((e) => {
+          console.error(`[error] ${conn.session?.code ?? "--"}: ${(e as Error)?.stack ?? e}`);
+        });
+      } else {
+        handleInSession(ws, conn.client, conn.session, msg);
+      }
     } catch (e) {
       // a bad message only fails itself: every other session keeps running
       console.error(`[error] ${conn.session?.code ?? "--"}: ${(e as Error)?.stack ?? e}`);

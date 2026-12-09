@@ -1,4 +1,4 @@
-// C++ + Dear ImGui (DirectX 11) HUD & 5-tab collaborative overlay for flim (ImKit monochrome style):
+// C++ + Dear ImGui (DirectX 11) HUD & 5-tab collaborative overlay for flcoop (ImKit monochrome style):
 //   STATUS | CHAT | VOTACAO | HISTORICO | CONFIG
 // All modal/window actions are returned as deferred action codes so nothing ever re-enters NewFrame().
 #define WIN32_LEAN_AND_MEAN
@@ -10,6 +10,8 @@
 #include <cstring>
 #include <cstdlib>
 #include <cctype>
+#include <cstdint>
+#include <atomic>
 #include <string>
 #include <vector>
 #include <mutex>
@@ -23,20 +25,26 @@
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "shell32.lib")
 
+#ifndef FLIM_NAME_MAX
+#define FLIM_NAME_MAX 24
+#endif
+
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 // ---------------- DirectX 11 & Font state ----------------
-static ID3D11Device           *g_d3dDev   = nullptr;
-static ID3D11DeviceContext    *g_d3dCtx   = nullptr;
-static IDXGISwapChain         *g_swap     = nullptr;
-static ID3D11RenderTargetView *g_rtv      = nullptr;
-static ImFont                 *g_fontReg  = nullptr;
-static ImFont                 *g_fontBold = nullptr;
-static ImFont                 *g_fontLg   = nullptr;
-static int                     g_initOk   = 0;
-static int                     g_inRender = 0;
-static int                     g_curW     = 0;
-static int                     g_curH     = 0;
+static HWND                    g_hwnd       = nullptr;
+static ID3D11Device           *g_d3dDev     = nullptr;
+static ID3D11DeviceContext    *g_d3dCtx     = nullptr;
+static IDXGISwapChain         *g_swap       = nullptr;
+static ID3D11RenderTargetView *g_rtv        = nullptr;
+static ImFont                 *g_fontReg    = nullptr;
+static ImFont                 *g_fontBold   = nullptr;
+static ImFont                 *g_fontLg     = nullptr;
+static int                     g_initOk     = 0;
+static int                     g_inRender   = 0;
+static int                     g_curW       = 0;
+static int                     g_curH       = 0;
+static bool                    g_deviceLost = false;
 
 // Header interactive button rects (for whole-bar HTCAPTION drag excluding buttons)
 static const int MAX_HDR_BTNS = 8;
@@ -51,6 +59,7 @@ struct OvPoll {
     std::vector<std::string> options;
     bool blind = false;
     std::string by;
+    std::string byId;
     int closesInSec = 0;
     ULONGLONG receivedAt = 0;
     bool closed = false;
@@ -128,11 +137,21 @@ struct OvState {
     std::string catchup;
     int totalOps = 0;
     std::string notice;
+    bool noticeErr = false;
     ULONGLONG noticeUntil = 0;
 };
 
-static std::mutex g_ovMtx;
-static OvState    g_ov;
+struct PeerRow { std::string id, name, role, color; };
+
+static std::mutex            g_ovMtx;
+static OvState               g_ov;
+static std::atomic<uint64_t> g_ovGen{ 1 };
+
+// UI-thread cached snapshots (eliminates per-frame deep-copy and JSON re-parsing)
+static OvState               g_ovCache;
+static uint64_t              g_ovCacheGen = 0;
+static std::string           g_peersCacheRaw;
+static std::vector<PeerRow>  g_peersCache;
 
 // UI-local widget state (UI thread only)
 static int  g_activeTab         = 0; // 0=STATUS, 1=CHAT, 2=VOTACAO, 3=HISTORICO, 4=CONFIG
@@ -144,21 +163,29 @@ static bool g_chatRefocus       = false;
 
 static bool g_showNewPollForm   = false;
 static char g_pollQuestion[128] = "";
-static char g_pollOptA[48]      = "Sim";
-static char g_pollOptB[48]      = "Nao";
+static char g_pollOpts[4][48]   = { "Sim", "Nao", "", "" };
+static int  g_pollOptCount      = 2;
 static bool g_pollBlind         = true;
 static int  g_pollDurIdx        = 1; // 0=30s, 1=45s, 2=60s, 3=Manual
 static const int g_pollDurs[4]  = { 30, 45, 60, 0 };
 
-static char  g_profName[64]     = "";
+// STATUS 2-step confirmation for Passar host / Remover
+static std::string g_confirmAction;
+static std::string g_confirmTargetId;
+static ULONGLONG   g_confirmUntil = 0;
+
+// CONFIG profile & hotkey state
+static char  g_profName[FLIM_NAME_MAX * 4 + 1] = "";
 static bool  g_profLoaded       = false;
 static float g_profCol[3]       = { 0.24f, 0.78f, 1.0f };
 static std::string g_profSavedMsg;
+static bool        g_profSavedErr   = false;
 static ULONGLONG   g_profSavedUntil = 0;
 
 // Hotkey remapping capture in CONFIG tab (-1 = none, 0=HUD, 1=Chat, 2=Claim, 3=Note)
 static int         g_hkCapturing    = -1;
 static std::string g_hkSavedMsg;
+static bool        g_hkSavedErr     = false;
 static ULONGLONG   g_hkSavedUntil   = 0;
 static std::string g_invCopiedMsg;
 static ULONGLONG   g_invCopiedUntil = 0;
@@ -262,6 +289,34 @@ static void skip_ws(const char *&p) {
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
 }
 
+static void append_utf8_cp(std::string &out, unsigned cp) {
+    if (cp < 0x80) {
+        out.push_back((char)cp);
+    } else if (cp < 0x800) {
+        out.push_back((char)(0xC0 | (cp >> 6)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        out.push_back((char)(0xE0 | (cp >> 12)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0x10FFFF) {
+        out.push_back((char)(0xF0 | (cp >> 18)));
+        out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back((char)(0x80 | (cp & 0x3F)));
+    }
+}
+
+static bool parse_hex4(const char *s, unsigned &out) {
+    if (!s[0] || !s[1] || !s[2] || !s[3]) return false;
+    for (int i = 0; i < 4; i++) {
+        if (!isxdigit((unsigned char)s[i])) return false;
+    }
+    char hx[5] = { s[0], s[1], s[2], s[3], 0 };
+    out = (unsigned)strtoul(hx, nullptr, 16);
+    return true;
+}
+
 static bool parse_jstr(const char *&p, std::string &out) {
     skip_ws(p);
     if (*p != '"') return false;
@@ -274,25 +329,27 @@ static bool parse_jstr(const char *&p, std::string &out) {
                 case '"':  out.push_back('"'); break;
                 case '\\': out.push_back('\\'); break;
                 case '/':  out.push_back('/'); break;
+                case 'b':  out.push_back('\b'); break;
+                case 'f':  out.push_back('\f'); break;
                 case 'n':  out.push_back('\n'); break;
                 case 'r':  out.push_back('\r'); break;
                 case 't':  out.push_back('\t'); break;
-                case 'u':
-                    if (p[1] && p[2] && p[3] && p[4]) {
-                        char hx[5] = { p[1], p[2], p[3], p[4], 0 };
-                        unsigned cp = (unsigned)strtoul(hx, nullptr, 16);
-                        if (cp < 0x80) out.push_back((char)cp);
-                        else if (cp < 0x800) {
-                            out.push_back((char)(0xC0 | (cp >> 6)));
-                            out.push_back((char)(0x80 | (cp & 0x3F)));
-                        } else {
-                            out.push_back((char)(0xE0 | (cp >> 12)));
-                            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
-                            out.push_back((char)(0x80 | (cp & 0x3F)));
-                        }
+                case 'u': {
+                    unsigned cp = 0;
+                    if (parse_hex4(p + 1, cp)) {
                         p += 4;
+                        // Decode UTF-16 surrogate pair (\uD800..\uDBFF followed by \uDC00..\uDFFF)
+                        if (cp >= 0xD800 && cp <= 0xDBFF && p[1] == '\\' && p[2] == 'u') {
+                            unsigned lo = 0;
+                            if (parse_hex4(p + 3, lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                                p += 6;
+                            }
+                        }
+                        append_utf8_cp(out, cp);
                     }
                     break;
+                }
                 default: out.push_back(*p); break;
             }
             p++;
@@ -396,10 +453,13 @@ static void copy_utf8_to_clipboard(const std::string &utf8) {
     GlobalFree(hg);
 }
 
-static std::string save_export_file(const std::string &filename, const std::string &content) {
+static std::string save_export_file(const std::string &filename, const std::string &content, bool &wroteOk) {
+    wroteOk = false;
+    copy_utf8_to_clipboard(content);
+
     wchar_t appData[MAX_PATH] = {0};
     if (FAILED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appData))) return "";
-    std::wstring dir = std::wstring(appData) + L"\\flim";
+    std::wstring dir = std::wstring(appData) + L"\\flcoop";
     CreateDirectoryW(dir.c_str(), nullptr);
     dir += L"\\exports";
     CreateDirectoryW(dir.c_str(), nullptr);
@@ -410,9 +470,10 @@ static std::string save_export_file(const std::string &filename, const std::stri
             safeName.push_back('_');
         else safeName.push_back(c);
     }
-    if (safeName.empty()) safeName = "flim-historico.md";
+    if (safeName.empty()) safeName = "flcoop-historico.md";
 
     int wlen = MultiByteToWideChar(CP_UTF8, 0, safeName.c_str(), -1, nullptr, 0);
+    if (wlen <= 0) return safeName;
     std::wstring wname((size_t)wlen, 0);
     MultiByteToWideChar(CP_UTF8, 0, safeName.c_str(), -1, &wname[0], wlen);
     if (!wname.empty() && wname.back() == 0) wname.pop_back();
@@ -421,10 +482,11 @@ static std::string save_export_file(const std::string &filename, const std::stri
     HANDLE hf = CreateFileW(full.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hf != INVALID_HANDLE_VALUE) {
         DWORD wr = 0;
-        WriteFile(hf, content.data(), (DWORD)content.size(), &wr, nullptr);
+        if (WriteFile(hf, content.data(), (DWORD)content.size(), &wr, nullptr) && wr == (DWORD)content.size()) {
+            wroteOk = true;
+        }
         CloseHandle(hf);
     }
-    copy_utf8_to_clipboard(content);
     return safeName;
 }
 
@@ -440,6 +502,68 @@ static void create_rtv() {
 
 static void cleanup_rtv() {
     if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
+}
+
+static int create_dx11_device(HWND hwnd, int w, int h) {
+    if (!hwnd) return 0;
+    if (w < 16) w = 420;
+    if (h < 16) h = 38;
+
+    DXGI_SWAP_CHAIN_DESC sd;
+    ZeroMemory(&sd, sizeof(sd));
+    sd.BufferCount = 2;
+    sd.BufferDesc.Width = (UINT)w;
+    sd.BufferDesc.Height = (UINT)h;
+    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.BufferDesc.RefreshRate.Numerator = 60;
+    sd.BufferDesc.RefreshRate.Denominator = 1;
+    sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.OutputWindow = hwnd;
+    sd.SampleDesc.Count = 1;
+    sd.SampleDesc.Quality = 0;
+    sd.Windowed = TRUE;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+
+    D3D_FEATURE_LEVEL fl;
+    const D3D_FEATURE_LEVEL levels[2] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
+    HRESULT hr = D3D11CreateDeviceAndSwapChain(
+        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 2,
+        D3D11_SDK_VERSION, &sd, &g_swap, &g_d3dDev, &fl, &g_d3dCtx);
+    if (FAILED(hr)) {
+        hr = D3D11CreateDeviceAndSwapChain(
+            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 2,
+            D3D11_SDK_VERSION, &sd, &g_swap, &g_d3dDev, &fl, &g_d3dCtx);
+        if (FAILED(hr)) return 0;
+    }
+
+    create_rtv();
+    return g_rtv ? 1 : 0;
+}
+
+static void release_dx11_device() {
+    cleanup_rtv();
+    if (g_swap)   { g_swap->Release();   g_swap   = nullptr; }
+    if (g_d3dCtx) { g_d3dCtx->Release(); g_d3dCtx = nullptr; }
+    if (g_d3dDev) { g_d3dDev->Release(); g_d3dDev = nullptr; }
+}
+
+static int recreate_dx11_device() {
+    if (!g_initOk || !g_hwnd) return 0;
+    ImGui_ImplDX11_Shutdown();
+    release_dx11_device();
+    RECT rc;
+    int w = g_curW, h = g_curH;
+    if (GetClientRect(g_hwnd, &rc) && rc.right > 0 && rc.bottom > 0) {
+        w = rc.right;
+        h = rc.bottom;
+    }
+    if (!create_dx11_device(g_hwnd, w, h)) return 0;
+    g_curW = w;
+    g_curH = h;
+    ImGui_ImplDX11_Init(g_d3dDev, g_d3dCtx);
+    g_deviceLost = false;
+    return 1;
 }
 
 static void apply_flim_imkit_theme() {
@@ -493,36 +617,14 @@ extern "C" int flim_imgui_init(HWND hwnd, int w, int h) {
     if (g_initOk) return 1;
     if (w < 16) w = 420;
     if (h < 16) h = 38;
+    g_hwnd = hwnd;
 
-    DXGI_SWAP_CHAIN_DESC sd;
-    ZeroMemory(&sd, sizeof(sd));
-    sd.BufferCount = 2;
-    sd.BufferDesc.Width = (UINT)w;
-    sd.BufferDesc.Height = (UINT)h;
-    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    sd.BufferDesc.RefreshRate.Numerator = 60;
-    sd.BufferDesc.RefreshRate.Denominator = 1;
-    sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
-    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sd.OutputWindow = hwnd;
-    sd.SampleDesc.Count = 1;
-    sd.SampleDesc.Quality = 0;
-    sd.Windowed = TRUE;
-    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-
-    D3D_FEATURE_LEVEL fl;
-    const D3D_FEATURE_LEVEL levels[2] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
-    HRESULT hr = D3D11CreateDeviceAndSwapChain(
-        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 2,
-        D3D11_SDK_VERSION, &sd, &g_swap, &g_d3dDev, &fl, &g_d3dCtx);
-    if (FAILED(hr)) {
-        hr = D3D11CreateDeviceAndSwapChain(
-            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 2,
-            D3D11_SDK_VERSION, &sd, &g_swap, &g_d3dDev, &fl, &g_d3dCtx);
-        if (FAILED(hr)) return 0;
+    if (!create_dx11_device(hwnd, w, h)) {
+        release_dx11_device();
+        g_hwnd = nullptr;
+        return 0;
     }
 
-    create_rtv();
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
@@ -547,6 +649,7 @@ extern "C" int flim_imgui_init(HWND hwnd, int w, int h) {
 
     g_curW = w;
     g_curH = h;
+    g_deviceLost = false;
     g_initOk = 1;
     return 1;
 }
@@ -556,22 +659,35 @@ extern "C" void flim_imgui_shutdown(void) {
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
-    cleanup_rtv();
-    if (g_swap)   { g_swap->Release();   g_swap   = nullptr; }
-    if (g_d3dCtx) { g_d3dCtx->Release(); g_d3dCtx = nullptr; }
-    if (g_d3dDev) { g_d3dDev->Release(); g_d3dDev = nullptr; }
+    release_dx11_device();
     g_fontReg = g_fontBold = g_fontLg = nullptr;
+    g_hwnd = nullptr;
+    g_deviceLost = false;
     g_initOk = 0;
 }
 
 extern "C" void flim_imgui_resize(int w, int h) {
-    if (!g_initOk || !g_swap || w <= 0 || h <= 0 || g_inRender) return;
+    if (!g_initOk || w <= 0 || h <= 0 || g_inRender) return;
+    if (g_deviceLost || !g_swap) {
+        g_curW = w;
+        g_curH = h;
+        recreate_dx11_device();
+        return;
+    }
     if (w == g_curW && h == g_curH) return;
     cleanup_rtv();
-    g_swap->ResizeBuffers(0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN, 0);
-    create_rtv();
-    g_curW = w;
-    g_curH = h;
+    HRESULT hr = g_swap->ResizeBuffers(0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN, 0);
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+        g_curW = w;
+        g_curH = h;
+        recreate_dx11_device();
+        return;
+    }
+    if (SUCCEEDED(hr)) {
+        create_rtv();
+        g_curW = w;
+        g_curH = h;
+    }
 }
 
 extern "C" int flim_imgui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -591,10 +707,16 @@ extern "C" int flim_imgui_can_drag_header(int x, int y) {
 }
 
 extern "C" void flim_imgui_reset_state(void) {
-    std::lock_guard<std::mutex> lk(g_ovMtx);
-    g_ov = OvState();
+    {
+        std::lock_guard<std::mutex> lk(g_ovMtx);
+        g_ov = OvState();
+        g_ovGen.fetch_add(1, std::memory_order_release);
+    }
     g_lastChatCount = 0;
     g_hkCapturing = -1;
+    g_confirmAction.clear();
+    g_confirmTargetId.clear();
+    g_confirmUntil = 0;
 }
 
 extern "C" int flim_imgui_get_notes(FlimNoteDraw *out, int maxOut, const char *myId, int isLeader) {
@@ -655,6 +777,7 @@ extern "C" void flim_imgui_on_coop_state(const char *json) {
                         if (k == "id") parse_jint(p, pl.id);
                         else if (k == "question") parse_jstr(p, pl.question);
                         else if (k == "by") parse_jstr(p, pl.by);
+                        else if (k == "byId") parse_jstr(p, pl.byId);
                         else if (k == "blind") parse_jbool(p, pl.blind);
                         else if (k == "closed") parse_jbool(p, pl.closed);
                         else if (k == "closesInSec") parse_jint(p, pl.closesInSec);
@@ -867,8 +990,10 @@ extern "C" void flim_imgui_on_coop_state(const char *json) {
     std::lock_guard<std::mutex> lk(g_ovMtx);
     if (next.catchup.empty() && !g_ov.catchup.empty()) next.catchup = g_ov.catchup;
     next.notice = g_ov.notice;
+    next.noticeErr = g_ov.noticeErr;
     next.noticeUntil = g_ov.noticeUntil;
     g_ov = std::move(next);
+    g_ovGen.fetch_add(1, std::memory_order_release);
 }
 
 extern "C" void flim_imgui_on_coop_export(const char *json) {
@@ -889,14 +1014,21 @@ extern "C" void flim_imgui_on_coop_export(const char *json) {
         skip_ws(p); if (*p == ',') p++;
     }
     if (content.empty()) return;
-    std::string saved = save_export_file(filename, content);
+    bool wroteOk = false;
+    std::string saved = save_export_file(filename, content, wroteOk);
     std::lock_guard<std::mutex> lk(g_ovMtx);
-    g_ov.notice = "Salvo em %APPDATA%\\flim\\exports\\" + saved + " (e copiado!)";
+    if (wroteOk) {
+        g_ov.notice = "Exportado para %APPDATA%\\flcoop\\exports\\" + saved + " (e copiado!)";
+        g_ov.noticeErr = false;
+    } else {
+        g_ov.notice = "Falha ao gravar arquivo; conteudo copiado para area de transferencia.";
+        g_ov.noticeErr = true;
+    }
     g_ov.noticeUntil = GetTickCount64() + 6000;
+    g_ovGen.fetch_add(1, std::memory_order_release);
 }
 
 // ---------------- Peer list parser for STATUS tab ----------------
-struct PeerRow { std::string id, name, role, color; };
 static std::vector<PeerRow> parse_peers_json(const char *json) {
     std::vector<PeerRow> out;
     if (!json) return out;
@@ -933,21 +1065,1137 @@ static void send_coop(const FlimImGuiCtx *ctx, const std::string &payload) {
     if (ctx && ctx->on_ws_send && ctx->netState == 2) ctx->on_ws_send(payload.c_str());
 }
 
+// ---------------- Profile & status helpers ----------------
+static int utf8_codepoint_len(const char *s) {
+    int count = 0;
+    if (!s) return 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if ((*p & 0xC0) != 0x80) count++;
+    }
+    return count;
+}
+
+static void trim_utf8_max_cp(char *buf, int maxCp) {
+    if (!buf || maxCp < 0) return;
+    int cp = 0;
+    unsigned char *p = (unsigned char *)buf;
+    while (*p) {
+        if ((*p & 0xC0) != 0x80) {
+            if (cp >= maxCp) { *p = 0; return; }
+            cp++;
+        }
+        p++;
+    }
+}
+
+static bool validate_profile_name(const char *utf8, std::string &errOut) {
+    if (!utf8 || !utf8[0]) {
+        errOut = "Nome vazio: digite ao menos 1 letra ou numero.";
+        return false;
+    }
+    int cpLen = utf8_codepoint_len(utf8);
+    if (cpLen > FLIM_NAME_MAX) {
+        errOut = "Maximo de 24 caracteres.";
+        return false;
+    }
+    wchar_t wbuf[128] = {0};
+    int wn = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wbuf, 128);
+    if (wn <= 1) {
+        errOut = "Nome invalido.";
+        return false;
+    }
+    bool hasAlnum = false;
+    for (int i = 0; wbuf[i]; i++) {
+        wchar_t c = wbuf[i];
+        if (c >= 0xD800 && c <= 0xDFFF) {
+            errOut = "Emojis nao sao suportados no nome.";
+            return false;
+        }
+        if (IsCharAlphaNumericW(c)) hasAlnum = true;
+    }
+    if (!hasAlnum) {
+        errOut = "Use ao menos 1 letra ou numero.";
+        return false;
+    }
+    return true;
+}
+
+static bool contains_icase(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return false;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) i++;
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+static bool status_is_error(const char *s) {
+    return contains_icase(s, "erro") || contains_icase(s, "fail") ||
+           contains_icase(s, "kicked") || contains_icase(s, "recus") ||
+           contains_icase(s, "remov") || contains_icase(s, "inval");
+}
+
+static bool status_is_reconnecting(const char *s) {
+    return contains_icase(s, "recon");
+}
+
+static void refresh_cached_state(const FlimImGuiCtx *ctx) {
+    const char *rawPeers = (ctx && ctx->peersJson) ? ctx->peersJson : "";
+    if (g_peersCacheRaw != rawPeers) {
+        g_peersCacheRaw = rawPeers;
+        g_peersCache = parse_peers_json(rawPeers);
+    }
+    uint64_t curGen = g_ovGen.load(std::memory_order_acquire);
+    if (g_ovCacheGen != curGen) {
+        std::lock_guard<std::mutex> lk(g_ovMtx);
+        g_ovCache = g_ov;
+        g_ovCacheGen = g_ovGen.load(std::memory_order_relaxed);
+    }
+}
+
+// ---------------- Modular HUD Sections ----------------
+static void render_header(const FlimImGuiCtx *ctx, const std::vector<PeerRow> &peers, int &deferredAct) {
+    float hdrTopY = ImGui::GetCursorPosY();
+    if (g_fontLg) ImGui::PushFont(g_fontLg);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("flcoop");
+    if (g_fontLg) ImGui::PopFont();
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) deferredAct = FLIM_ACT_OPEN_MENU;
+
+    // Connection status indicator dot + clear network badge
+    ImGui::SameLine(0, 10);
+    ImVec2 dotPos = ImGui::GetCursorScreenPos();
+    bool isErr = (ctx->netState == 0) && status_is_error(ctx->statusUtf8);
+    ImU32 dotCol = (ctx->netState == 2) ? IM_COL32(110, 215, 145, 255)
+                 : (ctx->netState == 1) ? IM_COL32(235, 195, 95, 255)
+                 : isErr                ? IM_COL32(235, 105, 105, 255)
+                                        : IM_COL32(130, 130, 142, 255);
+    ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(dotPos.x + 4.0f, dotPos.y + 11.0f), 3.5f, dotCol, 16);
+    ImGui::Dummy(ImVec2(10.0f, 18.0f));
+    ImGui::SameLine(0, 4);
+
+    char stBuf[160];
+    if (ctx->netState == 2) {
+        int pc = (int)peers.size();
+        if (ctx->pingMs >= 0)
+            snprintf(stBuf, sizeof(stBuf), "Online · %s · %d part. · %ldms",
+                     ctx->isLeader ? "Host" : "Membro", pc > 0 ? pc : 1, ctx->pingMs);
+        else
+            snprintf(stBuf, sizeof(stBuf), "Online · %s · %d part.",
+                     ctx->isLeader ? "Host" : "Membro", pc > 0 ? pc : 1);
+    } else if (ctx->netState == 1) {
+        snprintf(stBuf, sizeof(stBuf), "%s",
+                 status_is_reconnecting(ctx->statusUtf8) ? "Reconectando..." : "Conectando...");
+    } else if (isErr) {
+        snprintf(stBuf, sizeof(stBuf), "Erro · %s", ctx->statusUtf8 ? ctx->statusUtf8 : "falha");
+    } else {
+        snprintf(stBuf, sizeof(stBuf), "Offline");
+    }
+
+    ImGui::AlignTextToFramePadding();
+    if (isErr)
+        ImGui::TextColored(ImVec4(0.95f, 0.48f, 0.48f, 1.0f), "%s", stBuf);
+    else if (ctx->netState == 1)
+        ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.42f, 1.0f), "%s", stBuf);
+    else
+        ImGui::TextDisabled("%s", stBuf);
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) deferredAct = FLIM_ACT_OPEN_MENU;
+
+    // Right-aligned action buttons: [Host] [Conectar/Sair] [Recolher/Expandir]
+    float btnH = 24.0f;
+    float wToggle = 74.0f;
+    float wConn   = (ctx->netState == 2 || ctx->netState == 1) ? 52.0f : 74.0f;
+    float wHost   = (ctx->netState == 0) ? 50.0f : 0.0f;
+    float rightEdge = (float)g_curW - (ctx->expanded ? 14.0f : 10.0f);
+    float startX = rightEdge - wToggle - 6.0f - wConn - (wHost > 0 ? (wHost + 6.0f) : 0.0f);
+    if (startX > ImGui::GetCursorPosX() + 6.0f) ImGui::SameLine(startX);
+    else ImGui::SameLine();
+
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f, 3.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f);
+
+    if (ctx->netState == 0) {
+        if (ImGui::Button("Host", ImVec2(wHost, btnH))) {
+            deferredAct = (GetKeyState(VK_CONTROL) < 0) ? FLIM_ACT_HOST_CTRL : FLIM_ACT_HOST;
+        }
+        record_hdr_btn();
+        ImGui::SameLine(0, 6);
+    }
+
+    const char *btnLbl = (ctx->netState == 2 || ctx->netState == 1) ? "Sair" : "Conectar";
+    if (ImGui::Button(btnLbl, ImVec2(wConn, btnH))) deferredAct = FLIM_ACT_CONNECT;
+    record_hdr_btn();
+
+    ImGui::SameLine(0, 6);
+    if (ImGui::Button(ctx->expanded ? "Recolher" : "Expandir", ImVec2(wToggle, btnH))) {
+        deferredAct = FLIM_ACT_TOGGLE_EXPAND;
+    }
+    record_hdr_btn();
+
+    ImGui::PopStyleVar(2);
+    g_hdrHeight = ctx->expanded ? (int)(hdrTopY + 34.0f) : g_curH;
+}
+
+static void render_banners(const FlimImGuiCtx *ctx, const OvState &st) {
+    // U9 Lag-aware nudge banner
+    if (ctx->lagNudgeActive && *ctx->lagNudgeActive) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.18f, 0.15f, 0.10f, 1.0f));
+        ImGui::BeginChild("##u9_nudge", ImVec2(0, 30), ImGuiChildFlags_Border, ImGuiWindowFlags_NoScrollbar);
+        ImGui::TextUnformatted("[!] Ping >150ms ha 10s: considere alternar turnos");
+        ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 24);
+        if (ImGui::SmallButton("x##u9")) {
+            if (ctx->lagNudgeDismissed) *ctx->lagNudgeDismissed = 1;
+            *ctx->lagNudgeActive = 0;
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+    }
+
+    // E6 Missing VSTs local alert banner
+    if (ctx->localMissingVsts && ctx->localMissingVsts[0] &&
+        (!ctx->vstBannerDismissed || !*ctx->vstBannerDismissed)) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.20f, 0.12f, 0.12f, 1.0f));
+        ImGui::BeginChild("##e6_vst", ImVec2(0, 30), ImGuiChildFlags_Border, ImGuiWindowFlags_NoScrollbar);
+        ImGui::Text("[VST] Ausentes no seu PC: %s", ctx->localMissingVsts);
+        ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 24);
+        if (ImGui::SmallButton("x##e6") && ctx->vstBannerDismissed) {
+            *ctx->vstBannerDismissed = 1;
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+    }
+
+    // U7 Claim conflict banner if another peer currently owns our active pattern
+    if (ctx->netState == 2 && ctx->curPat >= 1) {
+        std::string curKey = "pat:" + std::to_string(ctx->curPat);
+        for (const auto &cl : st.claims) {
+            if (cl.key == curKey && ctx->myId && cl.ownerId != ctx->myId) {
+                bool inQueue = false;
+                for (const auto &q : cl.queue) if (q.id == ctx->myId) inQueue = true;
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.15f, 0.16f, 0.19f, 1.0f));
+                ImGui::BeginChild("##u7_claim", ImVec2(0, 30), ImGuiChildFlags_Border, ImGuiWindowFlags_NoScrollbar);
+                ImVec4 ocol = parse_hex_color(cl.ownerColor, ImVec4(0.95f, 0.85f, 0.45f, 1.0f));
+                ImGui::Text("[CLAIM] %s em uso por ", cl.label.c_str());
+                ImGui::SameLine(0, 0);
+                ImGui::TextColored(ocol, "%s", cl.ownerName.c_str());
+                if (!cl.queue.empty()) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("(fila: %d)", (int)cl.queue.size());
+                }
+                ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 92);
+                if (ImGui::SmallButton(inQueue ? "Sair fila" : "Entrar fila")) {
+                    send_coop(ctx, "{\"t\":\"coop\",\"action\":\"claim.toggle\",\"data\":{\"key\":\"" +
+                              json_escape(cl.key.c_str()) + "\",\"label\":\"" + json_escape(cl.label.c_str()) + "\"}}");
+                }
+                ImGui::EndChild();
+                ImGui::PopStyleColor();
+                break;
+            }
+        }
+    }
+}
+
+// ---------------- TAB 0: STATUS ----------------
+static void render_tab_status(const FlimImGuiCtx *ctx, const OvState &st, const std::vector<PeerRow> &peers, ULONGLONG now64) {
+    if (!g_confirmTargetId.empty() && now64 >= g_confirmUntil) {
+        g_confirmAction.clear();
+        g_confirmTargetId.clear();
+    }
+
+    ImGui::BeginChild("##tab_status", ImVec2(0, -24), false);
+
+    if (!st.catchup.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.16f, 0.15f, 0.11f, 1.0f));
+        ImGui::BeginChild("##catchup", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
+        ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.45f, 1.0f), "[RESUMO] %s", st.catchup.c_str());
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+        ImGui::Spacing();
+    }
+
+    // Section: PARTICIPANTES
+    draw_section_header("PARTICIPANTES");
+    if (ctx->netState == 2 && ctx->isLeader) {
+        ImGui::SameLine();
+        if (draw_pill_button("Gerar convite curto", false)) {
+            send_coop(ctx, "{\"t\":\"coop\",\"action\":\"invite.create\",\"data\":{\"oneTime\":true,\"ttlSec\":300}}");
+        }
+        if (!g_invCopiedMsg.empty() && now64 < g_invCopiedUntil) {
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(0.55f, 0.90f, 0.65f, 1.0f), "%s", g_invCopiedMsg.c_str());
+        }
+    }
+
+    ImGui::BeginChild("##card_peers", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
+    if (ctx->netState == 2 && !peers.empty()) {
+        for (size_t pi = 0; pi < peers.size(); pi++) {
+            const auto &pr = peers[pi];
+            ImVec4 col = parse_hex_color(pr.color, ImVec4(0.82f, 0.84f, 0.88f, 1.0f));
+            bool isMe = (ctx->myId && pr.id == ctx->myId);
+            ImGui::PushID((int)pi + 200);
+            draw_avatar_circle(pr.name, col, 14.0f);
+            ImGui::SameLine(0, 10);
+            ImGui::BeginGroup();
+            if (g_fontBold) ImGui::PushFont(g_fontBold);
+            ImGui::TextColored(col, "%s", pr.name.c_str());
+            if (g_fontBold) ImGui::PopFont();
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s", pr.role == "leader" ? (isMe ? "Host · voce" : "Host") : (isMe ? "Membro · voce" : "Membro"));
+            ImGui::EndGroup();
+
+            if (ctx->isLeader && !isMe) {
+                bool confirmingThis = (!g_confirmAction.empty() && g_confirmTargetId == pr.id && now64 < g_confirmUntil);
+                if (confirmingThis) {
+                    bool isKick = (g_confirmAction == "kick");
+                    ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 196);
+                    if (isKick) {
+                        ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.55f, 0.16f, 0.16f, 1.0f));
+                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.68f, 0.22f, 0.22f, 1.0f));
+                        ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(0.45f, 0.12f, 0.12f, 1.0f));
+                    } else {
+                        ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.84f, 0.84f, 0.86f, 1.0f));
+                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.92f, 0.92f, 0.94f, 1.0f));
+                        ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(0.75f, 0.75f, 0.78f, 1.0f));
+                    }
+                    if (!isKick) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08f, 0.08f, 0.09f, 1.0f));
+                    if (ImGui::SmallButton(isKick ? "Confirmar remocao" : "Confirmar host")) {
+                        if (isKick) {
+                            send_coop(ctx, "{\"t\":\"coop\",\"action\":\"peer.kick\",\"data\":{\"targetId\":\"" +
+                                      json_escape(pr.id.c_str()) + "\"}}");
+                        } else {
+                            send_coop(ctx, "{\"t\":\"coop\",\"action\":\"host.transfer\",\"data\":{\"targetId\":\"" +
+                                      json_escape(pr.id.c_str()) + "\"}}");
+                        }
+                        g_confirmAction.clear();
+                        g_confirmTargetId.clear();
+                    }
+                    if (!isKick) ImGui::PopStyleColor();
+                    ImGui::PopStyleColor(3);
+                    ImGui::SameLine(0, 6);
+                    if (ImGui::SmallButton("Cancelar")) {
+                        g_confirmAction.clear();
+                        g_confirmTargetId.clear();
+                    }
+                } else {
+                    ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 154);
+                    if (ImGui::SmallButton("Passar host")) {
+                        g_confirmAction = "transfer";
+                        g_confirmTargetId = pr.id;
+                        g_confirmUntil = now64 + 5000;
+                    }
+                    ImGui::SameLine(0, 6);
+                    if (ImGui::SmallButton("Remover")) {
+                        g_confirmAction = "kick";
+                        g_confirmTargetId = pr.id;
+                        g_confirmUntil = now64 + 5000;
+                    }
+                }
+            }
+            ImGui::PopID();
+        }
+
+        // Active short invites (host only)
+        if (ctx->isLeader && !st.invites.empty()) {
+            bool anyInv = false;
+            for (const auto &iv : st.invites) {
+                int rem = iv.leftSec - (int)((now64 >= iv.receivedAt) ? ((now64 - iv.receivedAt) / 1000) : 0);
+                if (rem > 0) { anyInv = true; break; }
+            }
+            if (anyInv) {
+                ImGui::Separator();
+                for (size_t ii = 0; ii < st.invites.size(); ii++) {
+                    const auto &iv = st.invites[ii];
+                    int rem = iv.leftSec - (int)((now64 >= iv.receivedAt) ? ((now64 - iv.receivedAt) / 1000) : 0);
+                    if (rem <= 0) continue;
+                    std::string disp = iv.code.size() == 6 ? (iv.code.substr(0, 3) + "-" + iv.code.substr(3)) : iv.code;
+                    ImGui::PushID((int)ii + 600);
+                    ImGui::Text("Convite %s", disp.c_str());
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("(%ds)", rem);
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Copiar link")) {
+                        std::string full = (ctx->baseLinkUrl && ctx->baseLinkUrl[0])
+                            ? (std::string(ctx->baseLinkUrl) + "/i/" + iv.code)
+                            : disp;
+                        copy_utf8_to_clipboard(full);
+                        g_invCopiedMsg = "Link copiado!";
+                        g_invCopiedUntil = now64 + 3000;
+                    }
+                    ImGui::SameLine(0, 4);
+                    if (ImGui::SmallButton("Copiar cod")) {
+                        copy_utf8_to_clipboard(disp);
+                        g_invCopiedMsg = "Codigo copiado!";
+                        g_invCopiedUntil = now64 + 3000;
+                    }
+                    ImGui::SameLine(0, 4);
+                    if (ImGui::SmallButton("x")) {
+                        send_coop(ctx, "{\"t\":\"coop\",\"action\":\"invite.revoke\",\"data\":{\"code\":\"" +
+                                  json_escape(iv.code.c_str()) + "\"}}");
+                    }
+                    ImGui::PopID();
+                }
+            }
+        }
+    } else if (ctx->netState == 1) {
+        ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.42f, 1.0f), "%s",
+                           status_is_reconnecting(ctx->statusUtf8) ? "Reconectando a sala..." : "Conectando a sala...");
+    } else {
+        ImGui::TextDisabled("Offline. Clique em Conectar ou Host na barra superior.");
+    }
+    ImGui::EndChild();
+
+    // Section: STICKY NOTES
+    if (ctx->netState == 2) {
+        ImGui::Spacing();
+        draw_section_header("STICKY NOTES");
+        if (ctx->showGridNotes) {
+            ImGui::SameLine();
+            bool showPins = (*ctx->showGridNotes != 0);
+            if (ImGui::Checkbox("Mostrar pins##grid_notes", &showPins)) {
+                *ctx->showGridNotes = showPins ? 1 : 0;
+                if (ctx->on_toggle_grid_notes) ctx->on_toggle_grid_notes(*ctx->showGridNotes);
+            }
+        }
+
+        if (st.notes.empty()) {
+            ImGui::BeginChild("##card_notes_empty", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
+            char hkN = (ctx->hkNote && *ctx->hkNote) ? *ctx->hkNote : 'N';
+            ImGui::TextDisabled("Nenhuma nota fixada. Use Ctrl+Alt+%c na Playlist ou Piano Roll.", hkN);
+            ImGui::EndChild();
+        } else {
+            for (int ni = (int)st.notes.size() - 1; ni >= 0; ni--) {
+                const auto &nt = st.notes[ni];
+                ImGui::PushID(nt.id + 1200);
+                ImGui::BeginChild("##note_card", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
+                char loc[32];
+                if (nt.w == "pl") snprintf(loc, sizeof(loc), "PL c.%d", nt.x >= 0 ? (nt.x / 384 + 1) : 1);
+                else snprintf(loc, sizeof(loc), "Pat %d", nt.p);
+                ImVec4 ncol = parse_hex_color(nt.color, ImVec4(0.95f, 0.85f, 0.45f, 1.0f));
+                bool canDel = ctx->isLeader || (ctx->myId && nt.fromId == ctx->myId);
+                if (canDel) {
+                    ImGui::PushTextWrapPos(ImGui::GetContentRegionAvail().x - 28.0f);
+                    ImGui::TextUnformatted(nt.text.c_str());
+                    ImGui::PopTextWrapPos();
+                    ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 22.0f);
+                    if (ImGui::SmallButton("x")) {
+                        send_coop(ctx, "{\"t\":\"coop\",\"action\":\"note.del\",\"data\":{\"id\":" +
+                                  std::to_string(nt.id) + "}}");
+                    }
+                } else {
+                    ImGui::TextWrapped("%s", nt.text.c_str());
+                }
+                ImGui::TextColored(ncol, "%s", nt.by.c_str());
+                ImGui::SameLine();
+                ImGui::TextDisabled("· %s · %s", loc, nt.time.c_str());
+                ImGui::EndChild();
+                ImGui::PopID();
+            }
+        }
+    }
+
+    // Section: CLAIMS ATIVOS
+    if (ctx->netState == 2 && !st.claims.empty()) {
+        ImGui::Spacing();
+        draw_section_header("CLAIMS ATIVOS");
+        ImGui::BeginChild("##card_claims", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
+        for (size_t ci = 0; ci < st.claims.size(); ci++) {
+            const auto &cl = st.claims[ci];
+            bool isMine = (ctx->myId && cl.ownerId == ctx->myId);
+            bool inQ = false;
+            for (const auto &q : cl.queue) if (ctx->myId && q.id == ctx->myId) inQ = true;
+            ImGui::PushID((int)ci + 400);
+            ImVec4 ocol = parse_hex_color(cl.ownerColor, ImVec4(0.90f, 0.92f, 0.95f, 1.0f));
+            ImGui::Text("%s -> ", cl.label.c_str());
+            ImGui::SameLine(0, 0);
+            ImGui::TextColored(ocol, "%s", cl.ownerName.c_str());
+            if (!cl.queue.empty()) {
+                std::string qstr = " · fila: ";
+                for (size_t qi = 0; qi < cl.queue.size(); qi++) {
+                    if (qi > 0) qstr += ", ";
+                    qstr += cl.queue[qi].name;
+                }
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", qstr.c_str());
+            }
+            ImGui::SameLine();
+            const char *btn = isMine ? "Liberar" : (inQ ? "Sair fila" : "Fila");
+            if (ImGui::SmallButton(btn)) {
+                send_coop(ctx, "{\"t\":\"coop\",\"action\":\"claim.toggle\",\"data\":{\"key\":\"" +
+                          json_escape(cl.key.c_str()) + "\",\"label\":\"" + json_escape(cl.label.c_str()) + "\"}}");
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndChild();
+    }
+
+    // Section: VSTS AUSENTES
+    if (!st.missingVsts.empty() || (ctx->localMissingVsts && ctx->localMissingVsts[0])) {
+        ImGui::Spacing();
+        draw_section_header("VSTS AUSENTES");
+        ImGui::BeginChild("##card_vsts", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
+        std::string allMissing;
+        if (ctx->localMissingVsts && ctx->localMissingVsts[0]) {
+            ImGui::TextWrapped("• [Voce] %s", ctx->localMissingVsts);
+            allMissing += ctx->localMissingVsts;
+        }
+        for (const auto &mv : st.missingVsts) {
+            if (ctx->myId && mv.userId == ctx->myId) continue;
+            std::string joined;
+            for (size_t i = 0; i < mv.plugins.size(); i++) {
+                if (i > 0) joined += ", ";
+                joined += mv.plugins[i];
+            }
+            ImGui::TextWrapped("• [%s] %s", mv.by.c_str(), joined.c_str());
+            if (!allMissing.empty()) allMissing += " | ";
+            allMissing += mv.by + ": " + joined;
+        }
+        if (ctx->netState == 2 && !allMissing.empty()) {
+            ImGui::Spacing();
+            if (ImGui::SmallButton("Enviar lista no chat")) {
+                send_coop(ctx, "{\"t\":\"coop\",\"action\":\"chat.send\",\"data\":{\"text\":\"[VSTs ausentes] " +
+                          json_escape(allMissing.c_str()) + "\"}}");
+            }
+        }
+        ImGui::EndChild();
+    }
+
+    ImGui::EndChild();
+    ImGui::Separator();
+    if (ctx->netState == 2 && ctx->pingMs >= 0)
+        ImGui::TextColored(ImVec4(0.55f, 0.90f, 0.65f, 1.0f), "Sync: ativa · Ping %ld ms · %d edicoes", ctx->pingMs, st.totalOps);
+    else if (ctx->netState == 2)
+        ImGui::TextColored(ImVec4(0.55f, 0.90f, 0.65f, 1.0f), "Sync: ativa · %d edicoes", st.totalOps);
+    else if (ctx->netState == 1)
+        ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.42f, 1.0f), "Sync: conectando...");
+    else
+        ImGui::TextDisabled("Sync: offline");
+}
+
+// ---------------- TAB 1: CHAT ----------------
+static void render_tab_chat(const FlimImGuiCtx *ctx, const OvState &st) {
+    bool isOnline = (ctx->netState == 2);
+
+    ImGui::BeginChild("##chat_feed", ImVec2(0, -56), false);
+    if (st.chat.empty()) {
+        ImGui::Spacing();
+        if (isOnline)
+            ImGui::TextDisabled("Nenhuma mensagem ainda. Mande um oi para a sala!");
+        else if (ctx->netState == 1)
+            ImGui::TextDisabled("Conectando ao chat da sala...");
+        else
+            ImGui::TextDisabled("Conecte-se a uma sala para conversar com os colaboradores.");
+    } else {
+        for (const auto &cm : st.chat) {
+            bool isMe = (ctx->myId && cm.fromId == ctx->myId);
+            ImVec4 authorCol = parse_hex_color(cm.color, ImVec4(0.88f, 0.90f, 0.94f, 1.0f));
+            ImGui::PushID(cm.id);
+
+            draw_avatar_circle(cm.by, authorCol, 13.0f);
+            ImGui::SameLine(0, 10);
+            ImGui::BeginGroup();
+            if (g_fontBold) ImGui::PushFont(g_fontBold);
+            ImGui::TextColored(authorCol, "%s", cm.by.c_str());
+            if (g_fontBold) ImGui::PopFont();
+            ImGui::SameLine(0, 8);
+            ImGui::TextDisabled("%s", cm.time.c_str());
+
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, isMe ? ImVec4(0.165f, 0.165f, 0.184f, 1.0f) : ImVec4(0.129f, 0.129f, 0.145f, 1.0f));
+            ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.0f);
+            ImGui::BeginChild("##msg_bubble", ImVec2(ImGui::GetContentRegionAvail().x - 6.0f, 0),
+                              ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
+            ImGui::TextWrapped("%s", cm.text.c_str());
+            ImGui::EndChild();
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
+            ImGui::EndGroup();
+
+            ImGui::Spacing();
+            ImGui::PopID();
+        }
+    }
+    if (g_chatScrollBottom) {
+        ImGui::SetScrollHereY(1.0f);
+        g_chatScrollBottom = false;
+    }
+    ImGui::EndChild();
+
+    // Bottom rounded input bar + automatic refocus after Enter (disabled offline)
+    ImGui::Spacing();
+    float availW = ImGui::GetContentRegionAvail().x;
+    ImGui::BeginDisabled(!isOnline);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 10.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12.0f, 7.0f));
+    if (g_chatRefocus && isOnline) {
+        ImGui::SetKeyboardFocusHere();
+        g_chatRefocus = false;
+    }
+    ImGui::SetNextItemWidth(availW - 86.0f);
+    bool enter = ImGui::InputTextWithHint("##chat_in", isOnline ? "Digite a mensagem..." : "Chat indisponivel offline",
+                                          g_chatInput, sizeof(g_chatInput), ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine(0, 8);
+    bool sendClick = ImGui::Button("Enviar", ImVec2(78.0f, 0));
+    ImGui::PopStyleVar(2);
+    ImGui::EndDisabled();
+
+    if (isOnline && (enter || sendClick)) {
+        if (g_chatInput[0]) {
+            send_coop(ctx, "{\"t\":\"coop\",\"action\":\"chat.send\",\"data\":{\"text\":\"" +
+                      json_escape(g_chatInput) + "\"}}");
+            g_chatInput[0] = 0;
+            g_chatScrollBottom = true;
+        }
+        if (enter) g_chatRefocus = true;
+    }
+
+    if (isOnline)
+        ImGui::TextDisabled("Chat sincronizado");
+    else if (ctx->netState == 1)
+        ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.42f, 1.0f), "Conectando ao chat...");
+    else
+        ImGui::TextDisabled("Offline · conecte-se para enviar mensagens");
+}
+
+// ---------------- TAB 2: VOTACAO ----------------
+static void render_tab_votacao(const FlimImGuiCtx *ctx, const OvState &st, ULONGLONG now64) {
+    bool isOnline = (ctx->netState == 2);
+
+    // Find most recent active poll (if any)
+    int activePollIdx = -1;
+    for (int pi = (int)st.polls.size() - 1; pi >= 0; pi--) {
+        if (!st.polls[pi].closed) { activePollIdx = pi; break; }
+    }
+
+    bool hasClosed = false;
+    for (const auto &pl : st.polls) if (pl.closed) { hasClosed = true; break; }
+
+    bool canClosePoll = false;
+    if (activePollIdx >= 0 && isOnline) {
+        const OvPoll &ap = st.polls[activePollIdx];
+        bool isCreator = (ctx->myId && ctx->myId[0] && !ap.byId.empty() && ap.byId == ctx->myId) ||
+                         (ctx->myName && ctx->myName[0] && ap.by == ctx->myName);
+        canClosePoll = (ctx->isLeader != 0) || isCreator;
+    }
+
+    ImGui::BeginChild("##tab_poll", ImVec2(0, -24), false);
+
+    // Empty state when no polls exist yet
+    if (activePollIdx < 0 && !hasClosed) {
+        ImGui::BeginChild("##poll_empty", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
+        if (isOnline)
+            ImGui::TextDisabled("Nenhuma enquete nesta sessao. Crie uma abaixo para decidir com a sala.");
+        else
+            ImGui::TextDisabled("Conecte-se a uma sala para criar ou votar em enquetes.");
+        ImGui::EndChild();
+        ImGui::Spacing();
+    }
+
+    // Active poll hero card
+    if (activePollIdx >= 0) {
+        const OvPoll &pl = st.polls[activePollIdx];
+        ImGui::PushID(pl.id);
+        ImGui::BeginChild("##active_poll_card", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
+        ImGui::TextDisabled("Enquete ativa · por %s%s", pl.by.c_str(), pl.blind ? " · voto anonimo" : "");
+        if (g_fontLg) ImGui::PushFont(g_fontLg);
+        ImGui::TextWrapped("%s", pl.question.c_str());
+        if (g_fontLg) ImGui::PopFont();
+
+        // Live countdown updated every second from receivedAt
+        if (pl.closesInSec > 0) {
+            int elapsed = (int)((now64 >= pl.receivedAt) ? ((now64 - pl.receivedAt) / 1000) : 0);
+            int rem = pl.closesInSec - elapsed;
+            if (rem < 0) rem = 0;
+            ImGui::Text("Encerrando em %d s", rem);
+        } else {
+            ImGui::TextDisabled("Encerramento manual · %d votos", pl.votedCount);
+        }
+        ImGui::Spacing();
+
+        int totalVotes = 0;
+        for (int c : pl.counts) totalVotes += c;
+
+        for (size_t oi = 0; oi < pl.options.size(); oi++) {
+            bool mine = (pl.myVote == (int)oi);
+            int cnt = (!pl.counts.empty() && oi < pl.counts.size()) ? pl.counts[oi] : -1;
+            float frac = (cnt >= 0 && totalVotes > 0) ? ((float)cnt / (float)totalVotes) : 0.0f;
+
+            ImGui::PushID((int)oi);
+            if (mine && g_fontBold) ImGui::PushFont(g_fontBold);
+            ImGui::Text("%s%s", mine ? "• " : "", pl.options[oi].c_str());
+            if (mine && g_fontBold) ImGui::PopFont();
+
+            char statTxt[48];
+            if (cnt >= 0) {
+                int pct = totalVotes > 0 ? (int)(frac * 100.0f + 0.5f) : 0;
+                snprintf(statTxt, sizeof(statTxt), "%d votos · %d%%", cnt, pct);
+            } else {
+                snprintf(statTxt, sizeof(statTxt), "%s", mine ? "seu voto" : (isOnline ? "clique para votar" : "offline"));
+            }
+            float sw = ImGui::CalcTextSize(statTxt).x;
+            ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - sw);
+            ImGui::TextDisabled("%s", statTxt);
+
+            ImVec2 barPos = ImGui::GetCursorScreenPos();
+            float barW = ImGui::GetContentRegionAvail().x;
+            float barH = 12.0f;
+            ImGui::BeginDisabled(!isOnline);
+            if (ImGui::InvisibleButton("##vote_bar", ImVec2(barW, barH + 4.0f)) && isOnline) {
+                send_coop(ctx, "{\"t\":\"coop\",\"action\":\"poll.vote\",\"data\":{\"pollId\":" +
+                          std::to_string(pl.id) + ",\"optionIdx\":" + std::to_string(oi) + "}}");
+            }
+            ImGui::EndDisabled();
+            bool hov = isOnline && ImGui::IsItemHovered();
+            ImDrawList *dl = ImGui::GetWindowDrawList();
+            ImU32 trackCol = hov ? IM_COL32(62, 62, 70, 255) : IM_COL32(48, 48, 55, 255);
+            dl->AddRectFilled(barPos, ImVec2(barPos.x + barW, barPos.y + barH), trackCol, 6.0f);
+            float fillW = (cnt >= 0) ? (barW * frac) : (mine ? barW : 0.0f);
+            if (fillW > 2.0f) {
+                ImU32 fillCol = mine ? IM_COL32(230, 230, 236, 255) : IM_COL32(175, 175, 185, 255);
+                dl->AddRectFilled(barPos, ImVec2(barPos.x + fillW, barPos.y + barH), fillCol, 6.0f);
+            }
+            ImGui::Spacing();
+            ImGui::PopID();
+        }
+
+        ImGui::EndChild();
+        ImGui::PopID();
+        ImGui::Spacing();
+    }
+
+    // Action row: Criar enquete + | Encerrar enquete
+    float halfW = (ImGui::GetContentRegionAvail().x - 10.0f) * 0.5f;
+    ImGui::BeginDisabled(!isOnline);
+    if (draw_pill_button(g_showNewPollForm ? "Fechar formulario" : "Criar enquete +", !g_showNewPollForm, ImVec2(halfW, 32.0f))) {
+        g_showNewPollForm = !g_showNewPollForm;
+    }
+    ImGui::EndDisabled();
+    if (!isOnline && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Conecte-se a uma sala para criar enquetes.");
+    }
+
+    ImGui::SameLine(0, 10);
+    ImGui::BeginDisabled(!canClosePoll);
+    if (draw_pill_button("Encerrar enquete", false, ImVec2(halfW, 32.0f)) && canClosePoll && activePollIdx >= 0) {
+        send_coop(ctx, "{\"t\":\"coop\",\"action\":\"poll.close\",\"data\":{\"pollId\":" +
+                  std::to_string(st.polls[activePollIdx].id) + "}}");
+    }
+    ImGui::EndDisabled();
+    if (!canClosePoll && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        if (!isOnline)
+            ImGui::SetTooltip("Disponivel apenas quando conectado.");
+        else if (activePollIdx < 0)
+            ImGui::SetTooltip("Nenhuma enquete ativa no momento.");
+        else
+            ImGui::SetTooltip("Apenas o host ou criador pode encerrar esta enquete.");
+    }
+
+    // Inline form to create a new poll (dynamic 2 to 4 options)
+    if (isOnline && (g_showNewPollForm || activePollIdx < 0)) {
+        ImGui::Spacing();
+        ImGui::BeginChild("##new_poll_form", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
+        ImGui::TextDisabled("Nova enquete (%d opcoes)", g_pollOptCount);
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+        ImGui::InputTextWithHint("##pq", "Pergunta da enquete...", g_pollQuestion, sizeof(g_pollQuestion));
+
+        static const char *optHints[4] = { "Opcao A", "Opcao B", "Opcao C", "Opcao D" };
+        for (int oi = 0; oi < g_pollOptCount; oi++) {
+            ImGui::PushID(oi + 800);
+            float rowW = ImGui::GetContentRegionAvail().x;
+            bool canRemove = (oi >= 2 && g_pollOptCount > 2);
+            ImGui::SetNextItemWidth(canRemove ? (rowW - 30.0f) : rowW);
+            ImGui::InputTextWithHint("##popt", optHints[oi], g_pollOpts[oi], sizeof(g_pollOpts[oi]));
+            if (canRemove) {
+                ImGui::SameLine(0, 6);
+                if (ImGui::SmallButton("-")) {
+                    for (int k = oi; k < g_pollOptCount - 1; k++) {
+                        strncpy_s(g_pollOpts[k], sizeof(g_pollOpts[k]), g_pollOpts[k + 1], _TRUNCATE);
+                    }
+                    g_pollOpts[g_pollOptCount - 1][0] = 0;
+                    g_pollOptCount--;
+                    ImGui::PopID();
+                    break;
+                }
+            }
+            ImGui::PopID();
+        }
+        if (g_pollOptCount < 4) {
+            if (ImGui::SmallButton("+ Opcao")) {
+                g_pollOpts[g_pollOptCount][0] = 0;
+                g_pollOptCount++;
+            }
+        }
+
+        ImGui::Spacing();
+        ImGui::Checkbox("Voto anonimo", &g_pollBlind);
+        ImGui::SameLine(0, 14);
+        static const char *durLbls[4] = { "30s", "45s", "60s", "Manual" };
+        ImGui::SetNextItemWidth(84);
+        if (ImGui::BeginCombo("##pdur", durLbls[g_pollDurIdx])) {
+            for (int i = 0; i < 4; i++) {
+                if (ImGui::Selectable(durLbls[i], g_pollDurIdx == i)) g_pollDurIdx = i;
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        bool canLaunch = (g_pollQuestion[0] != 0);
+        ImGui::BeginDisabled(!canLaunch);
+        if (draw_pill_button("Lancar", true) && canLaunch) {
+            std::vector<std::string> opts;
+            for (int oi = 0; oi < g_pollOptCount; oi++) {
+                if (g_pollOpts[oi][0]) opts.push_back(g_pollOpts[oi]);
+            }
+            if (opts.size() < 2) {
+                opts.clear();
+                opts.push_back("Sim");
+                opts.push_back("Nao");
+            }
+            std::string optsJson = "[";
+            for (size_t i = 0; i < opts.size(); i++) {
+                if (i > 0) optsJson += ",";
+                optsJson += "\"" + json_escape(opts[i].c_str()) + "\"";
+            }
+            optsJson += "]";
+            std::string msg = "{\"t\":\"coop\",\"action\":\"poll.create\",\"data\":{\"question\":\"" +
+                json_escape(g_pollQuestion) + "\",\"options\":" + optsJson + ",\"blind\":" +
+                (g_pollBlind ? "true" : "false") + ",\"durationSec\":" + std::to_string(g_pollDurs[g_pollDurIdx]) + "}}";
+            send_coop(ctx, msg);
+            g_pollQuestion[0] = 0;
+            g_showNewPollForm = false;
+        }
+        ImGui::EndDisabled();
+        ImGui::EndChild();
+    }
+
+    // Previous closed polls
+    if (hasClosed) {
+        ImGui::Spacing();
+        ImGui::TextDisabled("Enquetes anteriores");
+        for (int pi = (int)st.polls.size() - 1; pi >= 0; pi--) {
+            const OvPoll &pl = st.polls[pi];
+            if (!pl.closed) continue;
+            ImGui::PushID(pl.id + 5000);
+            ImGui::BeginChild("##closed_poll", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
+            ImGui::TextWrapped("%s", pl.question.c_str());
+            ImGui::TextDisabled("(%d votos · por %s)", pl.votedCount, pl.by.c_str());
+            for (size_t oi = 0; oi < pl.options.size(); oi++) {
+                if (oi > 0) ImGui::SameLine(0, 12);
+                int cnt = (!pl.counts.empty() && oi < pl.counts.size()) ? pl.counts[oi] : 0;
+                ImGui::TextDisabled("%s: %d", pl.options[oi].c_str(), cnt);
+            }
+            ImGui::EndChild();
+            ImGui::PopID();
+        }
+    }
+
+    ImGui::EndChild();
+    ImGui::Separator();
+    if (activePollIdx >= 0)
+        ImGui::TextDisabled("Total: %d votos · Visivel apenas para colaboradores", st.polls[activePollIdx].votedCount);
+    else if (isOnline)
+        ImGui::TextDisabled("Nenhuma enquete ativa no momento");
+    else
+        ImGui::TextDisabled("Votacao offline");
+}
+
+// ---------------- TAB 3: HISTORICO ----------------
+static void render_tab_historico(const FlimImGuiCtx *ctx, const OvState &st, ULONGLONG now64) {
+    bool isOnline = (ctx->netState == 2);
+
+    if (g_fontBold) ImGui::PushFont(g_fontBold);
+    ImGui::TextUnformatted("Historico · Log de eventos");
+    if (g_fontBold) ImGui::PopFont();
+    ImGui::TextDisabled("Registro de atividades da sessao - somente leitura");
+
+    if (!st.notice.empty() && now64 < st.noticeUntil) {
+        ImVec4 nCol = st.noticeErr ? ImVec4(0.95f, 0.48f, 0.48f, 1.0f) : ImVec4(0.55f, 0.90f, 0.65f, 1.0f);
+        ImGui::TextColored(nCol, "%s", st.notice.c_str());
+    }
+    ImGui::Spacing();
+
+    ImGui::BeginChild("##hist_feed", ImVec2(0, -40), false);
+    if (st.history.empty()) {
+        if (isOnline)
+            ImGui::TextDisabled("Nenhum evento registrado ainda.");
+        else
+            ImGui::TextDisabled("Conecte-se a uma sala para acompanhar o historico de eventos.");
+    } else {
+        for (int hi = (int)st.history.size() - 1; hi >= 0; hi--) {
+            const OvHistoryItem &ev = st.history[hi];
+            ImVec4 col = parse_hex_color(ev.color, ImVec4(0.88f, 0.90f, 0.94f, 1.0f));
+            ImGui::PushID(ev.id + 7000);
+            ImGui::BeginChild("##ev_card", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
+            if (g_fontBold) ImGui::PushFont(g_fontBold);
+            ImGui::TextColored(col, "%s", ev.by.c_str());
+            if (g_fontBold) ImGui::PopFont();
+            ImGui::SameLine(0, 6);
+            ImGui::TextWrapped("%s", ev.text.c_str());
+            ImGui::TextDisabled("%s", ev.time.c_str());
+            ImGui::EndChild();
+            ImGui::PopID();
+        }
+    }
+    ImGui::EndChild();
+
+    ImGui::Separator();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Total: %d eventos · %d edicoes", (int)st.history.size(), st.totalOps);
+    ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 228);
+
+    ImGui::BeginDisabled(!isOnline);
+    if (draw_pill_button("Atualizar", false) && isOnline) {
+        send_coop(ctx, "{\"t\":\"coop\",\"action\":\"sync\"}");
+    }
+    ImGui::EndDisabled();
+    if (!isOnline && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Disponivel apenas quando conectado.");
+    }
+
+    ImGui::SameLine(0, 6);
+    ImGui::BeginDisabled(!isOnline);
+    if (draw_pill_button("Exportar Markdown", false) && isOnline) {
+        send_coop(ctx, "{\"t\":\"coop\",\"action\":\"export\",\"data\":{\"format\":\"md\"}}");
+    }
+    ImGui::EndDisabled();
+    if (!isOnline && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Disponivel apenas quando conectado.");
+    }
+}
+
+// ---------------- TAB 4: CONFIG (Personalizar + Atalhos) ----------------
+static void render_tab_config(const FlimImGuiCtx *ctx, ULONGLONG now64) {
+    ImGui::BeginChild("##tab_config", ImVec2(0, -18), false);
+
+    // Section 1: Personalizar
+    if (g_fontLg) ImGui::PushFont(g_fontLg);
+    ImGui::TextUnformatted("Personalizar");
+    if (g_fontLg) ImGui::PopFont();
+    ImGui::TextDisabled("Ajuste seu nome e a cor exibida para todos na sala");
+    ImGui::Spacing();
+
+    int curLen = utf8_codepoint_len(g_profName);
+    char cntBuf[16];
+    snprintf(cntBuf, sizeof(cntBuf), "%d/%d", curLen, FLIM_NAME_MAX);
+    float cntW = ImGui::CalcTextSize(cntBuf).x + 10.0f;
+
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - cntW);
+    if (ImGui::InputTextWithHint("##pname", "Seu nome (ate 24 caracteres)...", g_profName, sizeof(g_profName))) {
+        trim_utf8_max_cp(g_profName, FLIM_NAME_MAX);
+        curLen = utf8_codepoint_len(g_profName);
+        snprintf(cntBuf, sizeof(cntBuf), "%d/%d", curLen, FLIM_NAME_MAX);
+    }
+    ImGui::SameLine(0, 8);
+    ImGui::AlignTextToFramePadding();
+    if (curLen >= FLIM_NAME_MAX)
+        ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.42f, 1.0f), "%s", cntBuf);
+    else
+        ImGui::TextDisabled("%s", cntBuf);
+    ImGui::Spacing();
+
+    // Large HSV Color Wheel with inner triangle (original ImGui PickerHueWheel)
+    ImGui::SetNextItemWidth(205.0f);
+    ImGuiColorEditFlags cf = ImGuiColorEditFlags_PickerHueWheel |
+                             ImGuiColorEditFlags_NoAlpha |
+                             ImGuiColorEditFlags_NoSidePreview |
+                             ImGuiColorEditFlags_NoInputs |
+                             ImGuiColorEditFlags_NoLabel;
+    ImGui::ColorPicker3("##fl_wheel", g_profCol, cf);
+
+    ImGui::SameLine(0, 18);
+    ImGui::BeginGroup();
+    int r8 = (int)(g_profCol[0] * 255.0f + 0.5f);
+    int g8 = (int)(g_profCol[1] * 255.0f + 0.5f);
+    int b8 = (int)(g_profCol[2] * 255.0f + 0.5f);
+    ImVec4 previewCol(g_profCol[0], g_profCol[1], g_profCol[2], 1.0f);
+
+    ImGui::TextDisabled("Cor selecionada:");
+    ImGui::ColorButton("##sw", previewCol, ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoPicker, ImVec2(22, 22));
+    ImGui::SameLine(0, 8);
+    if (g_fontBold) ImGui::PushFont(g_fontBold);
+    ImGui::AlignTextToFramePadding();
+    ImGui::Text("#%02X%02X%02X", r8, g8, b8);
+    if (g_fontBold) ImGui::PopFont();
+
+    ImGui::Spacing();
+    ImGui::TextDisabled("Preview:");
+    ImGui::TextColored(previewCol, "[>] %s", g_profName[0] ? g_profName : "Voce");
+    ImGui::TextColored(previewCol, "%s:", g_profName[0] ? g_profName : "Voce");
+    ImGui::SameLine(0, 5);
+    ImGui::TextUnformatted("olha esse 808");
+
+    ImGui::Spacing();
+    ImGui::Spacing();
+    if (draw_pill_button("Aplicar", true, ImVec2(128.0f, 30.0f))) {
+        std::string err;
+        if (!validate_profile_name(g_profName, err)) {
+            g_profSavedMsg = err;
+            g_profSavedErr = true;
+            g_profSavedUntil = now64 + 4000;
+        } else {
+            COLORREF newRgb = RGB(r8, g8, b8);
+            if (ctx->on_apply_profile) ctx->on_apply_profile(g_profName, newRgb);
+            g_profSavedMsg = (ctx->netState == 2) ? "Aplicado!" : "Salvo!";
+            g_profSavedErr = false;
+            g_profSavedUntil = now64 + 3000;
+        }
+    }
+    if (!g_profSavedMsg.empty() && now64 < g_profSavedUntil) {
+        ImVec4 msgCol = g_profSavedErr ? ImVec4(0.95f, 0.48f, 0.48f, 1.0f) : ImVec4(0.55f, 0.90f, 0.65f, 1.0f);
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 190.0f);
+        ImGui::TextColored(msgCol, "%s", g_profSavedMsg.c_str());
+        ImGui::PopTextWrapPos();
+    }
+    ImGui::EndGroup();
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    // Section 2: Atalhos
+    char hHud   = (ctx->hkHud   && *ctx->hkHud)   ? *ctx->hkHud   : 'O';
+    char hChat  = (ctx->hkChat  && *ctx->hkChat)  ? *ctx->hkChat  : 'T';
+    char hClaim = (ctx->hkClaim && *ctx->hkClaim) ? *ctx->hkClaim : 'K';
+    char hNote  = (ctx->hkNote  && *ctx->hkNote)  ? *ctx->hkNote  : 'N';
+
+    static const char *hkSlotNames[4] = { "HUD", "Cursor Chat", "Claim", "Sticky Note" };
+    if (g_hkCapturing >= 0 && g_hkCapturing < 4) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            g_hkCapturing = -1;
+        } else {
+            for (int k = 0; k < 26; k++) {
+                if (ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_A + k))) {
+                    char picked = (char)('A' + k);
+                    char *slots[4] = { &hHud, &hChat, &hClaim, &hNote };
+                    int dupIdx = -1;
+                    for (int s = 0; s < 4; s++) {
+                        if (s != g_hkCapturing && *slots[s] == picked) { dupIdx = s; break; }
+                    }
+                    if (dupIdx >= 0) {
+                        char warn[96];
+                        snprintf(warn, sizeof(warn), "Ctrl+Alt+%c ja usado por %s.", picked, hkSlotNames[dupIdx]);
+                        g_hkSavedMsg = warn;
+                        g_hkSavedErr = true;
+                        g_hkSavedUntil = now64 + 3500;
+                    } else {
+                        *slots[g_hkCapturing] = picked;
+                        if (ctx->hkHud)   *ctx->hkHud   = hHud;
+                        if (ctx->hkChat)  *ctx->hkChat  = hChat;
+                        if (ctx->hkClaim) *ctx->hkClaim = hClaim;
+                        if (ctx->hkNote)  *ctx->hkNote  = hNote;
+                        if (ctx->on_save_hotkeys) ctx->on_save_hotkeys(hHud, hChat, hClaim, hNote);
+                        g_hkCapturing = -1;
+                        g_hkSavedMsg = "Atalho salvo!";
+                        g_hkSavedErr = false;
+                        g_hkSavedUntil = now64 + 3000;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    if (g_fontLg) ImGui::PushFont(g_fontLg);
+    ImGui::TextUnformatted("Atalhos");
+    if (g_fontLg) ImGui::PopFont();
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    if (!g_hkSavedMsg.empty() && now64 < g_hkSavedUntil) {
+        ImVec4 hkCol = g_hkSavedErr ? ImVec4(0.95f, 0.48f, 0.48f, 1.0f) : ImVec4(0.55f, 0.90f, 0.65f, 1.0f);
+        ImGui::TextColored(hkCol, "%s", g_hkSavedMsg.c_str());
+    } else {
+        ImGui::TextDisabled("Gerencie os atalhos de teclado da HUD");
+    }
+    ImGui::Spacing();
+
+    auto drawShortcutRow = [&](int slotIdx, const char *comboTxt, const char *desc, bool editable) {
+        ImGui::PushID(slotIdx + 900);
+        ImGui::BeginChild("##hk_row", ImVec2(0, 38.0f), ImGuiChildFlags_Border, ImGuiWindowFlags_NoScrollbar);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.09f, 0.09f, 0.10f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.09f, 0.09f, 0.10f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.09f, 0.09f, 0.10f, 1.0f));
+        if (editable && g_hkCapturing == slotIdx) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.85f, 0.40f, 1.0f));
+            ImGui::Button("Aperte A-Z...", ImVec2(116.0f, 24.0f));
+            ImGui::PopStyleColor();
+        } else {
+            ImGui::Button(comboTxt, ImVec2(116.0f, 24.0f));
+        }
+        ImGui::PopStyleColor(3);
+        ImGui::PopStyleVar();
+
+        ImGui::SameLine(0, 12);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(desc);
+
+        ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 94.0f);
+        if (editable) {
+            if (draw_pill_button(g_hkCapturing == slotIdx ? "Cancelar" : "Remapear", false, ImVec2(88.0f, 24.0f))) {
+                g_hkCapturing = (g_hkCapturing == slotIdx) ? -1 : slotIdx;
+            }
+        } else {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("Fixo");
+        }
+        ImGui::EndChild();
+        ImGui::PopID();
+    };
+
+    char bHud[24], bChat[24], bClaim[24], bNote[24];
+    snprintf(bHud,   sizeof(bHud),   "Ctrl+Alt+%c", hHud);
+    snprintf(bChat,  sizeof(bChat),  "Ctrl+Alt+%c", hChat);
+    snprintf(bClaim, sizeof(bClaim), "Ctrl+Alt+%c", hClaim);
+    snprintf(bNote,  sizeof(bNote),  "Ctrl+Alt+%c", hNote);
+
+    drawShortcutRow(0,  bHud,              "Expandir / recolher HUD", true);
+    drawShortcutRow(1,  bChat,             "Cursor Chat",             true);
+    drawShortcutRow(2,  bClaim,            "Claim (pattern/bloco)",   true);
+    drawShortcutRow(3,  bNote,             "Sticky Note na grade",    true);
+    drawShortcutRow(-1, "Ctrl+Alt+Clique", "Ping visual na grade",    false);
+
+    ImGui::Spacing();
+    if (draw_pill_button("Restaurar padroes", false)) {
+        g_hkCapturing = -1;
+        if (ctx->hkHud)   *ctx->hkHud   = 'O';
+        if (ctx->hkChat)  *ctx->hkChat  = 'T';
+        if (ctx->hkClaim) *ctx->hkClaim = 'K';
+        if (ctx->hkNote)  *ctx->hkNote  = 'N';
+        if (ctx->on_save_hotkeys) ctx->on_save_hotkeys('O', 'T', 'K', 'N');
+        g_hkSavedMsg = "Padroes restaurados (O, T, K, N)!";
+        g_hkSavedErr = false;
+        g_hkSavedUntil = now64 + 3000;
+    }
+    ImGui::EndChild();
+}
+
 // ---------------- Render HUD + 5 Tabs ----------------
 extern "C" int flim_imgui_render(const FlimImGuiCtx *ctx) {
-    if (!g_initOk || !g_rtv || !ctx || g_inRender || g_curW <= 0 || g_curH <= 0) return FLIM_ACT_NONE;
+    if (!g_initOk || !ctx || g_inRender || g_curW <= 0 || g_curH <= 0) return FLIM_ACT_NONE;
+    if (g_deviceLost || !g_rtv || !g_swap || !g_d3dCtx) {
+        if (!recreate_dx11_device() || !g_rtv) return FLIM_ACT_NONE;
+    }
+
     g_inRender = 1;
     int deferredAct = FLIM_ACT_NONE;
     g_hdrBtnCount = 0;
 
     if (!g_profLoaded) {
         strncpy_s(g_profName, sizeof(g_profName), ctx->myName ? ctx->myName : "", _TRUNCATE);
+        trim_utf8_max_cp(g_profName, FLIM_NAME_MAX);
         if (ctx->myColorRgb) {
             g_profCol[0] = GetRValue(*ctx->myColorRgb) / 255.0f;
             g_profCol[1] = GetGValue(*ctx->myColorRgb) / 255.0f;
             g_profCol[2] = GetBValue(*ctx->myColorRgb) / 255.0f;
         }
         g_profLoaded = true;
+    }
+
+    refresh_cached_state(ctx);
+    ULONGLONG now64 = GetTickCount64();
+
+    if ((int)g_ovCache.chat.size() > g_lastChatCount) {
+        g_lastChatCount = (int)g_ovCache.chat.size();
+        g_chatScrollBottom = true;
     }
 
     ImGui_ImplDX11_NewFrame();
@@ -963,80 +2211,8 @@ extern "C" int flim_imgui_render(const FlimImGuiCtx *ctx) {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ctx->expanded ? ImVec2(14.0f, 10.0f) : ImVec2(10.0f, 6.0f));
     ImGui::Begin("##flim_hud", nullptr, wflags);
 
-    auto peers = parse_peers_json(ctx->peersJson);
-    ULONGLONG now64 = GetTickCount64();
+    render_header(ctx, g_peersCache, deferredAct);
 
-    // ---- Top Header Bar (entire non-button area is draggable via HTCAPTION) ----
-    {
-        float hdrTopY = ImGui::GetCursorPosY();
-        if (g_fontLg) ImGui::PushFont(g_fontLg);
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted("flim");
-        if (g_fontLg) ImGui::PopFont();
-        if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) deferredAct = FLIM_ACT_OPEN_MENU;
-
-        // Status indicator dot + compact status summary
-        ImGui::SameLine(0, 10);
-        ImVec2 dotPos = ImGui::GetCursorScreenPos();
-        ImU32 dotCol = (ctx->netState == 2) ? IM_COL32(110, 215, 145, 255)
-                     : (ctx->netState == 1) ? IM_COL32(235, 195, 95, 255)
-                                            : IM_COL32(130, 130, 142, 255);
-        ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(dotPos.x + 4.0f, dotPos.y + 11.0f), 3.5f, dotCol, 16);
-        ImGui::Dummy(ImVec2(10.0f, 18.0f));
-        ImGui::SameLine(0, 4);
-
-        char stBuf[128];
-        if (ctx->netState == 2) {
-            int pc = (int)peers.size();
-            if (ctx->pingMs >= 0)
-                snprintf(stBuf, sizeof(stBuf), "%s · %d part. · %ldms",
-                         ctx->isLeader ? "Host" : "Membro", pc > 0 ? pc : 1, ctx->pingMs);
-            else
-                snprintf(stBuf, sizeof(stBuf), "%s · %d part.",
-                         ctx->isLeader ? "Host" : "Membro", pc > 0 ? pc : 1);
-        } else {
-            snprintf(stBuf, sizeof(stBuf), "%s", ctx->statusUtf8 ? ctx->statusUtf8 : "offline");
-        }
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("%s", stBuf);
-        if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) deferredAct = FLIM_ACT_OPEN_MENU;
-
-        // Right-aligned action buttons: [Host] [Conectar/Sair] [Recolher/Expandir]
-        float btnH = 24.0f;
-        float wToggle = ctx->expanded ? 74.0f : 74.0f;
-        float wConn   = (ctx->netState == 2 || ctx->netState == 1) ? 52.0f : 74.0f;
-        float wHost   = (ctx->netState == 0) ? 50.0f : 0.0f;
-        float rightEdge = (float)g_curW - (ctx->expanded ? 14.0f : 10.0f);
-        float startX = rightEdge - wToggle - 6.0f - wConn - (wHost > 0 ? (wHost + 6.0f) : 0.0f);
-        if (startX > ImGui::GetCursorPosX() + 6.0f) ImGui::SameLine(startX);
-        else ImGui::SameLine();
-
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f, 3.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f);
-
-        if (ctx->netState == 0) {
-            if (ImGui::Button("Host", ImVec2(wHost, btnH))) {
-                deferredAct = (GetKeyState(VK_CONTROL) < 0) ? FLIM_ACT_HOST_CTRL : FLIM_ACT_HOST;
-            }
-            record_hdr_btn();
-            ImGui::SameLine(0, 6);
-        }
-
-        const char *btnLbl = (ctx->netState == 2 || ctx->netState == 1) ? "Sair" : "Conectar";
-        if (ImGui::Button(btnLbl, ImVec2(wConn, btnH))) deferredAct = FLIM_ACT_CONNECT;
-        record_hdr_btn();
-
-        ImGui::SameLine(0, 6);
-        if (ImGui::Button(ctx->expanded ? "Recolher" : "Expandir", ImVec2(wToggle, btnH))) {
-            deferredAct = FLIM_ACT_TOGGLE_EXPAND;
-        }
-        record_hdr_btn();
-
-        ImGui::PopStyleVar(2);
-        g_hdrHeight = ctx->expanded ? (int)(hdrTopY + 34.0f) : g_curH;
-    }
-
-    // ---- Expanded 5-tab panel ----
     if (ctx->expanded) {
         ImGui::Spacing();
         ImGui::Separator();
@@ -1052,752 +2228,19 @@ extern "C" int flim_imgui_render(const FlimImGuiCtx *ctx) {
             if (draw_pill_button(tabNames[ti], g_activeTab == ti, ImVec2(tabW, 28.0f))) {
                 g_activeTab = ti;
                 if (ti != 4) g_hkCapturing = -1;
+                if (ti != 0) { g_confirmAction.clear(); g_confirmTargetId.clear(); }
             }
         }
         if (g_activeTab != 4) g_hkCapturing = -1;
         ImGui::Spacing();
 
-        // U9 Lag-aware nudge banner
-        if (ctx->lagNudgeActive && *ctx->lagNudgeActive) {
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.18f, 0.15f, 0.10f, 1.0f));
-            ImGui::BeginChild("##u9_nudge", ImVec2(0, 30), ImGuiChildFlags_Border, ImGuiWindowFlags_NoScrollbar);
-            ImGui::TextUnformatted("[!] Ping >150ms ha 10s: considere alternar turnos");
-            ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 24);
-            if (ImGui::SmallButton("x##u9")) {
-                if (ctx->lagNudgeDismissed) *ctx->lagNudgeDismissed = 1;
-                *ctx->lagNudgeActive = 0;
-            }
-            ImGui::EndChild();
-            ImGui::PopStyleColor();
-        }
+        render_banners(ctx, g_ovCache);
 
-        // E6 Missing VSTs local alert banner
-        if (ctx->localMissingVsts && ctx->localMissingVsts[0] &&
-            (!ctx->vstBannerDismissed || !*ctx->vstBannerDismissed)) {
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.20f, 0.12f, 0.12f, 1.0f));
-            ImGui::BeginChild("##e6_vst", ImVec2(0, 30), ImGuiChildFlags_Border, ImGuiWindowFlags_NoScrollbar);
-            ImGui::Text("[VST] Ausentes no seu PC: %s", ctx->localMissingVsts);
-            ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 24);
-            if (ImGui::SmallButton("x##e6") && ctx->vstBannerDismissed) {
-                *ctx->vstBannerDismissed = 1;
-            }
-            ImGui::EndChild();
-            ImGui::PopStyleColor();
-        }
-
-        OvState st;
-        {
-            std::lock_guard<std::mutex> lk(g_ovMtx);
-            st = g_ov;
-        }
-
-        // U7 Claim conflict banner if another peer currently owns our active pattern
-        if (ctx->netState == 2 && ctx->curPat >= 1) {
-            std::string curKey = "pat:" + std::to_string(ctx->curPat);
-            for (const auto &cl : st.claims) {
-                if (cl.key == curKey && ctx->myId && cl.ownerId != ctx->myId) {
-                    bool inQueue = false;
-                    for (const auto &q : cl.queue) if (q.id == ctx->myId) inQueue = true;
-                    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.15f, 0.16f, 0.19f, 1.0f));
-                    ImGui::BeginChild("##u7_claim", ImVec2(0, 30), ImGuiChildFlags_Border, ImGuiWindowFlags_NoScrollbar);
-                    ImVec4 ocol = parse_hex_color(cl.ownerColor, ImVec4(0.95f, 0.85f, 0.45f, 1.0f));
-                    ImGui::Text("[CLAIM] %s em uso por ", cl.label.c_str());
-                    ImGui::SameLine(0, 0);
-                    ImGui::TextColored(ocol, "%s", cl.ownerName.c_str());
-                    if (!cl.queue.empty()) {
-                        ImGui::SameLine();
-                        ImGui::TextDisabled("(fila: %d)", (int)cl.queue.size());
-                    }
-                    ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 92);
-                    if (ImGui::SmallButton(inQueue ? "Sair fila" : "Entrar fila")) {
-                        send_coop(ctx, "{\"t\":\"coop\",\"action\":\"claim.toggle\",\"data\":{\"key\":\"" +
-                                  json_escape(cl.key.c_str()) + "\",\"label\":\"" + json_escape(cl.label.c_str()) + "\"}}");
-                    }
-                    ImGui::EndChild();
-                    ImGui::PopStyleColor();
-                    break;
-                }
-            }
-        }
-
-        if ((int)st.chat.size() > g_lastChatCount) {
-            g_lastChatCount = (int)st.chat.size();
-            g_chatScrollBottom = true;
-        }
-
-        // ---------------- TAB 0: STATUS ----------------
-        if (g_activeTab == 0) {
-            ImGui::BeginChild("##tab_status", ImVec2(0, -24), false);
-
-            if (!st.catchup.empty()) {
-                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.16f, 0.15f, 0.11f, 1.0f));
-                ImGui::BeginChild("##catchup", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
-                ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.45f, 1.0f), "[RESUMO] %s", st.catchup.c_str());
-                ImGui::EndChild();
-                ImGui::PopStyleColor();
-                ImGui::Spacing();
-            }
-
-            // Section: PARTICIPANTES
-            draw_section_header("PARTICIPANTES");
-            if (ctx->netState == 2 && ctx->isLeader) {
-                ImGui::SameLine();
-                if (draw_pill_button("Gerar convite curto", false)) {
-                    send_coop(ctx, "{\"t\":\"coop\",\"action\":\"invite.create\",\"data\":{\"oneTime\":true,\"ttlSec\":300}}");
-                }
-                if (!g_invCopiedMsg.empty() && now64 < g_invCopiedUntil) {
-                    ImGui::SameLine();
-                    ImGui::TextColored(ImVec4(0.55f, 0.90f, 0.65f, 1.0f), "%s", g_invCopiedMsg.c_str());
-                }
-            }
-
-            ImGui::BeginChild("##card_peers", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
-            if (ctx->netState == 2 && !peers.empty()) {
-                for (size_t pi = 0; pi < peers.size(); pi++) {
-                    const auto &pr = peers[pi];
-                    ImVec4 col = parse_hex_color(pr.color, ImVec4(0.82f, 0.84f, 0.88f, 1.0f));
-                    bool isMe = (ctx->myId && pr.id == ctx->myId);
-                    ImGui::PushID((int)pi + 200);
-                    draw_avatar_circle(pr.name, col, 14.0f);
-                    ImGui::SameLine(0, 10);
-                    ImGui::BeginGroup();
-                    if (g_fontBold) ImGui::PushFont(g_fontBold);
-                    ImGui::TextColored(col, "%s", pr.name.c_str());
-                    if (g_fontBold) ImGui::PopFont();
-                    ImGui::SameLine();
-                    ImGui::TextDisabled("%s", pr.role == "leader" ? (isMe ? "Host · voce" : "Host") : (isMe ? "Membro · voce" : "Membro"));
-                    ImGui::EndGroup();
-
-                    if (ctx->isLeader && !isMe) {
-                        ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 154);
-                        if (ImGui::SmallButton("Passar host")) {
-                            send_coop(ctx, "{\"t\":\"coop\",\"action\":\"host.transfer\",\"data\":{\"targetId\":\"" +
-                                      json_escape(pr.id.c_str()) + "\"}}");
-                        }
-                        ImGui::SameLine(0, 6);
-                        if (ImGui::SmallButton("Remover")) {
-                            send_coop(ctx, "{\"t\":\"coop\",\"action\":\"peer.kick\",\"data\":{\"targetId\":\"" +
-                                      json_escape(pr.id.c_str()) + "\"}}");
-                        }
-                    }
-                    ImGui::PopID();
-                }
-
-                // Active short invites (host only)
-                if (ctx->isLeader && !st.invites.empty()) {
-                    bool anyInv = false;
-                    for (const auto &iv : st.invites) {
-                        int rem = iv.leftSec - (int)((now64 >= iv.receivedAt) ? ((now64 - iv.receivedAt) / 1000) : 0);
-                        if (rem > 0) { anyInv = true; break; }
-                    }
-                    if (anyInv) {
-                        ImGui::Separator();
-                        for (size_t ii = 0; ii < st.invites.size(); ii++) {
-                            const auto &iv = st.invites[ii];
-                            int rem = iv.leftSec - (int)((now64 >= iv.receivedAt) ? ((now64 - iv.receivedAt) / 1000) : 0);
-                            if (rem <= 0) continue;
-                            std::string disp = iv.code.size() == 6 ? (iv.code.substr(0, 3) + "-" + iv.code.substr(3)) : iv.code;
-                            ImGui::PushID((int)ii + 600);
-                            ImGui::Text("Convite %s", disp.c_str());
-                            ImGui::SameLine();
-                            ImGui::TextDisabled("(%ds)", rem);
-                            ImGui::SameLine();
-                            if (ImGui::SmallButton("Copiar link")) {
-                                std::string full = (ctx->baseLinkUrl && ctx->baseLinkUrl[0])
-                                    ? (std::string(ctx->baseLinkUrl) + "/i/" + iv.code)
-                                    : disp;
-                                copy_utf8_to_clipboard(full);
-                                g_invCopiedMsg = "Link copiado!";
-                                g_invCopiedUntil = now64 + 3000;
-                            }
-                            ImGui::SameLine(0, 4);
-                            if (ImGui::SmallButton("Copiar cod")) {
-                                copy_utf8_to_clipboard(disp);
-                                g_invCopiedMsg = "Codigo copiado!";
-                                g_invCopiedUntil = now64 + 3000;
-                            }
-                            ImGui::SameLine(0, 4);
-                            if (ImGui::SmallButton("x")) {
-                                send_coop(ctx, "{\"t\":\"coop\",\"action\":\"invite.revoke\",\"data\":{\"code\":\"" +
-                                          json_escape(iv.code.c_str()) + "\"}}");
-                            }
-                            ImGui::PopID();
-                        }
-                    }
-                }
-            } else {
-                ImGui::TextDisabled("Offline. Clique em Conectar ou Host na barra superior.");
-            }
-            ImGui::EndChild();
-
-            // Section: STICKY NOTES
-            if (ctx->netState == 2) {
-                ImGui::Spacing();
-                draw_section_header("STICKY NOTES");
-                if (ctx->showGridNotes) {
-                    ImGui::SameLine();
-                    bool showPins = (*ctx->showGridNotes != 0);
-                    if (ImGui::Checkbox("Mostrar pins##grid_notes", &showPins)) {
-                        *ctx->showGridNotes = showPins ? 1 : 0;
-                        if (ctx->on_toggle_grid_notes) ctx->on_toggle_grid_notes(*ctx->showGridNotes);
-                    }
-                }
-
-                if (st.notes.empty()) {
-                    ImGui::BeginChild("##card_notes_empty", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
-                    char hkN = (ctx->hkNote && *ctx->hkNote) ? *ctx->hkNote : 'N';
-                    ImGui::TextDisabled("Nenhuma nota fixada. Use Ctrl+Alt+%c na Playlist ou Piano Roll.", hkN);
-                    ImGui::EndChild();
-                } else {
-                    for (int ni = (int)st.notes.size() - 1; ni >= 0; ni--) {
-                        const auto &nt = st.notes[ni];
-                        ImGui::PushID(nt.id + 1200);
-                        ImGui::BeginChild("##note_card", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
-                        char loc[32];
-                        if (nt.w == "pl") snprintf(loc, sizeof(loc), "PL c.%d", nt.x >= 0 ? (nt.x / 384 + 1) : 1);
-                        else snprintf(loc, sizeof(loc), "Pat %d", nt.p);
-                        ImVec4 ncol = parse_hex_color(nt.color, ImVec4(0.95f, 0.85f, 0.45f, 1.0f));
-                        bool canDel = ctx->isLeader || (ctx->myId && nt.fromId == ctx->myId);
-                        if (canDel) {
-                            ImGui::PushTextWrapPos(ImGui::GetContentRegionAvail().x - 28.0f);
-                            ImGui::TextUnformatted(nt.text.c_str());
-                            ImGui::PopTextWrapPos();
-                            ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 22.0f);
-                            if (ImGui::SmallButton("x")) {
-                                send_coop(ctx, "{\"t\":\"coop\",\"action\":\"note.del\",\"data\":{\"id\":" +
-                                          std::to_string(nt.id) + "}}");
-                            }
-                        } else {
-                            ImGui::TextWrapped("%s", nt.text.c_str());
-                        }
-                        ImGui::TextColored(ncol, "%s", nt.by.c_str());
-                        ImGui::SameLine();
-                        ImGui::TextDisabled("· %s · %s", loc, nt.time.c_str());
-                        ImGui::EndChild();
-                        ImGui::PopID();
-                    }
-                }
-            }
-
-            // Section: CLAIMS ATIVOS
-            if (ctx->netState == 2 && !st.claims.empty()) {
-                ImGui::Spacing();
-                draw_section_header("CLAIMS ATIVOS");
-                ImGui::BeginChild("##card_claims", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
-                for (size_t ci = 0; ci < st.claims.size(); ci++) {
-                    const auto &cl = st.claims[ci];
-                    bool isMine = (ctx->myId && cl.ownerId == ctx->myId);
-                    bool inQ = false;
-                    for (const auto &q : cl.queue) if (ctx->myId && q.id == ctx->myId) inQ = true;
-                    ImGui::PushID((int)ci + 400);
-                    ImVec4 ocol = parse_hex_color(cl.ownerColor, ImVec4(0.90f, 0.92f, 0.95f, 1.0f));
-                    ImGui::Text("%s -> ", cl.label.c_str());
-                    ImGui::SameLine(0, 0);
-                    ImGui::TextColored(ocol, "%s", cl.ownerName.c_str());
-                    if (!cl.queue.empty()) {
-                        std::string qstr = " · fila: ";
-                        for (size_t qi = 0; qi < cl.queue.size(); qi++) {
-                            if (qi > 0) qstr += ", ";
-                            qstr += cl.queue[qi].name;
-                        }
-                        ImGui::SameLine();
-                        ImGui::TextDisabled("%s", qstr.c_str());
-                    }
-                    ImGui::SameLine();
-                    const char *btn = isMine ? "Liberar" : (inQ ? "Sair fila" : "Fila");
-                    if (ImGui::SmallButton(btn)) {
-                        send_coop(ctx, "{\"t\":\"coop\",\"action\":\"claim.toggle\",\"data\":{\"key\":\"" +
-                                  json_escape(cl.key.c_str()) + "\",\"label\":\"" + json_escape(cl.label.c_str()) + "\"}}");
-                    }
-                    ImGui::PopID();
-                }
-                ImGui::EndChild();
-            }
-
-            // Section: VSTS AUSENTES
-            if (!st.missingVsts.empty() || (ctx->localMissingVsts && ctx->localMissingVsts[0])) {
-                ImGui::Spacing();
-                draw_section_header("VSTS AUSENTES");
-                ImGui::BeginChild("##card_vsts", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
-                std::string allMissing;
-                if (ctx->localMissingVsts && ctx->localMissingVsts[0]) {
-                    ImGui::TextWrapped("• [Voce] %s", ctx->localMissingVsts);
-                    allMissing += ctx->localMissingVsts;
-                }
-                for (const auto &mv : st.missingVsts) {
-                    if (ctx->myId && mv.userId == ctx->myId) continue;
-                    std::string joined;
-                    for (size_t i = 0; i < mv.plugins.size(); i++) {
-                        if (i > 0) joined += ", ";
-                        joined += mv.plugins[i];
-                    }
-                    ImGui::TextWrapped("• [%s] %s", mv.by.c_str(), joined.c_str());
-                    if (!allMissing.empty()) allMissing += " | ";
-                    allMissing += mv.by + ": " + joined;
-                }
-                if (ctx->netState == 2 && !allMissing.empty()) {
-                    ImGui::Spacing();
-                    if (ImGui::SmallButton("Enviar lista no chat")) {
-                        send_coop(ctx, "{\"t\":\"coop\",\"action\":\"chat.send\",\"data\":{\"text\":\"[VSTs ausentes] " +
-                                  json_escape(allMissing.c_str()) + "\"}}");
-                    }
-                }
-                ImGui::EndChild();
-            }
-
-            ImGui::EndChild();
-            ImGui::Separator();
-            if (ctx->netState == 2 && ctx->pingMs >= 0)
-                ImGui::TextDisabled("Sincronizacao: ativa · Ping %ld ms · %d edicoes", ctx->pingMs, st.totalOps);
-            else if (ctx->netState == 2)
-                ImGui::TextDisabled("Sincronizacao: ativa · %d edicoes", st.totalOps);
-            else
-                ImGui::TextDisabled("Sincronizacao: offline");
-        }
-
-        // ---------------- TAB 1: CHAT ----------------
-        else if (g_activeTab == 1) {
-            ImGui::BeginChild("##chat_feed", ImVec2(0, -56), false);
-            if (st.chat.empty()) {
-                ImGui::Spacing();
-                ImGui::TextDisabled("Nenhuma mensagem ainda. Mande um oi para a sala!");
-            } else {
-                for (const auto &cm : st.chat) {
-                    bool isMe = (ctx->myId && cm.fromId == ctx->myId);
-                    ImVec4 authorCol = parse_hex_color(cm.color, ImVec4(0.88f, 0.90f, 0.94f, 1.0f));
-                    ImGui::PushID(cm.id);
-
-                    draw_avatar_circle(cm.by, authorCol, 13.0f);
-                    ImGui::SameLine(0, 10);
-                    ImGui::BeginGroup();
-                    if (g_fontBold) ImGui::PushFont(g_fontBold);
-                    ImGui::TextColored(authorCol, "%s", cm.by.c_str());
-                    if (g_fontBold) ImGui::PopFont();
-                    ImGui::SameLine(0, 8);
-                    ImGui::TextDisabled("%s", cm.time.c_str());
-
-                    ImGui::PushStyleColor(ImGuiCol_ChildBg, isMe ? ImVec4(0.165f, 0.165f, 0.184f, 1.0f) : ImVec4(0.129f, 0.129f, 0.145f, 1.0f));
-                    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.0f);
-                    ImGui::BeginChild("##msg_bubble", ImVec2(ImGui::GetContentRegionAvail().x - 6.0f, 0),
-                                      ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
-                    ImGui::TextWrapped("%s", cm.text.c_str());
-                    ImGui::EndChild();
-                    ImGui::PopStyleVar();
-                    ImGui::PopStyleColor();
-                    ImGui::EndGroup();
-
-                    ImGui::Spacing();
-                    ImGui::PopID();
-                }
-            }
-            if (g_chatScrollBottom) {
-                ImGui::SetScrollHereY(1.0f);
-                g_chatScrollBottom = false;
-            }
-            ImGui::EndChild();
-
-            // Bottom rounded input bar + automatic refocus after Enter
-            ImGui::Spacing();
-            float availW = ImGui::GetContentRegionAvail().x;
-            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 10.0f);
-            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12.0f, 7.0f));
-            if (g_chatRefocus) {
-                ImGui::SetKeyboardFocusHere();
-                g_chatRefocus = false;
-            }
-            ImGui::SetNextItemWidth(availW - 86.0f);
-            bool enter = ImGui::InputTextWithHint("##chat_in", "Digite a mensagem...", g_chatInput, sizeof(g_chatInput),
-                                                  ImGuiInputTextFlags_EnterReturnsTrue);
-            ImGui::SameLine(0, 8);
-            bool sendClick = ImGui::Button("Enviar", ImVec2(78.0f, 0));
-            ImGui::PopStyleVar(2);
-
-            if (enter || sendClick) {
-                if (g_chatInput[0] && ctx->netState == 2) {
-                    send_coop(ctx, "{\"t\":\"coop\",\"action\":\"chat.send\",\"data\":{\"text\":\"" +
-                              json_escape(g_chatInput) + "\"}}");
-                    g_chatInput[0] = 0;
-                    g_chatScrollBottom = true;
-                }
-                if (enter) g_chatRefocus = true;
-            }
-            ImGui::TextDisabled("Chat sincronizado");
-        }
-
-        // ---------------- TAB 2: VOTACAO ----------------
-        else if (g_activeTab == 2) {
-            // Find most recent active poll (if any)
-            int activePollIdx = -1;
-            for (int pi = (int)st.polls.size() - 1; pi >= 0; pi--) {
-                if (!st.polls[pi].closed) { activePollIdx = pi; break; }
-            }
-
-            ImGui::BeginChild("##tab_poll", ImVec2(0, -24), false);
-
-            // Active poll hero card
-            if (activePollIdx >= 0) {
-                const OvPoll &pl = st.polls[activePollIdx];
-                ImGui::PushID(pl.id);
-                ImGui::BeginChild("##active_poll_card", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
-                ImGui::TextDisabled("Enquete ativa%s", pl.blind ? " · voto anonimo" : "");
-                if (g_fontLg) ImGui::PushFont(g_fontLg);
-                ImGui::TextWrapped("%s", pl.question.c_str());
-                if (g_fontLg) ImGui::PopFont();
-
-                // Live countdown updated every second from receivedAt
-                if (pl.closesInSec > 0) {
-                    int elapsed = (int)((now64 >= pl.receivedAt) ? ((now64 - pl.receivedAt) / 1000) : 0);
-                    int rem = pl.closesInSec - elapsed;
-                    if (rem < 0) rem = 0;
-                    ImGui::Text("Encerrando em %d s", rem);
-                } else {
-                    ImGui::TextDisabled("Encerramento manual · %d votos", pl.votedCount);
-                }
-                ImGui::Spacing();
-
-                int totalVotes = 0;
-                for (int c : pl.counts) totalVotes += c;
-
-                for (size_t oi = 0; oi < pl.options.size(); oi++) {
-                    bool mine = (pl.myVote == (int)oi);
-                    int cnt = (!pl.counts.empty() && oi < pl.counts.size()) ? pl.counts[oi] : -1;
-                    float frac = (cnt >= 0 && totalVotes > 0) ? ((float)cnt / (float)totalVotes) : 0.0f;
-
-                    ImGui::PushID((int)oi);
-                    // Header line: option label on left, votes + % on right
-                    if (mine && g_fontBold) ImGui::PushFont(g_fontBold);
-                    ImGui::Text("%s%s", mine ? "• " : "", pl.options[oi].c_str());
-                    if (mine && g_fontBold) ImGui::PopFont();
-
-                    char statTxt[48];
-                    if (cnt >= 0) {
-                        int pct = totalVotes > 0 ? (int)(frac * 100.0f + 0.5f) : 0;
-                        snprintf(statTxt, sizeof(statTxt), "%d votos · %d%%", cnt, pct);
-                    } else {
-                        snprintf(statTxt, sizeof(statTxt), "%s", mine ? "seu voto" : "clique para votar");
-                    }
-                    float sw = ImGui::CalcTextSize(statTxt).x;
-                    ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - sw);
-                    ImGui::TextDisabled("%s", statTxt);
-
-                    // Clickable horizontal progress bar
-                    ImVec2 barPos = ImGui::GetCursorScreenPos();
-                    float barW = ImGui::GetContentRegionAvail().x;
-                    float barH = 12.0f;
-                    if (ImGui::InvisibleButton("##vote_bar", ImVec2(barW, barH + 4.0f))) {
-                        send_coop(ctx, "{\"t\":\"coop\",\"action\":\"poll.vote\",\"data\":{\"pollId\":" +
-                                  std::to_string(pl.id) + ",\"optionIdx\":" + std::to_string(oi) + "}}");
-                    }
-                    bool hov = ImGui::IsItemHovered();
-                    ImDrawList *dl = ImGui::GetWindowDrawList();
-                    ImU32 trackCol = hov ? IM_COL32(62, 62, 70, 255) : IM_COL32(48, 48, 55, 255);
-                    dl->AddRectFilled(barPos, ImVec2(barPos.x + barW, barPos.y + barH), trackCol, 6.0f);
-                    float fillW = (cnt >= 0) ? (barW * frac) : (mine ? barW : 0.0f);
-                    if (fillW > 2.0f) {
-                        ImU32 fillCol = mine ? IM_COL32(230, 230, 236, 255) : IM_COL32(175, 175, 185, 255);
-                        dl->AddRectFilled(barPos, ImVec2(barPos.x + fillW, barPos.y + barH), fillCol, 6.0f);
-                    }
-                    ImGui::Spacing();
-                    ImGui::PopID();
-                }
-
-                ImGui::EndChild();
-                ImGui::PopID();
-                ImGui::Spacing();
-            }
-
-            // Action row: Criar enquete + | Encerrar enquete
-            float halfW = (ImGui::GetContentRegionAvail().x - 10.0f) * 0.5f;
-            if (draw_pill_button(g_showNewPollForm ? "Fechar formulario" : "Criar enquete +", !g_showNewPollForm, ImVec2(halfW, 32.0f))) {
-                g_showNewPollForm = !g_showNewPollForm;
-            }
-            ImGui::SameLine(0, 10);
-            if (activePollIdx < 0) ImGui::BeginDisabled();
-            if (draw_pill_button("Encerrar enquete", false, ImVec2(halfW, 32.0f)) && activePollIdx >= 0) {
-                send_coop(ctx, "{\"t\":\"coop\",\"action\":\"poll.close\",\"data\":{\"pollId\":" +
-                          std::to_string(st.polls[activePollIdx].id) + "}}");
-            }
-            if (activePollIdx < 0) ImGui::EndDisabled();
-
-            // Inline form to create a new poll
-            if (g_showNewPollForm || activePollIdx < 0) {
-                ImGui::Spacing();
-                ImGui::BeginChild("##new_poll_form", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
-                ImGui::TextDisabled("Nova enquete");
-                ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-                ImGui::InputTextWithHint("##pq", "Pergunta da enquete...", g_pollQuestion, sizeof(g_pollQuestion));
-
-                float optW = (ImGui::GetContentRegionAvail().x - 8.0f) * 0.5f;
-                ImGui::SetNextItemWidth(optW);
-                ImGui::InputTextWithHint("##poa", "Opcao A", g_pollOptA, sizeof(g_pollOptA));
-                ImGui::SameLine(0, 8);
-                ImGui::SetNextItemWidth(optW);
-                ImGui::InputTextWithHint("##pob", "Opcao B", g_pollOptB, sizeof(g_pollOptB));
-
-                ImGui::Checkbox("Voto anonimo", &g_pollBlind);
-                ImGui::SameLine(0, 14);
-                static const char *durLbls[4] = { "30s", "45s", "60s", "Manual" };
-                ImGui::SetNextItemWidth(84);
-                if (ImGui::BeginCombo("##pdur", durLbls[g_pollDurIdx])) {
-                    for (int i = 0; i < 4; i++) {
-                        if (ImGui::Selectable(durLbls[i], g_pollDurIdx == i)) g_pollDurIdx = i;
-                    }
-                    ImGui::EndCombo();
-                }
-                ImGui::SameLine();
-                if (draw_pill_button("Lancar", true) && g_pollQuestion[0] && ctx->netState == 2) {
-                    std::string msg = "{\"t\":\"coop\",\"action\":\"poll.create\",\"data\":{\"question\":\"" +
-                        json_escape(g_pollQuestion) + "\",\"options\":[\"" +
-                        json_escape(g_pollOptA[0] ? g_pollOptA : "Sim") + "\",\"" +
-                        json_escape(g_pollOptB[0] ? g_pollOptB : "Nao") + "\"],\"blind\":" +
-                        (g_pollBlind ? "true" : "false") + ",\"durationSec\":" + std::to_string(g_pollDurs[g_pollDurIdx]) + "}}";
-                    send_coop(ctx, msg);
-                    g_pollQuestion[0] = 0;
-                    g_showNewPollForm = false;
-                }
-                ImGui::EndChild();
-            }
-
-            // Previous closed polls
-            bool hasClosed = false;
-            for (const auto &pl : st.polls) if (pl.closed) { hasClosed = true; break; }
-            if (hasClosed) {
-                ImGui::Spacing();
-                ImGui::TextDisabled("Enquetes anteriores");
-                for (int pi = (int)st.polls.size() - 1; pi >= 0; pi--) {
-                    const OvPoll &pl = st.polls[pi];
-                    if (!pl.closed) continue;
-                    ImGui::PushID(pl.id + 5000);
-                    ImGui::BeginChild("##closed_poll", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
-                    ImGui::Text("%s", pl.question.c_str());
-                    ImGui::SameLine();
-                    ImGui::TextDisabled("(%d votos)", pl.votedCount);
-                    for (size_t oi = 0; oi < pl.options.size(); oi++) {
-                        if (oi > 0) ImGui::SameLine(0, 12);
-                        int cnt = (!pl.counts.empty() && oi < pl.counts.size()) ? pl.counts[oi] : 0;
-                        ImGui::TextDisabled("%s: %d", pl.options[oi].c_str(), cnt);
-                    }
-                    ImGui::EndChild();
-                    ImGui::PopID();
-                }
-            }
-
-            ImGui::EndChild();
-            ImGui::Separator();
-            if (activePollIdx >= 0)
-                ImGui::TextDisabled("Total: %d votos · Visivel apenas para colaboradores", st.polls[activePollIdx].votedCount);
-            else
-                ImGui::TextDisabled("Nenhuma enquete ativa no momento");
-        }
-
-        // ---------------- TAB 3: HISTORICO ----------------
-        else if (g_activeTab == 3) {
-            if (g_fontBold) ImGui::PushFont(g_fontBold);
-            ImGui::TextUnformatted("Historico · Log de eventos");
-            if (g_fontBold) ImGui::PopFont();
-            ImGui::TextDisabled("Registro de atividades da sessao - somente leitura");
-            if (!st.notice.empty() && now64 < st.noticeUntil) {
-                ImGui::TextColored(ImVec4(0.55f, 0.90f, 0.65f, 1.0f), "%s", st.notice.c_str());
-            }
-            ImGui::Spacing();
-
-            ImGui::BeginChild("##hist_feed", ImVec2(0, -40), false);
-            if (st.history.empty()) {
-                ImGui::TextDisabled("Nenhum evento registrado ainda.");
-            } else {
-                for (int hi = (int)st.history.size() - 1; hi >= 0; hi--) {
-                    const OvHistoryItem &ev = st.history[hi];
-                    ImVec4 col = parse_hex_color(ev.color, ImVec4(0.88f, 0.90f, 0.94f, 1.0f));
-                    ImGui::PushID(ev.id + 7000);
-                    ImGui::BeginChild("##ev_card", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
-                    if (g_fontBold) ImGui::PushFont(g_fontBold);
-                    ImGui::TextColored(col, "%s", ev.by.c_str());
-                    if (g_fontBold) ImGui::PopFont();
-                    ImGui::SameLine(0, 6);
-                    ImGui::TextWrapped("%s", ev.text.c_str());
-                    ImGui::TextDisabled("%s", ev.time.c_str());
-                    ImGui::EndChild();
-                    ImGui::PopID();
-                }
-            }
-            ImGui::EndChild();
-
-            ImGui::Separator();
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextDisabled("Total: %d eventos · %d edicoes", (int)st.history.size(), st.totalOps);
-            ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 228);
-            if (draw_pill_button("Atualizar", false)) send_coop(ctx, "{\"t\":\"coop\",\"action\":\"sync\"}");
-            ImGui::SameLine(0, 6);
-            if (draw_pill_button("Exportar Markdown", false)) send_coop(ctx, "{\"t\":\"coop\",\"action\":\"export\",\"data\":{\"format\":\"md\"}}");
-        }
-
-        // ---------------- TAB 4: CONFIG (Personalizar + Atalhos) ----------------
-        else if (g_activeTab == 4) {
-            ImGui::BeginChild("##tab_config", ImVec2(0, -18), false);
-
-            // Section 1: Personalizar
-            if (g_fontLg) ImGui::PushFont(g_fontLg);
-            ImGui::TextUnformatted("Personalizar");
-            if (g_fontLg) ImGui::PopFont();
-            ImGui::TextDisabled("Ajuste seu nome e a cor exibida para todos na sala");
-            ImGui::Spacing();
-
-            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-            ImGui::InputTextWithHint("##pname", "Seu nome...", g_profName, sizeof(g_profName));
-            ImGui::Spacing();
-
-            // Large HSV Color Wheel with inner triangle (original ImGui PickerHueWheel)
-            ImGui::SetNextItemWidth(205.0f);
-            ImGuiColorEditFlags cf = ImGuiColorEditFlags_PickerHueWheel |
-                                     ImGuiColorEditFlags_NoAlpha |
-                                     ImGuiColorEditFlags_NoSidePreview |
-                                     ImGuiColorEditFlags_NoInputs |
-                                     ImGuiColorEditFlags_NoLabel;
-            ImGui::ColorPicker3("##fl_wheel", g_profCol, cf);
-
-            ImGui::SameLine(0, 18);
-            ImGui::BeginGroup();
-            int r8 = (int)(g_profCol[0] * 255.0f + 0.5f);
-            int g8 = (int)(g_profCol[1] * 255.0f + 0.5f);
-            int b8 = (int)(g_profCol[2] * 255.0f + 0.5f);
-            ImVec4 previewCol(g_profCol[0], g_profCol[1], g_profCol[2], 1.0f);
-
-            ImGui::TextDisabled("Cor selecionada:");
-            ImGui::ColorButton("##sw", previewCol, ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoPicker, ImVec2(22, 22));
-            ImGui::SameLine(0, 8);
-            if (g_fontBold) ImGui::PushFont(g_fontBold);
-            ImGui::AlignTextToFramePadding();
-            ImGui::Text("#%02X%02X%02X", r8, g8, b8);
-            if (g_fontBold) ImGui::PopFont();
-
-            ImGui::Spacing();
-            ImGui::TextDisabled("Preview:");
-            ImGui::TextColored(previewCol, "[>] %s", g_profName[0] ? g_profName : "Voce");
-            ImGui::TextColored(previewCol, "%s:", g_profName[0] ? g_profName : "Voce");
-            ImGui::SameLine(0, 5);
-            ImGui::TextUnformatted("olha esse 808");
-
-            ImGui::Spacing();
-            ImGui::Spacing();
-            if (draw_pill_button("Aplicar", true, ImVec2(128.0f, 30.0f))) {
-                COLORREF newRgb = RGB(r8, g8, b8);
-                if (ctx->on_apply_profile) ctx->on_apply_profile(g_profName, newRgb);
-                g_profSavedMsg = (ctx->netState == 2) ? "Aplicado!" : "Salvo!";
-                g_profSavedUntil = now64 + 3000;
-            }
-            if (!g_profSavedMsg.empty() && now64 < g_profSavedUntil) {
-                ImGui::TextColored(ImVec4(0.55f, 0.90f, 0.65f, 1.0f), "%s", g_profSavedMsg.c_str());
-            }
-            ImGui::EndGroup();
-
-            ImGui::Spacing();
-            ImGui::Separator();
-            ImGui::Spacing();
-
-            // Section 2: Atalhos
-            char hHud   = (ctx->hkHud   && *ctx->hkHud)   ? *ctx->hkHud   : 'O';
-            char hChat  = (ctx->hkChat  && *ctx->hkChat)  ? *ctx->hkChat  : 'T';
-            char hClaim = (ctx->hkClaim && *ctx->hkClaim) ? *ctx->hkClaim : 'K';
-            char hNote  = (ctx->hkNote  && *ctx->hkNote)  ? *ctx->hkNote  : 'N';
-
-            if (g_hkCapturing >= 0 && g_hkCapturing < 4) {
-                if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-                    g_hkCapturing = -1;
-                } else {
-                    for (int k = 0; k < 26; k++) {
-                        if (ImGui::IsKeyPressed((ImGuiKey)(ImGuiKey_A + k))) {
-                            char picked = (char)('A' + k);
-                            char *slots[4] = { &hHud, &hChat, &hClaim, &hNote };
-                            char oldVal = *slots[g_hkCapturing];
-                            for (int s = 0; s < 4; s++) {
-                                if (s != g_hkCapturing && *slots[s] == picked) *slots[s] = oldVal;
-                            }
-                            *slots[g_hkCapturing] = picked;
-                            if (ctx->hkHud)   *ctx->hkHud   = hHud;
-                            if (ctx->hkChat)  *ctx->hkChat  = hChat;
-                            if (ctx->hkClaim) *ctx->hkClaim = hClaim;
-                            if (ctx->hkNote)  *ctx->hkNote  = hNote;
-                            if (ctx->on_save_hotkeys) ctx->on_save_hotkeys(hHud, hChat, hClaim, hNote);
-                            g_hkCapturing = -1;
-                            g_hkSavedMsg = "Atalho salvo!";
-                            g_hkSavedUntil = now64 + 3000;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if (g_fontLg) ImGui::PushFont(g_fontLg);
-            ImGui::TextUnformatted("Atalhos");
-            if (g_fontLg) ImGui::PopFont();
-            ImGui::SameLine();
-            ImGui::AlignTextToFramePadding();
-            if (!g_hkSavedMsg.empty() && now64 < g_hkSavedUntil) {
-                ImGui::TextColored(ImVec4(0.55f, 0.90f, 0.65f, 1.0f), "%s", g_hkSavedMsg.c_str());
-            } else {
-                ImGui::TextDisabled("Gerencie os atalhos de teclado da HUD");
-            }
-            ImGui::Spacing();
-
-            auto drawShortcutRow = [&](int slotIdx, const char *comboTxt, const char *desc, bool editable) {
-                ImGui::PushID(slotIdx + 900);
-                ImGui::BeginChild("##hk_row", ImVec2(0, 38.0f), ImGuiChildFlags_Border, ImGuiWindowFlags_NoScrollbar);
-                ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f);
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.09f, 0.09f, 0.10f, 1.0f));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.09f, 0.09f, 0.10f, 1.0f));
-                ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.09f, 0.09f, 0.10f, 1.0f));
-                if (editable && g_hkCapturing == slotIdx) {
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.85f, 0.40f, 1.0f));
-                    ImGui::Button("Aperte A-Z...", ImVec2(116.0f, 24.0f));
-                    ImGui::PopStyleColor();
-                } else {
-                    ImGui::Button(comboTxt, ImVec2(116.0f, 24.0f));
-                }
-                ImGui::PopStyleColor(3);
-                ImGui::PopStyleVar();
-
-                ImGui::SameLine(0, 12);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextUnformatted(desc);
-
-                ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 94.0f);
-                if (editable) {
-                    if (draw_pill_button(g_hkCapturing == slotIdx ? "Cancelar" : "Remapear", false, ImVec2(88.0f, 24.0f))) {
-                        g_hkCapturing = (g_hkCapturing == slotIdx) ? -1 : slotIdx;
-                    }
-                } else {
-                    ImGui::AlignTextToFramePadding();
-                    ImGui::TextDisabled("Fixo");
-                }
-                ImGui::EndChild();
-                ImGui::PopID();
-            };
-
-            char bHud[24], bChat[24], bClaim[24], bNote[24];
-            snprintf(bHud,   sizeof(bHud),   "Ctrl+Alt+%c", hHud);
-            snprintf(bChat,  sizeof(bChat),  "Ctrl+Alt+%c", hChat);
-            snprintf(bClaim, sizeof(bClaim), "Ctrl+Alt+%c", hClaim);
-            snprintf(bNote,  sizeof(bNote),  "Ctrl+Alt+%c", hNote);
-
-            drawShortcutRow(0,  bHud,              "Expandir / recolher HUD", true);
-            drawShortcutRow(1,  bChat,             "Cursor Chat",             true);
-            drawShortcutRow(2,  bClaim,            "Claim (pattern/bloco)",   true);
-            drawShortcutRow(3,  bNote,             "Sticky Note na grade",    true);
-            drawShortcutRow(-1, "Ctrl+Alt+Clique", "Ping visual na grade",    false);
-
-            ImGui::Spacing();
-            if (ImGui::SmallButton("Restaurar padrao (O, T, K, N)")) {
-                g_hkCapturing = -1;
-                if (ctx->hkHud)   *ctx->hkHud   = 'O';
-                if (ctx->hkChat)  *ctx->hkChat  = 'T';
-                if (ctx->hkClaim) *ctx->hkClaim = 'K';
-                if (ctx->hkNote)  *ctx->hkNote  = 'N';
-                if (ctx->on_save_hotkeys) ctx->on_save_hotkeys('O', 'T', 'K', 'N');
-                g_hkSavedMsg = "Restaurado!";
-                g_hkSavedUntil = now64 + 3000;
-            }
-            ImGui::EndChild();
-        }
+        if      (g_activeTab == 0) render_tab_status(ctx, g_ovCache, g_peersCache, now64);
+        else if (g_activeTab == 1) render_tab_chat(ctx, g_ovCache);
+        else if (g_activeTab == 2) render_tab_votacao(ctx, g_ovCache, now64);
+        else if (g_activeTab == 3) render_tab_historico(ctx, g_ovCache, now64);
+        else if (g_activeTab == 4) render_tab_config(ctx, now64);
     }
 
     ImGui::End();
@@ -1808,7 +2251,10 @@ extern "C" int flim_imgui_render(const FlimImGuiCtx *ctx) {
     g_d3dCtx->OMSetRenderTargets(1, &g_rtv, nullptr);
     g_d3dCtx->ClearRenderTargetView(g_rtv, clearClr);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-    g_swap->Present(0, 0);
+    HRESULT hr = g_swap->Present(0, 0);
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+        g_deviceLost = true;
+    }
 
     g_inRender = 0;
     return deferredAct;
