@@ -138,10 +138,10 @@ function clientIp(req: http.IncomingMessage): string {
 
 // What a browser sees when someone opens a session link.
 const LINK_PAGE = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>flim session</title>
+<title>flcoop session</title>
 <body style="font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 16px">
-<h1 style="font-size:1.4rem">This is a flim session link</h1>
-<p>Open FL Studio through flim, click <b>Connect</b> in the toolbar, paste this link and enter the
+<h1 style="font-size:1.4rem">This is a flcoop session link</h1>
+<p>Open FL Studio through flcoop, click <b>Connect</b> in the HUD, paste this link and enter the
 session password the host gave you.</p></body>`;
 
 // Health check for the Fly proxy (TCP connect here also wakes a stopped machine), the sample
@@ -310,11 +310,11 @@ async function handlePreSession(ws: WebSocket, conn: Conn, msg: ClientMsg): Prom
     }
     if (session.size >= MAX_MEMBERS) return refuse(ws, "session_full", `That session already has ${MAX_MEMBERS} people.`);
     if (session.notesMode === "merge" && !(Array.isArray(msg.caps) && msg.caps.includes(CAP_NOTES_MERGE))) {
-      return refuse(ws, "notes_merge", "This session merges simultaneous note edits, which your flim can't do yet. Update flim to join.");
+      return refuse(ws, "notes_merge", "This session merges simultaneous note edits, which your flcoop can't do yet. Update flcoop to join.");
     }
     const clientVer = typeof msg.ver === "string" ? msg.ver.slice(0, 32) : "";
     if (STRICT_VERSION && session.hostVersion && clientVer && session.hostVersion !== clientVer) {
-      return refuse(ws, "version_mismatch", `Host runs flim v${session.hostVersion}, you have v${clientVer}. Update flim to join.`);
+      return refuse(ws, "version_mismatch", `Host runs flcoop v${session.hostVersion}, you have v${clientVer}. Update flcoop to join.`);
     }
     if (viaInvite && !session.consumeInvite(inviteCode)) {
       addFail(conn.ip);

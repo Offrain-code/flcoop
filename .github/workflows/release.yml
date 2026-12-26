@@ -49,11 +49,18 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Build standalone flcoop-server.exe (Node SEA)
+      - name: Run server tests
         shell: pwsh
         run: |
           Push-Location server
           npm ci
+          npm test
+          Pop-Location
+
+      - name: Build standalone flcoop-server.exe (Node SEA)
+        shell: pwsh
+        run: |
+          Push-Location server
           npx esbuild src/server.ts --bundle --platform=node --target=node22 --outfile=dist/bundle.cjs
           '{"main":"dist/bundle.cjs","output":"dist/sea-prep.blob","disableExperimentalSEAWarning":true}' | Set-Content -Encoding ASCII sea-config.json
           node --experimental-sea-config sea-config.json
@@ -75,6 +82,8 @@ jobs:
         shell: pwsh
         run: |
           Compress-Archive -Path client/out/flcoop.exe, client/out/flcoop_engine.dll, client/out/flcoop-server.exe, client/out/SHA256SUMS.txt -DestinationPath client/out/flcoop-windows-x64.zip -Force
+          $zipHash = (Get-FileHash -Algorithm SHA256 "client/out/flcoop-windows-x64.zip").Hash.ToLower()
+          Add-Content -Encoding ASCII client/out/SHA256SUMS.txt "$zipHash  flcoop-windows-x64.zip"
 
       - name: Extract changelog section
         if: startsWith(github.ref, 'refs/tags/v')
@@ -101,3 +110,4 @@ jobs:
           generate_release_notes: true
           files: |
             client/out/flcoop-windows-x64.zip
+            client/out/SHA256SUMS.txt

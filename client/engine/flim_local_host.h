@@ -6,10 +6,13 @@
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <shlobj.h>
+#include <wintrust.h>
+#include <softpub.h>
 #include <stdio.h>
 #include <string.h>
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "wintrust.lib")
 
 static HANDLE g_lhostJob = NULL;
 static HANDLE g_lhostDrainTh = NULL;
@@ -118,7 +121,30 @@ static int flim_lhost_find_server(HMODULE mod, wchar_t *outDir, int cap) {
     return 0;
 }
 
-// Download official cloudflared-windows-amd64.exe over HTTPS into %APPDATA%\flim\cloudflared.exe.
+static int flim_verify_authenticode(const wchar_t *path) {
+    WINTRUST_FILE_INFO fileInfo;
+    ZeroMemory(&fileInfo, sizeof(fileInfo));
+    fileInfo.cbStruct = sizeof(fileInfo);
+    fileInfo.pcwszFilePath = path;
+
+    GUID policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    WINTRUST_DATA wtd;
+    ZeroMemory(&wtd, sizeof(wtd));
+    wtd.cbStruct = sizeof(wtd);
+    wtd.dwUIChoice = WTD_UI_NONE;
+    wtd.fdwRevocationChecks = WTD_REVOKE_NONE;
+    wtd.dwUnionChoice = WTD_CHOICE_FILE;
+    wtd.pFile = &fileInfo;
+    wtd.dwStateAction = WTD_STATEACTION_VERIFY;
+    wtd.dwProvFlags = WTD_SAFER_FLAG;
+
+    LONG status = WinVerifyTrust(NULL, &policy, &wtd);
+    wtd.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(NULL, &policy, &wtd);
+    return status == ERROR_SUCCESS;
+}
+
+// Download official cloudflared-windows-amd64.exe over HTTPS into %APPDATA%\flcoop\cloudflared.exe.
 static int flim_download_cloudflared(wchar_t *outPath, int cap) {
     wchar_t appdata[MAX_PATH], dir[MAX_PATH * 2], tmp[MAX_PATH * 2];
     if (FAILED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, appdata))) return 0;
@@ -161,13 +187,14 @@ static int flim_download_cloudflared(wchar_t *outPath, int cap) {
                 }
             }
             CloseHandle(hf); hf = INVALID_HANDLE_VALUE;
-            // Verify PE header ('MZ') and minimum realistic size (>= 1 MB).
+            // Verify PE header ('MZ'), minimum realistic size (>= 1 MB), and Authenticode signature.
             if (ioOk && total >= 1024 * 1024) {
                 HANDLE vr = CreateFileW(tmp, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
                 char hdr[2] = { 0, 0 }; DWORD hrd = 0;
                 if (vr != INVALID_HANDLE_VALUE) {
-                    if (ReadFile(vr, hdr, 2, &hrd, NULL) && hrd == 2 && hdr[0] == 'M' && hdr[1] == 'Z') ok = 1;
+                    int isPe = ReadFile(vr, hdr, 2, &hrd, NULL) && hrd == 2 && hdr[0] == 'M' && hdr[1] == 'Z';
                     CloseHandle(vr);
+                    if (isPe && flim_verify_authenticode(tmp)) ok = 1;
                 }
             }
         }
