@@ -1298,13 +1298,68 @@ static void render_banners(const FlimImGuiCtx *ctx, const OvState &st) {
 }
 
 // ---------------- TAB 0: STATUS ----------------
-static void render_tab_status(const FlimImGuiCtx *ctx, const OvState &st, const std::vector<PeerRow> &peers, ULONGLONG now64) {
+static void render_tab_status(const FlimImGuiCtx *ctx, const OvState &st, const std::vector<PeerRow> &peers, ULONGLONG now64, int &deferredAct) {
     if (!g_confirmTargetId.empty() && now64 >= g_confirmUntil) {
         g_confirmAction.clear();
         g_confirmTargetId.clear();
     }
 
     ImGui::BeginChild("##tab_status", ImVec2(0, -24), false);
+
+    // Phase 1B: Drift Check integrity badge + 1-click Resync
+    if (ctx->netState == 2) {
+        ImVec4 sCol = ImVec4(0.32f, 0.84f, 0.50f, 1.0f);
+        char sLbl[96];
+        if (ctx->syncState == 1) {
+            sCol = ImVec4(0.95f, 0.78f, 0.28f, 1.0f);
+            snprintf(sLbl, sizeof(sLbl), "Ajustando %s...", (ctx->syncDetail && ctx->syncDetail[0]) ? ctx->syncDetail : "estado");
+        } else if (ctx->syncState == 2) {
+            sCol = ImVec4(0.95f, 0.36f, 0.36f, 1.0f);
+            snprintf(sLbl, sizeof(sLbl), "Divergencia (%s)", (ctx->syncDetail && ctx->syncDetail[0]) ? ctx->syncDetail : "projeto");
+        } else {
+            snprintf(sLbl, sizeof(sLbl), "Sincronizado");
+        }
+        ImGui::BeginChild("##sync_card", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
+        ImGui::TextColored(sCol, "● %s", sLbl);
+        ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 146);
+        if (ImGui::SmallButton("Ressincronizar agora")) {
+            deferredAct = FLIM_ACT_RESYNC_NOW;
+        }
+        ImGui::EndChild();
+        ImGui::Spacing();
+    }
+
+    // Phase 1B: Non-blocking Sample Transfer Progress Bar
+    if (ctx->xferActive && ctx->xferTotal > 0) {
+        float frac = (float)((double)ctx->xferDone / (double)ctx->xferTotal);
+        if (frac < 0.0f) frac = 0.0f;
+        if (frac > 1.0f) frac = 1.0f;
+        char xLbl[96];
+        snprintf(xLbl, sizeof(xLbl), "%s samples: %.1f / %.1f MB",
+                 (ctx->xferWhat && ctx->xferWhat[0]) ? ctx->xferWhat : "Transferindo",
+                 (double)ctx->xferDone / 1048576.0, (double)ctx->xferTotal / 1048576.0);
+        ImGui::BeginChild("##xfer_bar", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
+        ImGui::ProgressBar(frac, ImVec2(-1, 16), xLbl);
+        ImGui::EndChild();
+        ImGui::Spacing();
+    }
+
+    // Phase 1B: Local Host Watchdog alert + Restart Tunnel
+    if (ctx->lhostActive && !ctx->lhostTunnelAlive) {
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.24f, 0.12f, 0.12f, 1.0f));
+        ImGui::BeginChild("##lhost_wd", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
+        ImGui::TextColored(ImVec4(1.0f, 0.48f, 0.44f, 1.0f),
+                           ctx->lhostSrvAlive ? "Tunel cloudflared caiu (servidor local ativo)" : "Servidor local parado");
+        if (ctx->lhostSrvAlive) {
+            ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 102);
+            if (ImGui::SmallButton("Recriar tunel")) {
+                deferredAct = FLIM_ACT_RESTART_TUNNEL;
+            }
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+        ImGui::Spacing();
+    }
 
     if (!st.catchup.empty()) {
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.16f, 0.15f, 0.11f, 1.0f));
@@ -2236,7 +2291,7 @@ extern "C" int flim_imgui_render(const FlimImGuiCtx *ctx) {
 
         render_banners(ctx, g_ovCache);
 
-        if      (g_activeTab == 0) render_tab_status(ctx, g_ovCache, g_peersCache, now64);
+        if      (g_activeTab == 0) render_tab_status(ctx, g_ovCache, g_peersCache, now64, deferredAct);
         else if (g_activeTab == 1) render_tab_chat(ctx, g_ovCache);
         else if (g_activeTab == 2) render_tab_votacao(ctx, g_ovCache, now64);
         else if (g_activeTab == 3) render_tab_historico(ctx, g_ovCache, now64);

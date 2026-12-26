@@ -17,8 +17,12 @@
 #pragma comment(lib, "crypt32.lib")
 
 static HANDLE g_lhostJob = NULL;
+static HANDLE g_lhostSrvProc = NULL;
+static HANDLE g_lhostCfProc = NULL;
 static HANDLE g_lhostDrainTh = NULL;
 static HANDLE g_lhostPipeRd = NULL;
+static wchar_t g_lhostCfPath[MAX_PATH * 2] = L"";
+static wchar_t g_lhostSrvDir[MAX_PATH * 2] = L"";
 static char   g_lhostPublicUrl[300] = "";
 static char   g_lhostOwnerKey[65] = "";
 static int    g_lhostPort = 0;
@@ -66,6 +70,8 @@ static void flim_lhost_stop(void) {
         CloseHandle(g_lhostJob);
         g_lhostJob = NULL;
     }
+    if (g_lhostSrvProc) { CloseHandle(g_lhostSrvProc); g_lhostSrvProc = NULL; }
+    if (g_lhostCfProc)  { CloseHandle(g_lhostCfProc);  g_lhostCfProc = NULL; }
     if (g_lhostDrainTh) {
         CloseHandle(g_lhostDrainTh);
         g_lhostDrainTh = NULL;
@@ -73,6 +79,16 @@ static void flim_lhost_stop(void) {
     g_lhostPipeRd = NULL;
     g_lhostPublicUrl[0] = 0;
     SecureZeroMemory(g_lhostOwnerKey, sizeof(g_lhostOwnerKey));
+}
+
+// Watchdog health check: returns 1 if local host is active, with per-process liveness flags.
+static int flim_lhost_health(int *srvAlive, int *tunnelAlive) {
+    if (srvAlive) *srvAlive = 0;
+    if (tunnelAlive) *tunnelAlive = 0;
+    if (!g_lhostJob) return 0;
+    if (srvAlive) *srvAlive = (g_lhostSrvProc && WaitForSingleObject(g_lhostSrvProc, 0) == WAIT_TIMEOUT) ? 1 : 0;
+    if (tunnelAlive) *tunnelAlive = (g_lhostCfProc && WaitForSingleObject(g_lhostCfProc, 0) == WAIT_TIMEOUT) ? 1 : 0;
+    return 1;
 }
 
 static int flim_file_exists(const wchar_t *p) {
@@ -376,8 +392,10 @@ static int flim_lhost_start(HMODULE mod, char *outPublicUrl, int urlCap, char *o
         if (g_lhostJob) AssignProcessToJobObject(g_lhostJob, pi.hProcess);
         ResumeThread(pi.hThread);
         CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
+        g_lhostSrvProc = pi.hProcess;
     }
+    wcscpy_s(g_lhostCfPath, MAX_PATH * 2, cfPath);
+    wcscpy_s(g_lhostSrvDir, MAX_PATH * 2, srvDir);
 
     // 2) Launch cloudflared tunnel --url http://127.0.0.1:<port>
     HANDLE rd = NULL, wr = NULL;
@@ -408,7 +426,7 @@ static int flim_lhost_start(HMODULE mod, char *outPublicUrl, int urlCap, char *o
         if (g_lhostJob) AssignProcessToJobObject(g_lhostJob, pi.hProcess);
         ResumeThread(pi.hThread);
         CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
+        g_lhostCfProc = pi.hProcess;
     }
     CloseHandle(wr);
 
@@ -453,6 +471,96 @@ static int flim_lhost_start(HMODULE mod, char *outPublicUrl, int urlCap, char *o
         return 0;
     }
 
+    g_lhostPipeRd = rd;
+    g_lhostDrainTh = CreateThread(NULL, 0, lhost_drain_thread, rd, 0, NULL);
+    return 1;
+}
+
+// Recreate only the cloudflared tunnel pointing to the still-running local server, without restarting FL Studio.
+static int flim_lhost_restart_tunnel(char *outPublicUrl, int urlCap, char *outErr, int errCap) {
+    outPublicUrl[0] = 0;
+    outErr[0] = 0;
+    if (!g_lhostJob || !g_lhostPort || !g_lhostCfPath[0]) {
+        strcpy_s(outErr, errCap, "Servidor local nao esta ativo.");
+        return 0;
+    }
+    if (g_lhostCfProc) {
+        if (WaitForSingleObject(g_lhostCfProc, 0) == WAIT_TIMEOUT) TerminateProcess(g_lhostCfProc, 0);
+        CloseHandle(g_lhostCfProc);
+        g_lhostCfProc = NULL;
+    }
+    if (g_lhostDrainTh) {
+        CloseHandle(g_lhostDrainTh);
+        g_lhostDrainTh = NULL;
+    }
+    g_lhostPipeRd = NULL;
+
+    HANDLE rd = NULL, wr = NULL;
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    if (!CreatePipe(&rd, &wr, &sa, 0)) {
+        strcpy_s(outErr, errCap, "Falha ao criar pipe do tunel.");
+        return 0;
+    }
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+
+    wchar_t cmd[MAX_PATH * 3];
+    STARTUPINFOW si; PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = wr;
+    si.hStdError  = wr;
+    si.hStdInput  = NULL;
+    ZeroMemory(&pi, sizeof(pi));
+    swprintf_s(cmd, MAX_PATH * 3, L"\"%s\" tunnel --url http://127.0.0.1:%d", g_lhostCfPath, g_lhostPort);
+    if (!CreateProcessW(g_lhostCfPath, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, g_lhostSrvDir, &si, &pi)) {
+        CloseHandle(rd); CloseHandle(wr);
+        strcpy_s(outErr, errCap, "Falha ao reiniciar cloudflared.");
+        return 0;
+    }
+    if (g_lhostJob) AssignProcessToJobObject(g_lhostJob, pi.hProcess);
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    g_lhostCfProc = pi.hProcess;
+    CloseHandle(wr);
+
+    char acc[16384];
+    int accLen = 0;
+    DWORD deadline = GetTickCount() + 15000;
+    int found = 0;
+    while (GetTickCount() < deadline && !found) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(rd, NULL, 0, NULL, &avail, NULL)) break;
+        if (avail == 0) { Sleep(80); continue; }
+        DWORD toRead = avail > 1024 ? 1024 : avail;
+        char tmp[1025];
+        DWORD got = 0;
+        if (!ReadFile(rd, tmp, toRead, &got, NULL) || got == 0) break;
+        tmp[got] = 0;
+        if (accLen + (int)got < (int)sizeof(acc) - 1) {
+            memcpy(acc + accLen, tmp, got);
+            accLen += (int)got;
+            acc[accLen] = 0;
+        }
+        const char *u = strstr(acc, "https://");
+        while (u) {
+            const char *end = u;
+            while (*end && *end != ' ' && *end != '\r' && *end != '\n' && *end != '|' && *end != '"') end++;
+            size_t ulen = (size_t)(end - u);
+            if (ulen > 24 && ulen < (size_t)urlCap && strstr(u, ".trycloudflare.com") && strstr(u, ".trycloudflare.com") < end) {
+                memcpy(outPublicUrl, u, ulen);
+                outPublicUrl[ulen] = 0;
+                strcpy_s(g_lhostPublicUrl, sizeof(g_lhostPublicUrl), outPublicUrl);
+                found = 1;
+                break;
+            }
+            u = strstr(end, "https://");
+        }
+    }
+    if (!found) {
+        CloseHandle(rd);
+        strcpy_s(outErr, errCap, "Timeout aguardando nova URL do cloudflared (15s).");
+        return 0;
+    }
     g_lhostPipeRd = rd;
     g_lhostDrainTh = CreateThread(NULL, 0, lhost_drain_thread, rd, 0, NULL);
     return 1;

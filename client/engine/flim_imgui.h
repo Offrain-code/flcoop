@@ -17,6 +17,8 @@ extern "C" {
 #define FLIM_ACT_CURSOR_CHAT   6
 #define FLIM_ACT_CLAIM_CUR     7
 #define FLIM_ACT_STICKY_NOTE   8
+#define FLIM_ACT_RESTART_TUNNEL 9
+#define FLIM_ACT_RESYNC_NOW    10
 
 typedef struct {
     int id;
@@ -54,6 +56,16 @@ typedef struct {
     char *hkClaim;
     char *hkNote;
     int  *showGridNotes;
+    // Phase 1B: Drift Check, Sample Transfer Progress & Local Host Watchdog
+    int syncState;          // 0=Sincronizado, 1=Ajustando, 2=Divergencia
+    const char *syncDetail;
+    int xferActive;
+    const char *xferWhat;
+    unsigned long long xferDone;
+    unsigned long long xferTotal;
+    int lhostActive;
+    int lhostSrvAlive;
+    int lhostTunnelAlive;
     // Non-modal callbacks (safe during frame)
     void (*on_ws_send)(const char *json);
     void (*on_apply_profile)(const char *newNameUtf8, COLORREF newRgb);

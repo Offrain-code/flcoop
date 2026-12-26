@@ -302,6 +302,9 @@ static void meta_rebaseline(void);
 static wchar_t *dstr_keep(const wchar_t *s);
 static int int_after(const char *p, const char *end, const char *key, int *out);
 static void ws_send(const char *msg);
+static void struct_lock_pulse(const char *key, int acquire);
+static void net_alert(const char *fmt, ...);
+static volatile LONG g_projBusy;
 static void ws_send_samples(char *msg, const unsigned char *blob, size_t n);
 static void samples_rewrite(unsigned char **d, size_t *n);
 static int flp_other_build(const unsigned char *d, size_t n, char *theirs, char *mine);
@@ -1429,8 +1432,10 @@ static void do_struct(void) {
                     int peerIdx = 0;
                     for (j = 0; j < k; j++) if (!g_chU[j].addPend) peerIdx++;
                     char m[96];
+                    struct_lock_pulse("struct:chans", 1);
                     sprintf_s(m, sizeof(m), "{\"t\":\"op\",\"op\":{\"kind\":\"chan.del\",\"ch\":%d}}", peerIdx);
                     ws_send(m);
+                    struct_lock_pulse("struct:chans", 0);
                     logmsg("CHAN deleted locally: index %d (peer %d, sent)", k, peerIdx);
                 }
                 deleted++;
@@ -1482,7 +1487,9 @@ static void do_struct(void) {
                 int len = sprintf_s(m, sizeof(m), "{\"t\":\"op\",\"op\":{\"kind\":\"chan.order\",\"n\":%d,\"from\":[", n);
                 for (i = 0; i < n; i++) len += sprintf_s(m + len, sizeof(m) - len, "%s%d", i ? "," : "", from[i]);
                 strcat_s(m, sizeof(m), "]}}");
+                struct_lock_pulse("struct:chans", 1);
                 ws_send(m);
+                struct_lock_pulse("struct:chans", 0);
                 units_permute(from, n);
                 logmsg("CHAN list reordered locally: %d channels moved (sent chan.order)", moved);
             } else if (moved) {
@@ -2917,7 +2924,42 @@ static char g_netRoot[300];        // the server alone ("host[:port]")
 static NetUrl g_netUrl;            // the server of the current connection
 static char g_netErr[160];         // why the server ended the current connection, if it said so
 static char g_session[4];          // our session's slot ("03") once welcomed
-static char g_resumeToken[80];     // leader's secret token to reclaim leadership within grace period
+static char g_resumeToken[80];     // leader/member secret token to resume session
+static volatile uint32_t g_lastSeq = 0, g_epoch = 0;
+static volatile LONG  g_syncState = 0;   // 0=Sincronizado, 1=Ajustando, 2=Divergencia
+static char           g_syncDetail[64] = "";
+static volatile LONG  g_focusedUnit = -1, g_focusedA = 0, g_focusedB = 0;
+static volatile DWORD g_lastLocalEditAt = 0;
+static volatile LONG  g_restartingTunnel = 0;
+static volatile uint64_t g_xferDone = 0, g_xferTotal = 0;
+static volatile LONG g_xferActive = 0;
+static const char *g_xferWhat = "";
+
+static DWORD WINAPI restart_tunnel_thread(LPVOID p) {
+    char newUrl[300] = "", err[256] = "";
+    (void)p;
+    fl_hint("Recriando tunel cloudflared...");
+    if (flim_lhost_restart_tunnel(newUrl, sizeof(newUrl), err, sizeof(err))) {
+        EnterCriticalSection(&g_netTextLock);
+        if (g_session[0]) sprintf_s(g_netShown, sizeof(g_netShown), "%s/%s", newUrl, g_session);
+        LeaveCriticalSection(&g_netTextLock);
+        fl_hint("Tunel recriado! Copie o novo link na HUD.");
+        logmsg("LHOST tunnel recreated: %s", newUrl);
+    } else {
+        net_alert("Falha ao recriar tunel: %s", err[0] ? err : "erro desconhecido");
+        logmsg("LHOST tunnel restart failed: %s", err);
+    }
+    InterlockedExchange(&g_restartingTunnel, 0);
+    if (g_netBar) PostMessageW(g_netBar, WM_FLIM_STATUS, 0, 0);
+    return 0;
+}
+
+static void struct_lock_pulse(const char *key, int acquire) {
+    char m[96];
+    if (!g_ws || !key) return;
+    sprintf_s(m, sizeof(m), "{\"t\":\"%s\",\"key\":\"%s\"}", acquire ? "lock_acquire" : "lock_release", key);
+    ws_send(m);
+}
 static char g_hostPw[256];         // hosting: the session password, until the welcome
 static char g_hostedText[700];     // hosting: session + link + password, for the "you're hosting" dialog
 static char g_alert[400];          // message box text (g_netTextLock)
@@ -3043,6 +3085,13 @@ static void bar_render_imgui(HWND h) {
     if (g_lhostPublicUrl[0]) strncpy_s(baseLink, sizeof(baseLink), g_lhostPublicUrl, _TRUNCATE);
     else if (g_netUrl.shown[0]) sprintf_s(baseLink, sizeof(baseLink), "%s://%s", g_netUrl.secure ? "https" : "ws", g_netUrl.shown);
 
+    int lhostSrvAlive = 0, lhostTunAlive = 0;
+    int lhostActive = flim_lhost_health(&lhostSrvAlive, &lhostTunAlive);
+    char syncDetCopy[64] = "";
+    EnterCriticalSection(&g_netTextLock);
+    strncpy_s(syncDetCopy, sizeof(syncDetCopy), g_syncDetail, _TRUNCATE);
+    LeaveCriticalSection(&g_netTextLock);
+
     FlimImGuiCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.netState = g_netState;
@@ -3065,6 +3114,15 @@ static void bar_render_imgui(HWND h) {
     ctx.hkClaim = &g_hkClaim;
     ctx.hkNote = &g_hkNote;
     ctx.showGridNotes = &g_showGridNotes;
+    ctx.syncState = (int)g_syncState;
+    ctx.syncDetail = syncDetCopy;
+    ctx.xferActive = (int)g_xferActive;
+    ctx.xferWhat = g_xferWhat;
+    ctx.xferDone = (unsigned long long)g_xferDone;
+    ctx.xferTotal = (unsigned long long)g_xferTotal;
+    ctx.lhostActive = lhostActive;
+    ctx.lhostSrvAlive = lhostSrvAlive;
+    ctx.lhostTunnelAlive = lhostTunAlive;
     ctx.on_ws_send = cb_imgui_ws_send;
     ctx.on_apply_profile = cb_imgui_apply_profile;
     ctx.on_save_hotkeys = cb_imgui_save_hotkeys;
@@ -3708,6 +3766,22 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             fx_toggle_claim();
         } else if (act == FLIM_ACT_STICKY_NOTE) {
             fx_open_sticky_note();
+        } else if (act == FLIM_ACT_RESYNC_NOW) {
+            if (g_netState == NET_ON && !g_projBusy) {
+                EnterCriticalSection(&g_netTextLock);
+                strcpy_s(g_syncDetail, sizeof(g_syncDetail), "projeto");
+                LeaveCriticalSection(&g_netTextLock);
+                InterlockedExchange(&g_syncState, 1);
+                if (g_isLeader) enqueue_unit(T_PROJSNAP, 0, 0, 0, 0, NULL);
+                else ws_send("{\"t\":\"op\",\"op\":{\"kind\":\"state.req\"}}");
+                fl_hint("Ressincronizando sessao...");
+            }
+        } else if (act == FLIM_ACT_RESTART_TUNNEL) {
+            if (!InterlockedExchange(&g_restartingTunnel, 1)) {
+                HANDLE th = CreateThread(NULL, 0, restart_tunnel_thread, NULL, 0, NULL);
+                if (th) CloseHandle(th);
+                else InterlockedExchange(&g_restartingTunnel, 0);
+            }
         }
         InvalidateRect(h, NULL, FALSE);
         return 0;
@@ -4463,7 +4537,9 @@ static uint64_t patop_common(int k, void *self, uint64_t a, uint64_t b, uint64_t
             __except (EXCEPTION_EXECUTE_HANDLER) { logmsg("PATTERN op 0x%x: bad pattern list, not sent", PATOP_SLOT[k]); return r; }
         }
         sprintf_s(m + o, sizeof(m) - o, "],\"a\":%d,\"b\":%d,\"c\":%u}}", (int)c, (int)d, (unsigned)(uint16_t)e);
+        struct_lock_pulse("struct:pats", 1);
         ws_send(m);
+        struct_lock_pulse("struct:pats", 0);
         logmsg("PATTERN op sent: %.200s", m);
     }
     notes_rebaseline();
@@ -7265,6 +7341,21 @@ static void schedule_units(DWORD now) {
             enqueue_unit(T_SNAP, unit, a, b, SNAP_BASELINE, NULL);
         }
     }
+    // Priority sweep (~200 ms) on the currently focused/recently tweaked plugin unit.
+    {
+        static DWORD lastFocusSweep = 0;
+        if (now - lastFocusSweep >= 200 && g_lastPlugInput && now - g_lastPlugInput < INPUT_RECENT_MS) {
+            int fu = (int)g_focusedUnit, fa = (int)g_focusedA, fb = (int)g_focusedB;
+            if (fu == U_CH || fu == U_FX) {
+                Unit *u = unit_ptr(fu, fa, fb);
+                if (u && (fu == U_CH || u->inst) &&
+                    !u->lastAct && !u->identAt && !u->addAt && !u->addPend && !u->baselineAt && now >= u->suppressUntil) {
+                    lastFocusSweep = now;
+                    enqueue_unit(T_SNAP, fu, fa, fb, u->hash ? SNAP_IF_DIFF : SNAP_BASELINE, NULL);
+                }
+            }
+        }
+    }
     // Round-robin sweep: catches state changes that touch no params (e.g. Serum wavetables).
     // Only sweeps VST/FX slots when the user interacted outside Playlist / Piano roll.
     if (now - lastSweep >= SWEEP_MS && g_lastPlugInput && now - g_lastPlugInput < INPUT_RECENT_MS) {
@@ -7299,6 +7390,25 @@ static void schedule_units(DWORD now) {
         }
     }
     (void)t; (void)s;
+}
+
+// Lightweight FNV-1a domain digests for silent Drift Check (channels + mixer/params).
+static void compute_domain_digests(uint32_t *dCh, uint32_t *dMix, uint32_t *dPl) {
+    uint32_t hCh = 2166136261u, hMix = 2166136261u;
+    int i;
+    hCh = (hCh ^ (uint32_t)(g_nChKnown > 0 ? g_nChKnown : 0)) * 16777619u;
+    for (i = 0; i < g_nChKnown && i < MAX_CH; i++) {
+        hCh = (hCh ^ (uint32_t)(g_chU[i].hash & 0xFFFFFFFFu)) * 16777619u;
+    }
+    EnterCriticalSection(&g_slotLock);
+    for (i = 0; i < g_nslot; i++) {
+        hMix = (hMix ^ g_slots[i].id) * 16777619u;
+        hMix = (hMix ^ g_slots[i].last) * 16777619u;
+    }
+    LeaveCriticalSection(&g_slotLock);
+    if (dCh) *dCh = hCh;
+    if (dMix) *dMix = hMix;
+    if (dPl) *dPl = 0;
 }
 
 static DWORD WINAPI pollThread(LPVOID p) {
@@ -7370,6 +7480,10 @@ static DWORD WINAPI pollThread(LPVOID p) {
             Unit *u;
             if (!unit_of_id(g_changes[i].s->id, &unit, &a, &b) || !(u = unit_ptr(unit, a, b))) continue;
             u->lastAct = now;
+            InterlockedExchange(&g_focusedUnit, unit);
+            InterlockedExchange(&g_focusedA, a);
+            InterlockedExchange(&g_focusedB, b);
+            g_lastLocalEditAt = now;
             for (j = 0; j < nc; j++) {
                 int u2, a2, b2;
                 if (unit_of_id(g_changes[j].s->id, &u2, &a2, &b2) && u2 == unit && a2 == a && b2 == b) cnt++;
@@ -7429,7 +7543,21 @@ static DWORD WINAPI pollThread(LPVOID p) {
             }
             if (now - s->lastSent < PARAM_SEND_MS) { s->sendPending = 1; continue; }   // coalesced (e.g. a BPM scroll)
             param_send(s, key, g_changes[i].v, now);
+            g_lastLocalEditAt = now;
             logmsg("DETECT id=0x%08x %u -> %u (sent)", s->id, g_changes[i].prev, g_changes[i].v);
+        }
+        // Phase 1B: Silent Drift Check ("Raio-X silencioso") every 15s while idle (>=3s since last edit)
+        {
+            static DWORD lastDigest = 0;
+            if (g_isLeader && g_netState == NET_ON && !g_projBusy &&
+                now - lastDigest >= 15000 && (!g_lastLocalEditAt || now - g_lastLocalEditAt >= 3000)) {
+                uint32_t dCh = 0, dMix = 0, dPl = 0;
+                compute_domain_digests(&dCh, &dMix, &dPl);
+                char dm[160];
+                sprintf_s(dm, sizeof(dm), "{\"t\":\"op\",\"op\":{\"kind\":\"state.digest\",\"ch\":%u,\"mix\":%u,\"pl\":%u}}", dCh, dMix, dPl);
+                ws_send(dm);
+                lastDigest = now;
+            }
         }
         Sleep(POLL_MS);
     }
@@ -7692,6 +7820,10 @@ static void handle_msg_inner(const char *m) {
         }
         return;
     }
+    if (strstr(m, "\"t\":\"op\"")) {
+        uint32_t seqNum = 0;
+        if (jget_u32(m, "seq", &seqNum) && seqNum > g_lastSeq) g_lastSeq = seqNum;
+    }
     if (strstr(m, "\"t\":\"op\"") && strstr(m, "\"kind\":\"project.load\"")) {
         if (!g_isLeader) on_project_load(m);
         return;
@@ -7768,7 +7900,54 @@ static void handle_msg_inner(const char *m) {
             }
         }
     } else if (strstr(m, "\"t\":\"op\"") && strstr(m, "\"kind\":\"state.full\"")) {
-        if (!g_isLeader) apply_full_state(m);
+        if (!g_isLeader) {
+            apply_full_state(m);
+            EnterCriticalSection(&g_netTextLock);
+            g_syncDetail[0] = 0;
+            LeaveCriticalSection(&g_netTextLock);
+            InterlockedExchange(&g_syncState, 0);
+            if (g_netBar) PostMessageW(g_netBar, WM_FLIM_STATUS, 0, 0);
+        }
+    } else if (strstr(m, "\"t\":\"op\"") && strstr(m, "\"kind\":\"state.digest\"")) {
+        if (!g_isLeader && !g_projBusy) {
+            static DWORD lastRepairReq = 0;
+            DWORD now = GetTickCount();
+            if (!g_lastLocalEditAt || now - g_lastLocalEditAt >= 3000) {
+                uint32_t rCh = 0, rMix = 0, rPl = 0, lCh = 0, lMix = 0, lPl = 0;
+                if (jget_u32(m, "ch", &rCh) && jget_u32(m, "mix", &rMix) && jget_u32(m, "pl", &rPl)) {
+                    compute_domain_digests(&lCh, &lMix, &lPl);
+                    int badCh = (rCh != lCh), badMix = (rMix != lMix);
+                    if (!badCh && !badMix) {
+                        if (g_syncState != 0) {
+                            EnterCriticalSection(&g_netTextLock);
+                            g_syncDetail[0] = 0;
+                            LeaveCriticalSection(&g_netTextLock);
+                            InterlockedExchange(&g_syncState, 0);
+                            if (g_netBar) PostMessageW(g_netBar, WM_FLIM_STATUS, 0, 0);
+                        }
+                    } else if (now - lastRepairReq >= 15000) {
+                        char rep[128];
+                        lastRepairReq = now;
+                        EnterCriticalSection(&g_netTextLock);
+                        strcpy_s(g_syncDetail, sizeof(g_syncDetail), badCh ? "canais" : "mixer/params");
+                        LeaveCriticalSection(&g_netTextLock);
+                        InterlockedExchange(&g_syncState, badCh ? 2 : 1);
+                        sprintf_s(rep, sizeof(rep), "{\"t\":\"op\",\"op\":{\"kind\":\"state.repair\",\"ch\":%d,\"mix\":%d,\"pl\":0}}", badCh, badMix);
+                        ws_send(rep);
+                        if (g_netBar) PostMessageW(g_netBar, WM_FLIM_STATUS, 0, 0);
+                        logmsg("DRIFT detected (ch:%u!=%u mix:%u!=%u): requested state.repair", lCh, rCh, lMix, rMix);
+                    }
+                }
+            }
+        }
+    } else if (strstr(m, "\"t\":\"op\"") && strstr(m, "\"kind\":\"state.repair\"")) {
+        if (g_isLeader && !g_projBusy) {
+            uint32_t needMix = 0, needCh = 0;
+            jget_u32(m, "mix", &needMix);
+            jget_u32(m, "ch", &needCh);
+            if (needMix) send_full_state();
+            if (needCh) enqueue_unit(T_PROJSNAP, 0, 0, 0, 0, NULL);
+        }
     } else if (strstr(m, "\"t\":\"welcome\"")) {
         EnterCriticalSection(&g_netTextLock);
         strncpy_s(g_peersJson, sizeof(g_peersJson), m, _TRUNCATE);
@@ -7813,8 +7992,14 @@ static void handle_msg_inner(const char *m) {
             if (ms && !g_hosting) net_info("%s", LIMIT_TEXT);
         }
         if (g_hosting && g_isLeader) hosted_ready();
+        {
+            uint32_t wSeq = 0, wEp = 0;
+            if (jget_u32(m, "seq", &wSeq)) g_lastSeq = wSeq;
+            if (jget_u32(m, "epoch", &wEp)) g_epoch = wEp;
+        }
+        InterlockedExchange(&g_syncState, 0);
         net_show_connected(m);
-        if (!g_isLeader) ws_send("{\"t\":\"op\",\"op\":{\"kind\":\"state.req\"}}");
+        if (!g_isLeader && !strstr(m, "\"replayed\":true")) ws_send("{\"t\":\"op\",\"op\":{\"kind\":\"state.req\"}}");
     } else if (strstr(m, "\"t\":\"op\"")) {
         if (strstr(m, "\"kind\":\"param.set\"") && jget_u32(m, "id", &id) && jget_u32(m, "v", &v)) {
             char from[64]; const char *f = strstr(m, "\"from\":\""); int i = 0;
@@ -7931,8 +8116,6 @@ static int     g_outBusy;
 static InItem  *g_inHead, *g_inTail;
 static int     g_inBusy;
 static HANDLE  g_outEvt, g_inEvt;
-static volatile uint64_t g_xferDone, g_xferTotal;
-static const char *g_xferWhat = "";
 static DWORD   g_xferShown;
 
 typedef struct { BCRYPT_ALG_HANDLE alg; BCRYPT_HASH_HANDLE h; } Sha;
@@ -7967,16 +8150,20 @@ static int is_hex64(const char *h) {
 // Transfer progress in the toolbar status.
 static void xfer_show(int force) {
     DWORD now = GetTickCount();
-    if (!force && now - g_xferShown < 1000) return;
+    InterlockedExchange(&g_xferActive, 1);
+    if (!force && now - g_xferShown < 250) return;
     g_xferShown = now;
     net_status(NET_ON, "%s samples: %.1f / %.1f MB", g_xferWhat, g_xferDone / 1048576.0, g_xferTotal / 1048576.0);
+    if (g_netBar) PostMessageW(g_netBar, WM_FLIM_STATUS, 0, 0);
 }
 static void xfer_end(void) {
     char peersCopy[4096] = "";
+    InterlockedExchange(&g_xferActive, 0);
     EnterCriticalSection(&g_netTextLock);
     strncpy_s(peersCopy, sizeof(peersCopy), g_peersJson, _TRUNCATE);
     LeaveCriticalSection(&g_netTextLock);
     if (peersCopy[0]) net_show_connected(peersCopy);
+    if (g_netBar) PostMessageW(g_netBar, WM_FLIM_STATUS, 0, 0);
 }
 
 static int file_info(const wchar_t *p, uint64_t *size, FILETIME *mt) {
@@ -8974,13 +9161,10 @@ static void out_push(char *msg, unsigned char *blob, size_t n) {   // caller hol
     g_outTail = it;
 }
 
-// Every op goes through here: straight out, unless something is queued in the outbox
-// (an op waiting for its samples) -- then behind it, to keep the order.
+// Non-blocking send: regular ops (notes, knobs, chat, locks, cur) go straight out over g_sendLock
+// without blocking behind large sample uploads in outThread.
 static void ws_send(const char *msg) {
-    EnterCriticalSection(&g_outLock);
-    if (g_outBusy || g_outHead) out_push(_strdup(msg), NULL, 0);
-    else ws_send_now(msg);
-    LeaveCriticalSection(&g_outLock);
+    ws_send_now(msg);
 }
 
 // An op whose data (an .flp / .fst image) may reference samples. Takes ownership of msg.
@@ -9163,26 +9347,30 @@ static void replay_held_and_end(void) {
 }
 
 // Every inbound message comes through here (receive thread).
+// Only messages with sample lists or full project loads go to inThread so notes, knobs and chat
+// keep flowing smoothly while large audio files download in background.
 static void inbox_msg(const char *m) {
-    int queue;
-    EnterCriticalSection(&g_inLock);
-    queue = g_inBusy || g_inHead || strstr(m, "\"samples\":[") != NULL;
-    if (queue) {
-        InItem *it = (InItem *)calloc(1, sizeof(InItem));
-        char *dup = it ? _strdup(m) : NULL;
-        if (it && dup) {
-            it->msg = dup;
-            if (g_inTail) g_inTail->next = it; else g_inHead = it;
-            g_inTail = it;
-        } else {
-            free(dup); free(it);
-            queue = 0;
-            logmsg("inbox_msg out of memory");
+    int needsBg = strstr(m, "\"samples\":[") != NULL || strstr(m, "\"kind\":\"project.load\"") != NULL;
+    if (needsBg) {
+        int queued = 0;
+        EnterCriticalSection(&g_inLock);
+        {
+            InItem *it = (InItem *)calloc(1, sizeof(InItem));
+            char *dup = it ? _strdup(m) : NULL;
+            if (it && dup) {
+                it->msg = dup;
+                if (g_inTail) g_inTail->next = it; else g_inHead = it;
+                g_inTail = it;
+                queued = 1;
+            } else {
+                free(dup); free(it);
+                logmsg("inbox_msg out of memory");
+            }
         }
+        LeaveCriticalSection(&g_inLock);
+        if (queued) { SetEvent(g_inEvt); return; }
     }
-    LeaveCriticalSection(&g_inLock);
-    if (queue) SetEvent(g_inEvt);
-    else handle_msg(m);
+    handle_msg(m);
 }
 
 static DWORD WINAPI inThread(LPVOID p) {
@@ -9336,10 +9524,14 @@ static DWORD WINAPI netThread(LPVOID p) {
             invite, FLIM_VERSION, g_myId, name, g_myColorHex);
         logmsg("joining via short invite on %s as %s (%s)", u.shown, g_myName, g_myId);
     } else {
+        char seqPart[64] = "";
+        if (g_resumeToken[0] && g_lastSeq > 0) {
+            sprintf_s(seqPart, sizeof(seqPart), ",\"lastSeq\":%u,\"epoch\":%u", (unsigned)g_lastSeq, (unsigned)g_epoch);
+        }
         sprintf_s(hello, sizeof(hello),
-            "{\"t\":\"join\",\"session\":\"%s\",\"password\":\"%s\",\"ver\":\"%s\",\"caps\":[\"notes.merge\"]%s%s%s,\"user\":{\"id\":\"%s\",\"name\":\"%s\",\"color\":\"%s\"}}",
-            sess, pw, FLIM_VERSION, g_resumeToken[0] ? ",\"resume\":\"" : "", g_resumeToken, g_resumeToken[0] ? "\"" : "", g_myId, name, g_myColorHex);
-        logmsg("joining session %s on %s as %s (%s)", sess, u.shown, g_myName, g_myId);
+            "{\"t\":\"join\",\"session\":\"%s\",\"password\":\"%s\",\"ver\":\"%s\",\"caps\":[\"notes.merge\"]%s%s%s%s,\"user\":{\"id\":\"%s\",\"name\":\"%s\",\"color\":\"%s\"}}",
+            sess, pw, FLIM_VERSION, g_resumeToken[0] ? ",\"resume\":\"" : "", g_resumeToken, g_resumeToken[0] ? "\"" : "", seqPart, g_myId, name, g_myColorHex);
+        logmsg("joining session %s on %s as %s (%s)%s", sess, u.shown, g_myName, g_myId, seqPart[0] ? " (fast-resume)" : "");
     }
     ws_send(hello);
     SecureZeroMemory(hello, sizeof(hello)); SecureZeroMemory(pw, sizeof(pw));
