@@ -141,6 +141,15 @@ struct OvInvite {
     ULONGLONG receivedAt = 0;
 };
 
+struct OvCheckpoint {
+    int id = 0;
+    std::string version;
+    std::string label;
+    std::string by;
+    std::string time;
+    std::string summary;
+};
+
 struct OvState {
     std::vector<OvPoll>        polls;
     std::vector<OvChatMsg>     chat;
@@ -150,6 +159,8 @@ struct OvState {
     std::vector<OvMissingVst>  missingVsts;
     std::vector<OvStickyNote>  notes;
     std::vector<OvInvite>      invites;
+    std::vector<OvCheckpoint>  checkpoints;
+    bool syncPlay = false;
     std::string catchup;
     int totalOps = 0;
     std::string notice;
@@ -173,6 +184,9 @@ static std::vector<PeerRow>  g_peersCache;
 static int  g_activeTab         = 0; // 0=STATUS, 1=CHAT, 2=VOTACAO, 3=HISTORICO, 4=CONFIG
 
 static char g_chatInput[240]    = "";
+static char g_cpLabelInput[64]  = "";
+static int  g_confirmCpId       = -1;
+static ULONGLONG g_confirmCpUntil = 0;
 static int  g_lastChatCount     = 0;
 static bool g_chatScrollBottom  = false;
 static bool g_chatRefocus       = false;
@@ -1053,6 +1067,33 @@ extern "C" void flim_imgui_on_coop_state(const char *json) {
                 } else skip_jval(p);
                 skip_ws(p); if (*p == ',') p++;
             }
+        } else if (key == "checkpoints" && *p == '[') {
+            p++;
+            while (*p) {
+                skip_ws(p); if (*p == ']') { p++; break; }
+                if (*p == '{') {
+                    p++;
+                    OvCheckpoint cp;
+                    while (*p) {
+                        skip_ws(p); if (*p == '}') { p++; break; }
+                        std::string k; if (!parse_jstr(p, k)) break;
+                        skip_ws(p); if (*p == ':') p++;
+                        skip_ws(p);
+                        if (k == "id") parse_jint(p, cp.id);
+                        else if (k == "version") parse_jstr(p, cp.version);
+                        else if (k == "label") parse_jstr(p, cp.label);
+                        else if (k == "by") parse_jstr(p, cp.by);
+                        else if (k == "time") parse_jstr(p, cp.time);
+                        else if (k == "summary") parse_jstr(p, cp.summary);
+                        else skip_jval(p);
+                        skip_ws(p); if (*p == ',') p++;
+                    }
+                    if (cp.id > 0) next.checkpoints.push_back(std::move(cp));
+                } else skip_jval(p);
+                skip_ws(p); if (*p == ',') p++;
+            }
+        } else if (key == "syncPlay") {
+            parse_jbool(p, next.syncPlay);
         } else {
             skip_jval(p);
         }
@@ -1259,6 +1300,8 @@ static void render_header(const FlimImGuiCtx *ctx, const std::vector<PeerRow> &p
         if (zc > 0) snprintf(zBuf, sizeof(zBuf), " · %d %s", zc, zc == 1 ? "zona" : "zonas");
         if (vm == 2) strncat_s(zBuf, sizeof(zBuf), " · Foco", _TRUNCATE);
         if (following) strncat_s(zBuf, sizeof(zBuf), " · Seguindo", _TRUNCATE);
+        if (g_ovCache.syncPlay || (ctx->syncPlayEnabled && *ctx->syncPlayEnabled))
+            strncat_s(zBuf, sizeof(zBuf), " · SyncPlay", _TRUNCATE);
         if (ctx->pingMs >= 0)
             snprintf(stBuf, sizeof(stBuf), "Online · %s · %d part. · %ldms%s",
                      ctx->isLeader ? "Host" : "Membro", pc > 0 ? pc : 1, ctx->pingMs, zBuf);
@@ -1748,6 +1791,75 @@ static void render_tab_status(const FlimImGuiCtx *ctx, const OvState &st, const 
                         ? "{\"t\":\"coop\",\"action\":\"zone.release_all\",\"data\":{\"all\":true}}"
                         : "{\"t\":\"coop\",\"action\":\"zone.release_all\",\"data\":{}}");
                 }
+            }
+        }
+        ImGui::EndChild();
+    }
+
+    // Section: PROJETO, CHECKPOINTS & SYNC PLAY (Phase 4)
+    if (ctx->netState == 2) {
+        ImGui::Spacing();
+        draw_section_header("PROJETO & CHECKPOINTS");
+        ImGui::BeginChild("##card_proj_cp", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
+
+        bool spOn = st.syncPlay || (ctx->syncPlayEnabled && *ctx->syncPlayEnabled != 0);
+        if (ImGui::Checkbox("Sync Play (ouvir juntos)##syncplay", &spOn)) {
+            if (ctx->syncPlayEnabled) *ctx->syncPlayEnabled = spOn ? 1 : 0;
+            if (ctx->on_toggle_sync_play) ctx->on_toggle_sync_play(spOn ? 1 : 0);
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("Espaco sincroniza Play/Pause");
+
+        ImGui::Spacing();
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 236.0f);
+        ImGui::InputTextWithHint("##cp_lbl", "Rotulo do checkpoint (ex: Antes do drop)...", g_cpLabelInput, sizeof(g_cpLabelInput));
+        ImGui::SameLine(0, 6);
+        if (ImGui::SmallButton("Salvar Checkpoint")) {
+            if (ctx->on_save_checkpoint) ctx->on_save_checkpoint(g_cpLabelInput);
+            g_cpLabelInput[0] = 0;
+        }
+        ImGui::SameLine(0, 6);
+        if (ImGui::SmallButton("Exportar .zip")) {
+            if (ctx->on_export_zip) ctx->on_export_zip();
+        }
+
+        if (st.checkpoints.empty()) {
+            ImGui::TextDisabled("Nenhum checkpoint salvo ainda nesta sessao.");
+        } else {
+            ImGui::Separator();
+            for (int ci = (int)st.checkpoints.size() - 1; ci >= 0; ci--) {
+                const auto &cp = st.checkpoints[ci];
+                ImGui::PushID(cp.id + 8500);
+                if (g_fontBold) ImGui::PushFont(g_fontBold);
+                ImGui::TextColored(ImVec4(0.50f, 0.85f, 1.0f, 1.0f), "%s", cp.version.c_str());
+                if (g_fontBold) ImGui::PopFont();
+                ImGui::SameLine(0, 6);
+                ImGui::Text("%s", cp.label.c_str());
+                ImGui::SameLine();
+                ImGui::TextDisabled("· %s · %s", cp.by.c_str(), cp.time.c_str());
+                if (!cp.summary.empty() && ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s", cp.summary.c_str());
+                }
+                if (ctx->isLeader) {
+                    ImGui::SameLine();
+                    bool confirming = (g_confirmCpId == cp.id && now64 < g_confirmCpUntil);
+                    if (confirming) {
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.35f, 0.14f, 1.0f));
+                        if (ImGui::SmallButton("Confirmar restauracao")) {
+                            if (ctx->on_restore_checkpoint) ctx->on_restore_checkpoint(cp.id);
+                            g_confirmCpId = -1;
+                        }
+                        ImGui::PopStyleColor();
+                        ImGui::SameLine(0, 4);
+                        if (ImGui::SmallButton("Cancelar")) g_confirmCpId = -1;
+                    } else {
+                        if (ImGui::SmallButton("Restaurar")) {
+                            g_confirmCpId = cp.id;
+                            g_confirmCpUntil = now64 + 5000;
+                        }
+                    }
+                }
+                ImGui::PopID();
             }
         }
         ImGui::EndChild();
@@ -2333,6 +2445,47 @@ static void render_tab_config(const FlimImGuiCtx *ctx, ULONGLONG now64) {
         if (draw_pill_button("Modo Foco", vm == 2, ImVec2(110.0f, 28.0f))) {
             if (ctx->visualMode) *ctx->visualMode = 2;
             if (ctx->on_set_visual_mode) ctx->on_set_visual_mode(2);
+        }
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    // Section 1.6: Armazenamento, Autosave & Cache (Phase 4)
+    {
+        int am = ctx->autosaveMin ? *ctx->autosaveMin : 0;
+        if (g_fontLg) ImGui::PushFont(g_fontLg);
+        ImGui::TextUnformatted("Armazenamento & Cache");
+        if (g_fontLg) ImGui::PopFont();
+        double mb = (double)ctx->cacheBytes / (1024.0 * 1024.0);
+        if (mb >= 1024.0)
+            ImGui::TextDisabled("Cache de samples: %.2f GB (%d arquivos) · Projetos em Documentos\\flcoop\\Projetos\\", mb / 1024.0, ctx->cacheFiles);
+        else
+            ImGui::TextDisabled("Cache de samples: %.1f MB (%d arquivos) · Projetos em Documentos\\flcoop\\Projetos\\", mb, ctx->cacheFiles);
+        ImGui::Spacing();
+
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Autosave (Host):");
+        ImGui::SameLine(0, 8);
+        if (draw_pill_button("Desligado", am == 0, ImVec2(92.0f, 26.0f))) {
+            if (ctx->autosaveMin) *ctx->autosaveMin = 0;
+            if (ctx->on_set_autosave) ctx->on_set_autosave(0);
+        }
+        ImGui::SameLine(0, 6);
+        if (draw_pill_button("10 min", am == 10, ImVec2(72.0f, 26.0f))) {
+            if (ctx->autosaveMin) *ctx->autosaveMin = 10;
+            if (ctx->on_set_autosave) ctx->on_set_autosave(10);
+        }
+        ImGui::SameLine(0, 6);
+        if (draw_pill_button("15 min", am == 15, ImVec2(72.0f, 26.0f))) {
+            if (ctx->autosaveMin) *ctx->autosaveMin = 15;
+            if (ctx->on_set_autosave) ctx->on_set_autosave(15);
+        }
+
+        ImGui::Spacing();
+        if (draw_pill_button("Limpar cache antigo (> 30 dias)", false, ImVec2(240.0f, 28.0f))) {
+            if (ctx->on_clean_cache) ctx->on_clean_cache(30);
         }
     }
 

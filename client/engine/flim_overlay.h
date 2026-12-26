@@ -23,6 +23,8 @@ static char g_hkClaim = 'K';
 static char g_hkNote  = 'N';
 static int  g_showGridNotes = 1;     // 1 = show discreet Sticky Note pins on grid
 static int  g_visualMode    = 0;     // 0 = Completo, 1 = Sutil, 2 = Modo Foco
+static int  g_autosaveMin   = 0;     // 0 = off, 10 or 15 min coordinated checkpoint autosave
+static int  g_syncPlayEnabled = 0;   // room-wide Sync Play toggle
 static char g_followPeerId[64] = ""; // peer ID currently followed (empty = off)
 
 // U9: Lag-aware turn-taking nudge (>150ms for >=10s)
@@ -52,10 +54,15 @@ static void hk_load_prefs(void) {
     g_showGridNotes = (v[0] == L'0') ? 0 : 1;
     flimcfg_get(L"visual_mode", v, 16);
     g_visualMode = (v[0] == L'1') ? 1 : (v[0] == L'2') ? 2 : 0;
+    flimcfg_get(L"autosave_min", v, 16);
+    {
+        int am = _wtoi(v);
+        g_autosaveMin = (am == 10 || am == 15) ? am : 0;
+    }
 }
 
 static void hk_save_prefs(void) {
-    wchar_t v[4];
+    wchar_t v[16];
     v[1] = 0;
     v[0] = (wchar_t)g_hkHud;   flimcfg_set(L"hk_hud",   v);
     v[0] = (wchar_t)g_hkChat;  flimcfg_set(L"hk_chat",  v);
@@ -63,6 +70,8 @@ static void hk_save_prefs(void) {
     v[0] = (wchar_t)g_hkNote;  flimcfg_set(L"hk_note",  v);
     flimcfg_set(L"show_notes", g_showGridNotes ? L"1" : L"0");
     flimcfg_set(L"visual_mode", g_visualMode == 1 ? L"1" : g_visualMode == 2 ? L"2" : L"0");
+    swprintf_s(v, 16, L"%d", g_autosaveMin);
+    flimcfg_set(L"autosave_min", v);
 }
 
 static void profile_color_sync_hex(void) {

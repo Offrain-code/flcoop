@@ -1,11 +1,13 @@
 import crypto from "crypto";
+import fs from "fs";
+import path from "path";
 import zlib from "zlib";
 import { WebSocket } from "ws";
 import { storeBlobBuffer } from "./blobs";
 import { addWsEgress } from "./egress";
 import {
   CAP_COOP_DELTA, CAP_FLP_BLOB,
-  CoopChatMessage, CoopClaim, CoopHistoryItem, CoopInviteView, CoopMissingVstReport, CoopPollView, CoopStickyNote,
+  CoopChatMessage, CoopCheckpoint, CoopClaim, CoopHistoryItem, CoopInviteView, CoopMissingVstReport, CoopPollView, CoopStickyNote,
   CoopZone, CoopZoneScope,
   LOCK_TTL_MS, NotesMode, Op, PeerInfo, Role, ServerMsg, UnitKey, UserInfo,
 } from "./protocol";
@@ -156,6 +158,13 @@ function zoneLabel(z: Pick<CoopZone, "scope" | "barStart" | "barEnd" | "trackSta
   return `Playlist c.${b0}-${b1}`;
 }
 
+interface InternalCheckpoint extends CoopCheckpoint {
+  flpInline?: string;
+}
+
+const MAX_CHECKPOINTS = 25;
+const SYNC_PLAY_DEBOUNCE_MS = 250;
+
 // One session = one slot. Everything a session holds (clients, locks, snapshot, ops, sample
 // files via blobKey) stays inside it: no message from one session ever reaches another.
 export class Session {
@@ -192,6 +201,13 @@ export class Session {
   private claims = new Map<string, CoopClaim>();
   private zones = new Map<number, CoopZone>();
   private nextZoneId = 1;
+  private checkpoints: InternalCheckpoint[] = [];
+  private nextCheckpointId = 1;
+  private lastCheckpointHistIdx = 0;
+  private syncPlayEnabled = false;
+  private lastTransportAt = 0;
+  private lastTransportBy = "";
+  private persistDir = "";
   private missingVsts = new Map<string, CoopMissingVstReport>();
   private leaveMarks = new Map<string, LeaveMark>();
   private memberResumeTokens = new Map<string, string>();
@@ -203,7 +219,7 @@ export class Session {
   private lastBroadcastCoopRev = 0;
 
   constructor(code: string, pwSalt: Buffer, pwHash: Buffer, leader: Client, endsAt: number | null, onEmpty: () => void,
-              notesMode: NotesMode = "lock", leaderGraceMs = 0, hostVersion = "") {
+              notesMode: NotesMode = "lock", leaderGraceMs = 0, hostVersion = "", persistDir = "") {
     this.code = code;
     this.endsAt = endsAt;
     this.notesMode = notesMode;
@@ -213,6 +229,7 @@ export class Session {
     this.pwHash = pwHash;
     this.leaderId = leader.user.id;
     this.onEmpty = onEmpty;
+    if (persistDir) this.enablePersistence(persistDir);
     this.add(leader);
   }
 
@@ -958,6 +975,88 @@ export class Session {
     return n;
   }
 
+  private checkpointViews(): CoopCheckpoint[] {
+    return this.checkpoints.map(({ id, version, label, by, time, at, summary, flpHash, flpSize, compressed }) => ({
+      id, version, label, by, time, at, summary,
+      ...(flpHash ? { flpHash, flpSize, compressed } : {}),
+    }));
+  }
+
+  enablePersistence(dir: string): void {
+    const clean = (dir || "").trim();
+    if (!clean) return;
+    this.persistDir = clean;
+    this.loadPersisted();
+  }
+
+  private persistPaths(): { meta: string; flp: string } {
+    const safe = this.code.replace(/[^a-zA-Z0-9_-]/g, "_");
+    return {
+      meta: path.join(this.persistDir, `slot-${safe}.json`),
+      flp: path.join(this.persistDir, `slot-${safe}.flp.gz`),
+    };
+  }
+
+  savePersisted(): void {
+    if (!this.persistDir) return;
+    try {
+      fs.mkdirSync(this.persistDir, { recursive: true });
+      const { meta, flp } = this.persistPaths();
+      if (this.flp) {
+        const raw = Buffer.from(this.flp, "base64");
+        if (raw.length > 0) fs.writeFileSync(flp, zlib.gzipSync(raw));
+      }
+      const payload = {
+        savedAt: Date.now(),
+        code: this.code,
+        chat: this.chat.slice(-50),
+        history: this.historyViews().slice(-80),
+        notes: this.notes.slice(-50),
+        checkpoints: this.checkpointViews(),
+        syncPlay: this.syncPlayEnabled,
+        totalOps: this.totalEditOps,
+      };
+      const tmp = `${meta}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf8");
+      fs.renameSync(tmp, meta);
+    } catch { /* best-effort persistence */ }
+  }
+
+  private loadPersisted(): void {
+    if (!this.persistDir) return;
+    try {
+      const { meta, flp } = this.persistPaths();
+      if (fs.existsSync(meta)) {
+        const raw = JSON.parse(fs.readFileSync(meta, "utf8")) as Record<string, unknown>;
+        if (Array.isArray(raw.chat)) this.chat = (raw.chat as CoopChatMessage[]).slice(-50);
+        if (Array.isArray(raw.history)) this.history = (raw.history as CoopHistoryItem[]).slice(-80);
+        if (Array.isArray(raw.notes)) this.notes = (raw.notes as CoopStickyNote[]).slice(-50);
+        if (Array.isArray(raw.checkpoints)) {
+          this.checkpoints = (raw.checkpoints as CoopCheckpoint[]).slice(-MAX_CHECKPOINTS).map((c) => ({ ...c }));
+          this.nextCheckpointId = this.checkpoints.reduce((m, c) => Math.max(m, c.id), 0) + 1;
+        }
+        if (typeof raw.syncPlay === "boolean") this.syncPlayEnabled = raw.syncPlay;
+        if (typeof raw.totalOps === "number" && raw.totalOps > 0) this.totalEditOps = raw.totalOps;
+        this.nextCoopId = Math.max(
+          this.nextCoopId,
+          ...this.chat.map((c) => c.id + 1),
+          ...this.history.map((h) => h.id + 1),
+          ...this.notes.map((n) => n.id + 1),
+        );
+      }
+      if (fs.existsSync(flp)) {
+        const gz = fs.readFileSync(flp);
+        const inflated = zlib.gunzipSync(gz);
+        if (inflated.length > 0) {
+          this.flp = inflated.toString("base64");
+          void storeBlobBuffer(this.blobKey, gz).then((ref) => {
+            if (ref && !this.ended) this.flpBlob = { hash: ref.hash, size: inflated.length, compressed: true };
+          });
+        }
+      }
+    } catch { /* ignore corrupted persisted state */ }
+  }
+
   private sendCoopState(client: Client, catchup = ""): void {
     send(client.ws, {
       t: "coop_state",
@@ -969,6 +1068,8 @@ export class Session {
       missingVsts: [...this.missingVsts.values()],
       notes: this.notes,
       invites: client.user.id === this.leaderId ? this.inviteViews() : [],
+      checkpoints: this.checkpointViews(),
+      syncPlay: this.syncPlayEnabled,
       catchup,
       totalOps: this.totalEditOps,
       startedAt: this.startedAt,
@@ -984,7 +1085,7 @@ export class Session {
   }
 
   private emitCoopDelta(
-    op: "chat.add" | "history.add" | "poll.update" | "zone.update" | "note.add" | "note.del" | "claims.update" | "vsts.update" | "invites.update",
+    op: "chat.add" | "history.add" | "poll.update" | "zone.update" | "note.add" | "note.del" | "claims.update" | "vsts.update" | "invites.update" | "checkpoint.update" | "syncplay.update",
     data: unknown,
     deltaOnly = false,
   ): void {
@@ -1525,6 +1626,110 @@ export class Session {
           this.pushHistory(from.user.name, from.user.color ?? "", `sem plugins: ${preview}`);
         }
         this.emitCoopDelta("vsts.update", [...this.missingVsts.values()]);
+        return;
+      }
+
+      case "checkpoint.save": {
+        const label = cleanText(data.label, 64) || "Checkpoint";
+        const flpInline = typeof data.flp === "string" && data.flp.length > 0 ? data.flp : (this.flp ?? "");
+        const flpHashIn = typeof data.flpHash === "string" && HEX64.test(data.flpHash) ? data.flpHash : "";
+        const flpSizeIn = typeof data.flpSize === "number" && data.flpSize > 0 ? Math.floor(data.flpSize) : 0;
+        const id = this.nextCheckpointId++;
+        const version = `v${String(id).padStart(2, "0")}`;
+        const now = Date.now();
+        const recent = this.history.slice(this.lastCheckpointHistIdx);
+        const summary = recent.length > 0
+          ? recent.slice(-3).map((h) => `${h.by} ${h.text}`).join("; ").slice(0, 140)
+          : "Sem alteracoes registradas desde o ponto anterior";
+        this.lastCheckpointHistIdx = this.history.length;
+
+        const cp: InternalCheckpoint = {
+          id,
+          version,
+          label,
+          by: from.user.name,
+          time: fmtHHMM(now),
+          at: now,
+          summary,
+          ...(flpHashIn ? { flpHash: flpHashIn, flpSize: flpSizeIn, compressed: true } : {}),
+          ...(flpInline ? { flpInline } : {}),
+        };
+        if (flpInline) this.flp = flpInline;
+        this.checkpoints.push(cp);
+        if (this.checkpoints.length > MAX_CHECKPOINTS) this.checkpoints.shift();
+        this.pushHistory(from.user.name, from.user.color ?? "", `salvou checkpoint ${version} "${label}"`);
+        if (flpInline && !cp.flpHash) {
+          const raw = Buffer.from(flpInline, "base64");
+          if (raw.length > 0) {
+            const gz = zlib.gzipSync(raw);
+            void storeBlobBuffer(this.blobKey, gz).then((ref) => {
+              if (ref && !this.ended) {
+                cp.flpHash = ref.hash;
+                cp.flpSize = raw.length;
+                cp.compressed = true;
+                this.emitCoopDelta("checkpoint.update", this.checkpointViews());
+              }
+            });
+          }
+        }
+        this.savePersisted();
+        this.emitCoopDelta("checkpoint.update", this.checkpointViews());
+        return;
+      }
+
+      case "checkpoint.restore": {
+        if (from.user.id !== this.leaderId) {
+          send(from.ws, { t: "error", code: "not_leader", msg: "Apenas o host pode restaurar checkpoints" });
+          return;
+        }
+        const id = typeof data.id === "number" ? Math.floor(data.id) : -1;
+        const cp = this.checkpoints.find((c) => c.id === id);
+        if (!cp) {
+          send(from.ws, { t: "error", code: "not_found", msg: "Checkpoint nao encontrado" });
+          return;
+        }
+        if (cp.flpHash) {
+          this.projectSwap(from, { flp: cp.flpInline, flpHash: cp.flpHash, flpSize: cp.flpSize, compressed: cp.compressed ?? true });
+        } else if (cp.flpInline) {
+          this.projectSwap(from, { flp: cp.flpInline });
+        } else {
+          send(from.ws, { t: "error", code: "no_snapshot", msg: "Checkpoint sem arquivo .flp associado" });
+          return;
+        }
+        this.pushHistory(from.user.name, from.user.color ?? "", `restaurou checkpoint ${cp.version} "${cp.label}"`);
+        this.emitCoopDelta("checkpoint.update", this.checkpointViews());
+        return;
+      }
+
+      case "syncplay.toggle": {
+        const next = typeof data.enabled === "boolean" ? data.enabled : !this.syncPlayEnabled;
+        if (next === this.syncPlayEnabled) return;
+        this.syncPlayEnabled = next;
+        this.pushHistory(from.user.name, from.user.color ?? "", next ? "ativou Sync Play" : "desativou Sync Play");
+        this.emitCoopDelta("syncplay.update", { enabled: this.syncPlayEnabled, by: from.user.name });
+        return;
+      }
+
+      case "transport.sync": {
+        if (!this.syncPlayEnabled) return;
+        const now = Date.now();
+        if (now - this.lastTransportAt < SYNC_PLAY_DEBOUNCE_MS && this.lastTransportBy !== from.user.id) return;
+        this.lastTransportAt = now;
+        this.lastTransportBy = from.user.id;
+        const playing = Boolean(data.playing);
+        const bar = typeof data.bar === "number" && Number.isFinite(data.bar) ? Math.max(0, Math.floor(data.bar)) : undefined;
+        for (const c of this.clients) {
+          if (c === from) continue;
+          send(c.ws, {
+            t: "coop_fx",
+            kind: "transport",
+            fromId: from.user.id,
+            by: from.user.name,
+            color: from.user.color ?? "",
+            playing,
+            ...(bar !== undefined ? { bar } : {}),
+          });
+        }
         return;
       }
 

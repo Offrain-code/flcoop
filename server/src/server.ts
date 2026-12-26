@@ -35,6 +35,7 @@ const IDLE_MS = PUBLIC ? Number(process.env.FLIM_IDLE_MS ?? 5 * 60_000) : 0; // 
 const SESSION_MS = PUBLIC ? Number(process.env.FLIM_SESSION_MS ?? 15 * 60_000) : 0;
 const COOLDOWN_MS = PUBLIC ? Number(process.env.FLIM_COOLDOWN_MS ?? 5 * 60_000) : 0;
 const LEADER_GRACE_MS = Number(process.env.FLIM_LEADER_GRACE_MS ?? (PUBLIC ? 0 : 45_000));
+const PERSIST_DIR = (process.env.FLIM_PERSIST_DIR || "").trim();
 const STRICT_VERSION = process.env.FLIM_STRICT_VERSION === "1";
 const JOIN_TIMEOUT_MS = 20_000; // a connection must host/join this soon
 const MAX_MEMBERS = 8; // people per session (host included)
@@ -67,11 +68,12 @@ function openSession(slot: string, pwSalt: Buffer, pwHash: Buffer, leader: Clien
   const endsAt = slot === OWNER_SLOT || !SESSION_MS ? null : Date.now() + SESSION_MS;
   const session: Session = new Session(slot, pwSalt, pwHash, leader, endsAt, () => {
     // only the session that holds the slot may free it (a stale one must not drop its successor)
+    session.savePersisted();
     if (sessions.get(slot) === session) sessions.delete(slot);
     blobKeys.delete(session.blobKey);
     dropBlobs(session.blobKey);
     console.log(`[${slot}] session ended`);
-  }, notes, LEADER_GRACE_MS, hostVer);
+  }, notes, LEADER_GRACE_MS, hostVer, PERSIST_DIR);
   sessions.set(slot, session);
   blobKeys.set(session.blobKey, session);
   return session;

@@ -3054,6 +3054,15 @@ static void fx_jump_peer(const char *peerId);
 static void fx_toggle_follow_peer(const char *peerId);
 static void follow_update(void);
 static void param_pill_record(uint32_t id, uint32_t v, const char *fromId, COLORREF clr);
+static void flcoop_save_checkpoint_main(const char *label);
+static void flcoop_export_zip_main(void);
+static void flcoop_cache_stats_cached(uint64_t *bytesOut, int *filesOut);
+static int  flcoop_cache_clean(int olderThanDays);
+static void flcoop_autosave_tick(void);
+static volatile DWORD g_syncPlaySuppressUntil = 0;
+static volatile DWORD g_syncPlayLastSend = 0;
+static volatile LONG  g_syncPlayLocalState = 0;
+static char g_pendingCpLabel[64] = "";
 static void fx_open_cursor_chat(void);
 static void fx_toggle_claim(void);
 static void fx_open_sticky_note(void);
@@ -3117,6 +3126,44 @@ static void cb_imgui_toggle_follow_peer(const char *peerId) {
     fx_toggle_follow_peer(peerId);
 }
 
+static void cb_imgui_set_autosave(int min) {
+    g_autosaveMin = (min == 10 || min == 15) ? min : 0;
+    hk_save_prefs();
+}
+
+static void cb_imgui_save_checkpoint(const char *label) {
+    EnterCriticalSection(&g_netTextLock);
+    strncpy_s(g_pendingCpLabel, sizeof(g_pendingCpLabel), (label && label[0]) ? label : "Checkpoint", _TRUNCATE);
+    LeaveCriticalSection(&g_netTextLock);
+    if (g_netBar) PostMessageW(g_netBar, WM_FLIM_UI_ACTION, (WPARAM)FLIM_ACT_SAVE_CHECKPOINT, 0);
+}
+
+static void cb_imgui_restore_checkpoint(int id) {
+    char msg[128];
+    if (g_netState != NET_ON || !g_isLeader || id <= 0) return;
+    sprintf_s(msg, sizeof(msg), "{\"t\":\"coop\",\"action\":\"checkpoint.restore\",\"data\":{\"id\":%d}}", id);
+    ws_send(msg);
+    fl_hint("Restaurando checkpoint para toda a sala...");
+}
+
+static void cb_imgui_export_zip(void) {
+    if (g_netBar) PostMessageW(g_netBar, WM_FLIM_UI_ACTION, (WPARAM)FLIM_ACT_EXPORT_ZIP, 0);
+}
+
+static void cb_imgui_clean_cache(int olderThanDays) {
+    (void)olderThanDays;
+    if (g_netBar) PostMessageW(g_netBar, WM_FLIM_UI_ACTION, (WPARAM)FLIM_ACT_CLEAN_CACHE, 0);
+}
+
+static void cb_imgui_toggle_sync_play(int enabled) {
+    char msg[128];
+    g_syncPlayEnabled = enabled ? 1 : 0;
+    if (g_netState != NET_ON) return;
+    sprintf_s(msg, sizeof(msg), "{\"t\":\"coop\",\"action\":\"syncplay.toggle\",\"data\":{\"enabled\":%s}}",
+              g_syncPlayEnabled ? "true" : "false");
+    ws_send(msg);
+}
+
 static void bar_render_imgui(HWND h) {
     if (!g_imguiReady || !h || g_modalOpen || g_hudDragging) return;
     char stUtf8[192] = "";
@@ -3160,6 +3207,14 @@ static void bar_render_imgui(HWND h) {
     ctx.showGridNotes = &g_showGridNotes;
     ctx.visualMode = &g_visualMode;
     ctx.followPeerId = g_followPeerId;
+    ctx.autosaveMin = &g_autosaveMin;
+    ctx.syncPlayEnabled = &g_syncPlayEnabled;
+    {
+        uint64_t cb = 0; int cf = 0;
+        flcoop_cache_stats_cached(&cb, &cf);
+        ctx.cacheBytes = (unsigned long long)cb;
+        ctx.cacheFiles = cf;
+    }
     ctx.syncState = syncStateCopy;
     ctx.syncDetail = syncDetCopy;
     ctx.xferActive = (int)g_xferActive;
@@ -3178,6 +3233,12 @@ static void bar_render_imgui(HWND h) {
     ctx.on_set_visual_mode = cb_imgui_set_visual_mode;
     ctx.on_jump_peer = cb_imgui_jump_peer;
     ctx.on_toggle_follow_peer = cb_imgui_toggle_follow_peer;
+    ctx.on_set_autosave = cb_imgui_set_autosave;
+    ctx.on_save_checkpoint = cb_imgui_save_checkpoint;
+    ctx.on_restore_checkpoint = cb_imgui_restore_checkpoint;
+    ctx.on_export_zip = cb_imgui_export_zip;
+    ctx.on_clean_cache = cb_imgui_clean_cache;
+    ctx.on_toggle_sync_play = cb_imgui_toggle_sync_play;
 
     int act = flim_imgui_render(&ctx);
     if (act != FLIM_ACT_NONE) PostMessageW(h, WM_FLIM_UI_ACTION, (WPARAM)act, 0);
@@ -3830,6 +3891,20 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 if (th) CloseHandle(th);
                 else InterlockedExchange(&g_restartingTunnel, 0);
             }
+        } else if (act == FLIM_ACT_SAVE_CHECKPOINT) {
+            char lbl[64];
+            EnterCriticalSection(&g_netTextLock);
+            strncpy_s(lbl, sizeof(lbl), g_pendingCpLabel[0] ? g_pendingCpLabel : "Checkpoint", _TRUNCATE);
+            g_pendingCpLabel[0] = 0;
+            LeaveCriticalSection(&g_netTextLock);
+            flcoop_save_checkpoint_main(lbl);
+        } else if (act == FLIM_ACT_EXPORT_ZIP) {
+            flcoop_export_zip_main();
+        } else if (act == FLIM_ACT_CLEAN_CACHE) {
+            int removed = flcoop_cache_clean(30);
+            char hb[96];
+            sprintf_s(hb, sizeof(hb), "Cache limpo: %d arquivo(s) antigo(s) removido(s)", removed);
+            fl_hint(hb);
         }
         InvalidateRect(h, NULL, FALSE);
         return 0;
@@ -3873,7 +3948,7 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (g_modalOpen) return 0;
         if (wp == CUR_TIMER) {
-            if (g_netState == NET_ON) { cursor_update(); glow_update(); fx_update(); follow_update(); }
+            if (g_netState == NET_ON) { cursor_update(); glow_update(); fx_update(); follow_update(); flcoop_autosave_tick(); }
             {   // 60Hz hotkey polling (responsive, zero conflict with FL Studio)
                 static int prevHud = 0, prevPing = 0, prevChat = 0, prevClaim = 0, prevNote = 0;
                 int ctrlAlt = (GetAsyncKeyState(VK_CONTROL) < 0) && (GetAsyncKeyState(VK_MENU) < 0);
@@ -4192,7 +4267,7 @@ static int is_flim_name(const wchar_t *p) {
     }
     return 0;
 }
-// path with its extension replaced by "_flim_MMDD_hhmm.flp" (local time).
+// path with its extension replaced by "_flcoop_MMDD_hhmm.flp" (local time).
 static void flim_name(const wchar_t *path, wchar_t *out, int cap) {
     SYSTEMTIME st;
     GetLocalTime(&st);
@@ -4200,7 +4275,7 @@ static void flim_name(const wchar_t *path, wchar_t *out, int cap) {
     wchar_t *dot = wcsrchr(out, L'.'), *sl = wcsrchr(out, L'\\');
     if (dot && (!sl || dot > sl)) *dot = 0;
     size_t n = wcslen(out);
-    swprintf_s(out + n, cap - n, L"_flim_%02d%02d_%02d%02d.flp", st.wMonth, st.wDay, st.wHour, st.wMinute);
+    swprintf_s(out + n, cap - n, L"_flcoop_%02d%02d_%02d%02d.flp", st.wMonth, st.wDay, st.wHour, st.wMinute);
 }
 
 // An existing file at p is kept as p.bak (replacing an older .bak) before p is rewritten.
@@ -6452,6 +6527,19 @@ static void on_coop_fx(const char *m) {
             sprintf_s(hb, sizeof(hb), "%s pediu acesso a sua zona travada", by);
             fl_hint(hb);
         }
+    } else if (strcmp(kind, "transport") == 0) {
+        if (g_syncPlayEnabled && g_mainForm) {
+            int wantPlay = strstr(m, "\"playing\":true") != NULL ? 1 : 0;
+            g_syncPlaySuppressUntil = GetTickCount() + 500;
+            InterlockedExchange(&g_syncPlayLocalState, wantPlay);
+            PostMessageW(g_mainForm, WM_KEYDOWN, VK_SPACE, 0x00390001);
+            PostMessageW(g_mainForm, WM_KEYUP, VK_SPACE, (LPARAM)0xC0390001u);
+            {
+                char hb[96];
+                sprintf_s(hb, sizeof(hb), "Sync Play: %s deu %s", by[0] ? by : "Peer", wantPlay ? "Play" : "Pause");
+                fl_hint(hb);
+            }
+        }
     }
 }
 
@@ -8540,6 +8628,22 @@ static LRESULT CALLBACK getMsgHook(int code, WPARAM wp, LPARAM lp) {
             g_lastInput = t;
             if (is_playlist_or_pr_hwnd(msg->hwnd)) g_lastPlInput = t;
             else g_lastPlugInput = t;
+            if (msg->message == WM_KEYDOWN && msg->wParam == VK_SPACE && g_syncPlayEnabled && g_netState == NET_ON &&
+                !(msg->lParam & 0x40000000) && t > g_syncPlaySuppressUntil && t - g_syncPlayLastSend >= 300) {
+                char cls[32] = "";
+                GetClassNameA(msg->hwnd, cls, sizeof(cls));
+                if (_stricmp(cls, "Edit") != 0 && _stricmp(cls, "TEdit") != 0 && _stricmp(cls, "TMemo") != 0) {
+                    int nextPlay = !InterlockedCompareExchange(&g_syncPlayLocalState, 0, 0);
+                    InterlockedExchange(&g_syncPlayLocalState, nextPlay);
+                    g_syncPlayLastSend = t;
+                    {
+                        char sm[128];
+                        sprintf_s(sm, sizeof(sm), "{\"t\":\"coop\",\"action\":\"transport.sync\",\"data\":{\"playing\":%s}}",
+                                  nextPlay ? "true" : "false");
+                        ws_send(sm);
+                    }
+                }
+            }
             break;
         }
         case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MOUSEWHEEL: case WM_KEYUP:
@@ -9445,6 +9549,8 @@ static void handle_msg_inner(const char *m) {
         net_show_connected(peersCopy);
         if (g_netBar) PostMessageW(g_netBar, WM_FLIM_STATUS, 0, 0);
     } else if (strstr(m, "\"t\":\"coop_state\"")) {
+        if (strstr(m, "\"syncPlay\":true")) g_syncPlayEnabled = 1;
+        else if (strstr(m, "\"syncPlay\":false")) g_syncPlayEnabled = 0;
         flim_imgui_on_coop_state(m);
         if (g_netBar) PostMessageW(g_netBar, WM_FLIM_STATUS, 0, 0);
     } else if (strstr(m, "\"t\":\"coop_fx\"")) {
@@ -10603,23 +10709,279 @@ static DWORD WINAPI outThread(LPVOID p) {
     }
 }
 
-// ---- receiver ----
-static void samples_dir(wchar_t *out, int cap) {
+// ---- receiver & Phase 4 self-contained projects / cache management ----
+static void flcoop_docs_dir(wchar_t *out, int cap, const wchar_t *sub) {
     DWORD k = GetEnvironmentVariableW(L"USERPROFILE", out, cap);
     if (!k || k >= (DWORD)cap) wcscpy_s(out, cap, L"C:");
-    wcscat_s(out, cap, L"\\Documents\\flim\\samples");
+    wcscat_s(out, cap, L"\\Documents\\");
+    wcscat_s(out, cap, sub);
 }
 
-// Where a downloaded sample is kept: samples\<first 16 hex>\<its file name>.
-static void cache_path(const char *hex, const wchar_t *p, wchar_t *out, int cap) {
-    wchar_t dir[MAX_PATH], name[MAX_PATH];
+static void samples_dir(wchar_t *out, int cap) {
+    flcoop_docs_dir(out, cap, L"flcoop\\samples");
+}
+
+static void legacy_samples_dir(wchar_t *out, int cap) {
+    flcoop_docs_dir(out, cap, L"flim\\samples");
+}
+
+// Where a downloaded sample is kept: flcoop\samples\<first 16 hex>\<its file name>.
+static void cache_path_in(const wchar_t *baseDir, const char *hex, const wchar_t *p, wchar_t *out, int cap) {
+    wchar_t name[MAX_PATH];
     const wchar_t *b = p + wcslen(p);
     int i;
     while (b > p && b[-1] != L'\\' && b[-1] != L'/') b--;
     wcsncpy_s(name, MAX_PATH, *b ? b : L"sample.wav", _TRUNCATE);
     for (i = 0; name[i]; i++) if (wcschr(L"\\/:*?\"<>|", name[i]) || name[i] < 32) name[i] = L'_';
+    swprintf_s(out, cap, L"%s\\%.16S\\%s", baseDir, hex, name);
+}
+
+static void cache_path(const char *hex, const wchar_t *p, wchar_t *out, int cap) {
+    wchar_t dir[MAX_PATH];
     samples_dir(dir, MAX_PATH);
-    swprintf_s(out, cap, L"%s\\%.16S\\%s", dir, hex, name);
+    cache_path_in(dir, hex, p, out, cap);
+}
+
+static void flcoop_project_name(wchar_t *out, int cap) {
+    wchar_t cur[MAX_PATH] = L"";
+    fl_ustr(PROJNAME_VA, cur, MAX_PATH);
+    const wchar_t *bn = base_name(cur);
+    if (!bn || !bn[0]) { wcscpy_s(out, cap, L"Projeto_flcoop"); return; }
+    wcsncpy_s(out, cap, bn, _TRUNCATE);
+    wchar_t *dot = wcsrchr(out, L'.');
+    if (dot) *dot = 0;
+    for (size_t i = 0; out[i]; i++) if (wcschr(L"\\/:*?\"<>|", out[i]) || out[i] < 32) out[i] = L'_';
+    if (!out[0]) wcscpy_s(out, cap, L"Projeto_flcoop");
+}
+
+static void flcoop_project_dir(wchar_t *out, int cap) {
+    wchar_t root[MAX_PATH], pname[MAX_PATH], sub[MAX_PATH * 2];
+    flcoop_docs_dir(root, MAX_PATH, L"flcoop\\Projetos");
+    flcoop_project_name(pname, MAX_PATH);
+    swprintf_s(out, cap, L"%s\\%s", root, pname);
+    SHCreateDirectoryExW(NULL, out, NULL);
+    swprintf_s(sub, MAX_PATH * 2, L"%s\\Samples", out); SHCreateDirectoryExW(NULL, sub, NULL);
+    swprintf_s(sub, MAX_PATH * 2, L"%s\\Checkpoints", out); SHCreateDirectoryExW(NULL, sub, NULL);
+    swprintf_s(sub, MAX_PATH * 2, L"%s\\Historico", out); SHCreateDirectoryExW(NULL, sub, NULL);
+}
+
+static void cache_scan_dir(const wchar_t *dir, uint64_t *bytes, int *files, int cleanDays, int *removed) {
+    wchar_t pat[MAX_PATH * 2];
+    WIN32_FIND_DATAW fd;
+    HANDLE h;
+    ULONGLONG cutoff = 0;
+    if (cleanDays > 0) {
+        FILETIME ftNow;
+        GetSystemTimeAsFileTime(&ftNow);
+        ULARGE_INTEGER u; u.LowPart = ftNow.dwLowDateTime; u.HighPart = ftNow.dwHighDateTime;
+        ULONGLONG delta = (ULONGLONG)cleanDays * 86400ull * 10000000ull;
+        cutoff = u.QuadPart > delta ? u.QuadPart - delta : 0;
+    }
+    swprintf_s(pat, MAX_PATH * 2, L"%s\\*", dir);
+    h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+        wchar_t full[MAX_PATH * 2];
+        swprintf_s(full, MAX_PATH * 2, L"%s\\%s", dir, fd.cFileName);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            cache_scan_dir(full, bytes, files, cleanDays, removed);
+            if (cleanDays > 0) RemoveDirectoryW(full); // succeeds only if empty
+        } else {
+            uint64_t sz = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+            if (cleanDays > 0) {
+                ULARGE_INTEGER la; la.LowPart = fd.ftLastAccessTime.dwLowDateTime; la.HighPart = fd.ftLastAccessTime.dwHighDateTime;
+                if (la.QuadPart == 0) { la.LowPart = fd.ftLastWriteTime.dwLowDateTime; la.HighPart = fd.ftLastWriteTime.dwHighDateTime; }
+                if (la.QuadPart < cutoff) {
+                    if (DeleteFileW(full) && removed) (*removed)++;
+                    continue;
+                }
+            }
+            if (bytes) *bytes += sz;
+            if (files) (*files)++;
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+static uint64_t g_cacheBytesCached = 0;
+static int      g_cacheFilesCached = 0;
+static DWORD    g_cacheScanAt = 0;
+
+static void flcoop_cache_stats_cached(uint64_t *bytesOut, int *filesOut) {
+    DWORD now = GetTickCount();
+    if (!g_cacheScanAt || now - g_cacheScanAt >= 15000) {
+        wchar_t d1[MAX_PATH], d2[MAX_PATH];
+        uint64_t b = 0; int f = 0;
+        samples_dir(d1, MAX_PATH);
+        legacy_samples_dir(d2, MAX_PATH);
+        cache_scan_dir(d1, &b, &f, 0, NULL);
+        cache_scan_dir(d2, &b, &f, 0, NULL);
+        g_cacheBytesCached = b;
+        g_cacheFilesCached = f;
+        g_cacheScanAt = now ? now : 1;
+    }
+    if (bytesOut) *bytesOut = g_cacheBytesCached;
+    if (filesOut) *filesOut = g_cacheFilesCached;
+}
+
+static int flcoop_cache_clean(int olderThanDays) {
+    wchar_t d1[MAX_PATH], d2[MAX_PATH];
+    int rem = 0;
+    samples_dir(d1, MAX_PATH);
+    legacy_samples_dir(d2, MAX_PATH);
+    cache_scan_dir(d1, NULL, NULL, olderThanDays > 0 ? olderThanDays : 30, &rem);
+    cache_scan_dir(d2, NULL, NULL, olderThanDays > 0 ? olderThanDays : 30, &rem);
+    g_cacheScanAt = 0; // force stats refresh
+    return rem;
+}
+
+static int g_localCpSeq = 0;
+static DWORD g_lastAutosaveAt = 0;
+
+static void flcoop_save_checkpoint_main(const char *label) {
+    size_t n = 0;
+    unsigned char *d = NULL;
+    wchar_t pdir[MAX_PATH * 2], cpPath[MAX_PATH * 2], wlbl[64];
+    SYSTEMTIME st;
+    if (g_netState != NET_ON || g_projBusy) return;
+    d = project_snapshot(&n);
+    if (!d || n == 0) { fl_hint("Falha ao capturar snapshot para checkpoint"); return; }
+
+    // Save local copy inside Documentos/flcoop/Projetos/<Nome>/Checkpoints
+    flcoop_project_dir(pdir, MAX_PATH * 2);
+    GetLocalTime(&st);
+    g_localCpSeq++;
+    MultiByteToWideChar(CP_UTF8, 0, (label && label[0]) ? label : "Checkpoint", -1, wlbl, 64);
+    for (int i = 0; wlbl[i]; i++) if (wcschr(L"\\/:*?\"<>| ", wlbl[i]) || wlbl[i] < 32) wlbl[i] = L'_';
+    swprintf_s(cpPath, MAX_PATH * 2, L"%s\\Checkpoints\\v%02d_%02d%02d_%s.flp",
+               pdir, g_localCpSeq, st.wHour, st.wMinute, wlbl[0] ? wlbl : L"cp");
+    {
+        HANDLE hf = CreateFileW(cpPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) {
+            DWORD w = 0;
+            WriteFile(hf, d, (DWORD)n, &w, NULL);
+            CloseHandle(hf);
+        }
+    }
+
+    // Send checkpoint.save to room server
+    {
+        char esc[160];
+        json_esc((label && label[0]) ? label : "Checkpoint", esc, sizeof(esc));
+        size_t cap = (n + 2) / 3 * 4 + 256;
+        char *m = (char *)malloc(cap);
+        if (m) {
+            int len = sprintf_s(m, cap, "{\"t\":\"coop\",\"action\":\"checkpoint.save\",\"data\":{\"label\":\"%s\",\"flp\":\"", esc);
+            b64enc(d, (int)n, m + len);
+            strcat_s(m, cap, "\"}}");
+            ws_send(m);
+            free(m);
+            fl_hint("Checkpoint salvo e sincronizado com a sala!");
+        }
+    }
+    free(d);
+    g_lastAutosaveAt = GetTickCount();
+}
+
+static void flcoop_autosave_tick(void) {
+    DWORD now = GetTickCount();
+    if (!g_isLeader || g_netState != NET_ON || g_autosaveMin <= 0 || g_projBusy) return;
+    if (!g_lastAutosaveAt) { g_lastAutosaveAt = now; return; }
+    DWORD intervalMs = (DWORD)g_autosaveMin * 60000u;
+    if (now - g_lastAutosaveAt < intervalMs) return;
+    if (g_lastLocalEditAt && now - g_lastLocalEditAt < intervalMs + 60000u) {
+        flcoop_save_checkpoint_main("Autosave");
+    } else {
+        g_lastAutosaveAt = now;
+    }
+}
+
+typedef struct {
+    wchar_t projDir[MAX_PATH * 2];
+    wchar_t zipPath[MAX_PATH * 2];
+} ExportZipJob;
+
+static DWORD WINAPI export_zip_thread(LPVOID p) {
+    ExportZipJob *job = (ExportZipJob *)p;
+    wchar_t cmd[MAX_PATH * 6];
+    STARTUPINFOW si; PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    memset(&pi, 0, sizeof(pi));
+    swprintf_s(cmd, MAX_PATH * 6,
+               L"powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command \"Compress-Archive -Path '%s\\*_flcoop.flp','%s\\Samples','%s\\Historico' -DestinationPath '%s' -Force\"",
+               job->projDir, job->projDir, job->projDir, job->zipPath);
+    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 120000);
+        DWORD ec = 1;
+        GetExitCodeProcess(pi.hProcess, &ec);
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        if (ec == 0) {
+            char msg[256];
+            sprintf_s(msg, sizeof(msg), "Projeto exportado: %S", base_name(job->zipPath));
+            fl_hint(msg);
+            logmsg("EXPORT zip ready: %S", job->zipPath);
+        } else {
+            fl_hint("Falha ao compactar .zip do projeto");
+        }
+    } else {
+        fl_hint("Nao foi possivel iniciar PowerShell para gerar .zip");
+    }
+    free(job);
+    return 0;
+}
+
+static void flcoop_export_zip_main(void) {
+    size_t n = 0;
+    unsigned char *d = project_snapshot(&n);
+    wchar_t pdir[MAX_PATH * 2], pname[MAX_PATH], flpPath[MAX_PATH * 2], mdPath[MAX_PATH * 2];
+    SYSTEMTIME st;
+    if (!d || n == 0) { fl_hint("Falha ao capturar projeto para exportacao .zip"); return; }
+    flcoop_project_dir(pdir, MAX_PATH * 2);
+    flcoop_project_name(pname, MAX_PATH);
+    swprintf_s(flpPath, MAX_PATH * 2, L"%s\\%s_flcoop.flp", pdir, pname);
+    {
+        HANDLE hf = CreateFileW(flpPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) {
+            DWORD w = 0; WriteFile(hf, d, (DWORD)n, &w, NULL); CloseHandle(hf);
+        }
+    }
+    // Copy mapped local samples into <ProjDir>\Samples\ for self-contained backup
+    EnterCriticalSection(&g_sampleLock);
+    for (int i = 0; i < g_npmap; i++) {
+        if (g_pmap[i].to[0] && file_exists_w(g_pmap[i].to)) {
+            wchar_t dst[MAX_PATH * 2];
+            swprintf_s(dst, MAX_PATH * 2, L"%s\\Samples\\%s", pdir, base_name(g_pmap[i].to));
+            CopyFileW(g_pmap[i].to, dst, FALSE);
+        }
+    }
+    LeaveCriticalSection(&g_sampleLock);
+    free(d);
+
+    // Write session summary stub in Historico\ (and trigger full Markdown export if online)
+    GetLocalTime(&st);
+    swprintf_s(mdPath, MAX_PATH * 2, L"%s\\Historico\\Resumo_%04d%02d%02d_%02d%02d.md",
+               pdir, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    {
+        char hdr[512];
+        sprintf_s(hdr, sizeof(hdr), "# %S (flcoop)\n- Exportado em: %04d-%02d-%02d %02d:%02d\n- Pasta: %S\n",
+                  pname, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, pdir);
+        HANDLE hf = CreateFileW(mdPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) {
+            DWORD w = 0; WriteFile(hf, hdr, (DWORD)strlen(hdr), &w, NULL); CloseHandle(hf);
+        }
+    }
+
+    ExportZipJob *job = (ExportZipJob *)calloc(1, sizeof(ExportZipJob));
+    if (!job) return;
+    wcscpy_s(job->projDir, MAX_PATH * 2, pdir);
+    swprintf_s(job->zipPath, MAX_PATH * 2, L"%s\\%s_flcoop_%04d%02d%02d_%02d%02d.zip",
+               pdir, pname, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    fl_hint("Gerando pacote completo (.zip) em Documentos\\flcoop\\Projetos\\...");
+    HANDLE th = CreateThread(NULL, 0, export_zip_thread, job, 0, NULL);
+    if (th) CloseHandle(th);
+    else free(job);
 }
 
 typedef struct { wchar_t *p; char hex[65]; uint64_t size; wchar_t cache[MAX_PATH * 2]; int need; } REnt;
@@ -10670,6 +11032,12 @@ static void samples_resolve(const char *m) {
         if (!g_noLocal && find_by_hash(R[i].hex, found, SAMPLE_PATH_MAX)) { map_set(R[i].p, found); continue; }
         cache_path(R[i].hex, R[i].p, R[i].cache, MAX_PATH * 2);
         if (sample_hash(R[i].cache, hx, &sz) && strcmp(hx, R[i].hex) == 0) { map_set(R[i].p, R[i].cache); continue; }
+        {
+            wchar_t legDir[MAX_PATH], legPath[MAX_PATH * 2];
+            legacy_samples_dir(legDir, MAX_PATH);
+            cache_path_in(legDir, R[i].hex, R[i].p, legPath, MAX_PATH * 2);
+            if (sample_hash(legPath, hx, &sz) && strcmp(hx, R[i].hex) == 0) { map_set(R[i].p, legPath); continue; }
+        }
         R[i].need = 1;
         total += R[i].size;
         nneed++;

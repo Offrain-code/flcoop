@@ -19,6 +19,9 @@ extern "C" {
 #define FLIM_ACT_STICKY_NOTE   8
 #define FLIM_ACT_RESTART_TUNNEL 9
 #define FLIM_ACT_RESYNC_NOW    10
+#define FLIM_ACT_SAVE_CHECKPOINT 11
+#define FLIM_ACT_EXPORT_ZIP    12
+#define FLIM_ACT_CLEAN_CACHE   13
 
 typedef struct {
     int id;
@@ -80,6 +83,11 @@ typedef struct {
     // Phase 3: Visual intensity (0=Completo, 1=Sutil, 2=Modo Foco) & Follow mode
     int  *visualMode;
     const char *followPeerId;
+    // Phase 4: Self-contained projects, Checkpoints, Cache management & Sync Play
+    int  *autosaveMin;
+    int  *syncPlayEnabled;
+    unsigned long long cacheBytes;
+    int   cacheFiles;
     // Phase 1B: Drift Check, Sample Transfer Progress & Local Host Watchdog
     int syncState;          // 0=Sincronizado, 1=Ajustando, 2=Divergencia
     const char *syncDetail;
@@ -100,6 +108,12 @@ typedef struct {
     void (*on_set_visual_mode)(int mode);
     void (*on_jump_peer)(const char *peerId);
     void (*on_toggle_follow_peer)(const char *peerId);
+    void (*on_set_autosave)(int min);
+    void (*on_save_checkpoint)(const char *label);
+    void (*on_restore_checkpoint)(int id);
+    void (*on_export_zip)(void);
+    void (*on_clean_cache)(int olderThanDays);
+    void (*on_toggle_sync_play)(int enabled);
 } FlimImGuiCtx;
 
 int  flim_imgui_init(HWND hwnd, int w, int h);
