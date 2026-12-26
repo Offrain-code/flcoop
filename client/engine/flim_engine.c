@@ -853,7 +853,8 @@ typedef struct {
     DWORD lastAct;           // last local param activity (0 = idle)
     int burst;               // a preset-sized param burst happened in this activity
     DWORD identAt;           // identity changed locally at (send after settle)
-    DWORD addAt;             // channel appended locally at (send chan.add after settle)
+    DWORD addAt;             // channel appended/inserted locally at (send chan.add after settle)
+    int   addPend;           // 1 until chan.add is actually sent (holds clips + computes peer indices)
     DWORD suppressUntil;     // remote state being applied: ignore local param changes
     DWORD absorbUntil;       // identity changes until then come from our own apply
     DWORD baselineAt;        // take a silent baseline at this tick
@@ -875,7 +876,9 @@ static Unit g_fxU[MAX_MIX][MAX_FX_SLOTS];
 static void *g_chKnown[MAX_CH];
 static int   g_nChKnown = -1;
 static volatile LONG g_structGen = 0;     // bumped when channel indices shift
-static volatile DWORD g_lastInput = 0;    // last local mouse/keyboard input (main thread queue)
+static volatile DWORD g_lastInput = 0;     // last local mouse/keyboard input (main thread queue)
+static volatile DWORD g_lastPlugInput = 0; // last input outside Playlist / Piano roll (gates VST/FX sweep)
+static volatile DWORD g_lastPlInput = 0;   // last input inside Playlist (gates fast automation-clip check)
 static char  g_tmpDir[MAX_PATH];
 static char  g_fxDeletePreset[MAX_PATH];  // <FL>\Data\System\(delete) effect.fst: what FL's own Delete loads into a slot
 static volatile LONG g_tmpSeq = 0;
@@ -1034,16 +1037,21 @@ static char *unit_json_fields(int unit, int a, int b, const unsigned char *data,
     return j;
 }
 
-// key: the plugin lock the op is sent under (NULL = none); the server drops it if a peer holds it.
-static void send_unit(const char *kind, int unit, int a, int b, const unsigned char *data, size_t n, const char *key) {
+static void send_unit_at(const char *kind, int unit, int a, int b, int at, const unsigned char *data, size_t n, const char *key) {
     char *f = unit_json_fields(unit, a, b, data, n);
-    size_t cap = strlen(f) + 128;
+    size_t cap = strlen(f) + 160;
     char *m = (char *)malloc(cap);
     if (key) sprintf_s(m, cap, "{\"t\":\"op\",\"op\":{\"kind\":\"%s\",\"key\":\"%s\",%s}}", kind, key, f);
+    else if (at >= 0) sprintf_s(m, cap, "{\"t\":\"op\",\"op\":{\"kind\":\"%s\",\"at\":%d,%s}}", kind, at, f);
     else sprintf_s(m, cap, "{\"t\":\"op\",\"op\":{\"kind\":\"%s\",%s}}", kind, f);
     ws_send_samples(m, data, n);         // lists (and uploads) the samples the state uses
     free(f);
-    logmsg("PLUG sent %s unit=%s %d/%d (%zu bytes)", kind, unit == U_CH ? "ch" : "fx", a, b, n);
+    logmsg("PLUG sent %s unit=%s %d/%d at=%d (%zu bytes)", kind, unit == U_CH ? "ch" : "fx", a, b, at, n);
+}
+
+// key: the plugin lock the op is sent under (NULL = none); the server drops it if a peer holds it.
+static void send_unit(const char *kind, int unit, int a, int b, const unsigned char *data, size_t n, const char *key) {
+    send_unit_at(kind, unit, a, b, -1, data, n, key);
 }
 
 static void do_snap(const QItem *it) {
@@ -1051,13 +1059,21 @@ static void do_snap(const QItem *it) {
     size_t n = 0;
     if (!u) return;
     unsigned char *d = unit_save(it->unit, it->a, it->b, &n);
-    if (!d) return;
+    if (!d) {
+        if (it->mode == SNAP_ADD && u->addPend) {
+            logmsg("PLUG chan.add save failed for ch %d; clearing addPend", it->a);
+            u->addPend = 0;
+        }
+        return;
+    }
     uint64_t h = state_hash(d, n);
     DWORD now = GetTickCount();
-    // Provenance: a state goes out only if the local user did something since this
-    // unit's baseline. Some plugins (Serum) never save byte-identical state twice;
-    // without this gate that drift ping-pongs full reloads between the peers.
-    int userSince = g_lastInput && (LONG)(g_lastInput - u->baseAt) > 0;
+    // Provenance: a state goes out only if the local user acted in a relevant window since
+    // this unit's baseline. Clicking in the Playlist/Piano roll no longer triggers unrelated
+    // VST/FX plugin reloads (which spammed popups on analyzers/LFO plugins). Native FL
+    // non-plugin channels (Automation Clips, Samplers) get checked after Playlist edits.
+    int autoInPl = (it->unit == U_CH && !u->inst && g_lastPlInput && (LONG)(g_lastPlInput - u->baseAt) > 0);
+    int userSince = autoInPl || (g_lastPlugInput && (LONG)(g_lastPlugInput - u->baseAt) > 0);
     int send = 0;
     char key[32];
     switch (it->mode) {
@@ -1070,7 +1086,21 @@ static void do_snap(const QItem *it) {
         }
         break;
     case SNAP_FORCE:   send = 1; break;   // identity changed: always
-    case SNAP_ADD:     send_unit("chan.add", it->unit, it->a, it->b, d, n, NULL); break;
+    case SNAP_ADD: {
+        void **items; int nch = chan_list(&items), j, pend = 0, targetAt = 0;
+        if (!items || it->a < 0 || it->a >= nch) { u->addPend = 0; free(d); return; }
+        for (j = 0; j < nch; j++) {
+            if (g_chU[j].addPend) pend++;
+            else if (j < it->a) targetAt++;
+        }
+        int peerCh = nch - pend;
+        if (peerCh < 0) peerCh = 0;
+        if (targetAt > peerCh) targetAt = peerCh;
+        u->addPend = 0;
+        u->inst = plugin_inst(items[it->a]);
+        send_unit_at("chan.add", U_CH, peerCh, 0, targetAt == peerCh ? -1 : targetAt, d, n, NULL);
+        break;
+    }
     default: break;
     }
     if (send) {
@@ -1153,12 +1183,66 @@ static void known_from_list(void) {
     g_nChKnown = n;
 }
 
+static int index_of(void **list, int n, void *o);
+
 static void do_addch(const QItem *it) {
-    void **items; int n = chan_list(&items);
+    void **items; int n = chan_list(&items), i;
+    int target = it->b;   // -1 or >= n = append at end; 0..n-1 = insert at position (Make unique / Clone / Insert)
     if (n != it->a) { logmsg("chan.add: expected index %d but have %d channels; skipped", it->a, n); return; }
     void *obj = NULL;
     __try { obj = g_addChannel(-1, 0, 1); } __except (EXCEPTION_EXECUTE_HANDLER) { obj = NULL; }
     if (!obj) { logmsg("chan.add: AddChannel failed"); return; }
+    if (target >= 0 && target < n) {
+        void **filt = NULL;
+        int nf = 0, j, moved = 0, nm;
+        static unsigned char sel[MAX_CH];
+        nm = chan_list(&items);
+        if (items && nm == n + 1 && items[n] == obj) {
+            void *moveObj = NULL; int arg = -1;
+            __try {
+                moveObj = **(void ***)(g_flBase + (MOVEOBJ_VA - IMG_BASE));
+                arg = **(int **)(g_flBase + (MOVEARG_VA - IMG_BASE));
+                for (i = 0; i < nm; i++) sel[i] = *((unsigned char *)items[i] + CH_SELECTED);
+                nf = chan_list_filtered(&filt);
+                j = filt ? index_of(filt, nf, obj) : -1;
+                if (j >= 0) {
+                    int goal = 0;
+                    for (i = 0; i < target; i++) if (index_of(filt, nf, items[i]) >= 0) goal++;
+                    while (j > goal) {
+                        int k, j2;
+                        for (k = 0; k < nf; k++) *((unsigned char *)filt[k] + CH_SELECTED) = (unsigned char)(k == j);
+                        g_moveChans(moveObj, MOVE_UP, arg, MOVE_FLAGS);
+                        moved++;
+                        nf = chan_list_filtered(&filt);
+                        j2 = filt ? index_of(filt, nf, obj) : -1;
+                        if (j2 != j - 1) { logmsg("chan.add: move did not take (%d -> %d); stopping", j, j2); break; }
+                        j = j2;
+                    }
+                } else {
+                    logmsg("chan.add: new channel not in current filter group; kept at index %d", n);
+                }
+                nm = chan_list(&items);
+                for (i = 0; i < nm && i < n + 1; i++) *((unsigned char *)items[i] + CH_SELECTED) = sel[i];
+            } __except (EXCEPTION_EXECUTE_HANDLER) { logmsg("chan.add: move faulted after %d moves", moved); }
+        }
+        nm = chan_list(&items);
+        int actual = items ? index_of(items, nm, obj) : -1;
+        if (actual < 0 || actual > n) actual = n;
+        for (i = n; i > actual; i--) {
+            g_chU[i] = g_chU[i - 1];
+            g_chU[i].hash = 0; g_chU[i].identAt = 0; g_chU[i].lastAct = 0; g_chU[i].burst = 0;
+            g_chanPlugN[i] = 0;
+        }
+        memset(&g_chU[actual], 0, sizeof(Unit));
+        g_chU[actual].absorbUntil = GetTickCount() + SUPPRESS_MS + SETTLE_IDENT_MS;
+        known_from_list();
+        plug_agreed_reset(1, 0);
+        notes_rebaseline();
+        InterlockedIncrement(&g_structGen);
+        logmsg("CHAN inserted index %d (remote, requested %d, moved %d)", actual, target, moved);
+        enqueue_unit(T_LOAD, U_CH, actual, 0, 0, it->path);
+        return;
+    }
     known_from_list();
     memset(&g_chU[it->a], 0, sizeof(Unit));
     g_chU[it->a].absorbUntil = GetTickCount() + SUPPRESS_MS + SETTLE_IDENT_MS;
@@ -1322,56 +1406,129 @@ static void do_struct(void) {
         for (i = g_nChKnown; i < n; i++) {
             memset(&g_chU[i], 0, sizeof(Unit));
             g_chU[i].addAt = now;
+            g_chU[i].addPend = 1;
             logmsg("CHAN appended locally: index %d", i);
         }
         known_from_list();
     } else if (n != g_nChKnown || !prefixSame) {
-        // find deleted channels (known objects no longer in the list), highest index first
-        int k, j, deleted = 0;
+        // Collect surviving known channels and delete removed ones (highest index first).
+        static void *kept[MAX_CH];
+        static Unit  keptU[MAX_CH];
+        int k, j, nKept = 0, deleted = 0, nAdded = 0, anyPend = 0;
+        for (k = 0; k < g_nChKnown; k++) {
+            for (j = 0; j < n && items[j] != g_chKnown[k]; j++) {}
+            if (j < n) { kept[nKept] = g_chKnown[k]; keptU[nKept] = g_chU[k]; nKept++; }
+        }
         for (k = g_nChKnown - 1; k >= 0; k--) {
             for (j = 0; j < n && items[j] != g_chKnown[k]; j++) {}
             if (j == n) {
-                char m[96];
-                sprintf_s(m, sizeof(m), "{\"t\":\"op\",\"op\":{\"kind\":\"chan.del\",\"ch\":%d}}", k);
-                ws_send(m);
-                logmsg("CHAN deleted locally: index %d (sent)", k);
-                units_shift_after_delete(k, g_nChKnown - deleted);
+                if (g_chU[k].addPend) {
+                    logmsg("CHAN deleted locally before chan.add sent: index %d (local only)", k);
+                } else {
+                    int peerIdx = 0;
+                    for (j = 0; j < k; j++) if (!g_chU[j].addPend) peerIdx++;
+                    char m[96];
+                    sprintf_s(m, sizeof(m), "{\"t\":\"op\",\"op\":{\"kind\":\"chan.del\",\"ch\":%d}}", peerIdx);
+                    ws_send(m);
+                    logmsg("CHAN deleted locally: index %d (peer %d, sent)", k, peerIdx);
+                }
                 deleted++;
             }
         }
-        if (!deleted && n == g_nChKnown) {
-            // Reorder (move up/down, sort): send the permutation; the peer replays it
-            // with FL's own move, so channels keep their state and params as they travel.
-            int from[MAX_CH], moved = 0, ok = 1;
-            char m[64 + MAX_CH * 5];
-            int len = sprintf_s(m, sizeof(m), "{\"t\":\"op\",\"op\":{\"kind\":\"chan.order\",\"n\":%d,\"from\":[", n);
+        for (i = 0; i < n; i++) {
+            int oldIdx = index_of(kept, nKept, items[i]);
+            if (oldIdx < 0) nAdded++;
+            else if (keptU[oldIdx].addPend) anyPend = 1;
+        }
+        if (nAdded > 0) {
+            // One or more channels inserted (mid-list or appended), possibly alongside deletes.
+            // Keep each surviving channel's Unit/inst at its new index so we never cascade plug.state.
+            static Unit newU[MAX_CH];
             for (i = 0; i < n; i++) {
-                for (j = 0; j < n && g_chKnown[j] != items[i]; j++) {}
-                if (j == n) { ok = 0; break; }
-                from[i] = j;
-                if (j != i) moved++;
-                len += sprintf_s(m + len, sizeof(m) - len, "%s%d", i ? "," : "", j);
+                int oldIdx = index_of(kept, nKept, items[i]);
+                if (oldIdx >= 0) {
+                    newU[i] = keptU[oldIdx];
+                    if (deleted || oldIdx != i) {
+                        newU[i].hash = 0; newU[i].identAt = 0; newU[i].lastAct = 0; newU[i].burst = 0;
+                        g_chanPlugN[i] = 0;
+                    }
+                } else {
+                    memset(&newU[i], 0, sizeof(Unit));
+                    newU[i].addAt = now;
+                    newU[i].addPend = 1;
+                    logmsg("CHAN inserted locally: index %d (count %d -> %d)", i, g_nChKnown, n);
+                }
             }
-            if (ok) {
+            memcpy(g_chU, newU, sizeof(Unit) * (size_t)n);
+            for (i = n; i < MAX_CH; i++) memset(&g_chU[i], 0, sizeof(Unit));
+            if (deleted) plug_agreed_reset(1, 0);
+        } else if (n == nKept) {
+            // Pure reorder (or delete + reorder, with no newly added channels).
+            int from[MAX_CH], moved = 0;
+            for (i = 0; i < n; i++) {
+                int oldIdx = index_of(kept, nKept, items[i]);
+                from[i] = oldIdx;
+                if (oldIdx != i) moved++;
+            }
+            memcpy(g_chU, keptU, sizeof(Unit) * (size_t)n);
+            for (i = n; i < MAX_CH; i++) memset(&g_chU[i], 0, sizeof(Unit));
+            if (deleted) {
+                for (i = 0; i < n; i++) { g_chU[i].hash = 0; g_chanPlugN[i] = 0; }
+                plug_agreed_reset(1, 0);
+            }
+            if (moved && !anyPend) {
+                char m[64 + MAX_CH * 5];
+                int len = sprintf_s(m, sizeof(m), "{\"t\":\"op\",\"op\":{\"kind\":\"chan.order\",\"n\":%d,\"from\":[", n);
+                for (i = 0; i < n; i++) len += sprintf_s(m + len, sizeof(m) - len, "%s%d", i ? "," : "", from[i]);
                 strcat_s(m, sizeof(m), "]}}");
                 ws_send(m);
                 units_permute(from, n);
                 logmsg("CHAN list reordered locally: %d channels moved (sent chan.order)", moved);
-            } else logmsg("CHAN list reordered with unknown channels; not synced");
-            known_from_list();
-        } else if (!deleted) logmsg("CHAN list changed in an unsupported way (count %d -> %d)", g_nChKnown, n);
+            } else if (moved) {
+                units_permute(from, n);
+                logmsg("CHAN list reordered locally while chan.add pending (%d moved)", moved);
+            }
+        } else {
+            // Safety net: realign bookkeeping silently rather than cascading stale plug.state.
+            logmsg("CHAN list changed unexpectedly (count %d -> %d, kept %d); realigning silently", g_nChKnown, n, nKept);
+            for (i = 0; i < n; i++) {
+                g_chU[i].inst = plugin_inst(items[i]);
+                g_chU[i].hash = 0; g_chU[i].identAt = 0; g_chU[i].lastAct = 0; g_chU[i].burst = 0;
+                g_chanPlugN[i] = 0;
+            }
+            plug_agreed_reset(1, 0);
+        }
         known_from_list();
         notes_rebaseline();          // the peer replays the same structural change
         InterlockedIncrement(&g_structGen);
     }
-    // plugin identity (add/replace) per channel and mixer slot
-    for (i = 0; i < n; i++) {
-        void *inst = plugin_inst(items[i]);
-        Unit *u = &g_chU[i];
-        if (inst != u->inst) {
-            u->inst = inst;
-            if (now < u->absorbUntil || u->addAt) continue;
-            if (inst) { u->identAt = now; logmsg("PLUG identity changed: ch %d", i); }
+    // plugin identity (add/replace) per channel and mixer slot, with anti-cascade guard
+    {
+        int chChanged = 0;
+        for (i = 0; i < n; i++) {
+            void *inst = plugin_inst(items[i]);
+            Unit *u = &g_chU[i];
+            if (inst != u->inst && now >= u->absorbUntil && !u->addAt && !u->addPend && inst) chChanged++;
+        }
+        if (chChanged >= 4) {
+            logmsg("PLUG anti-cascade guard: %d channels changed inst at once; realigning silently", chChanged);
+            for (i = 0; i < n; i++) {
+                Unit *u = &g_chU[i];
+                u->inst = plugin_inst(items[i]);
+                u->hash = 0; u->identAt = 0; u->lastAct = 0; u->burst = 0;
+                g_chanPlugN[i] = 0;
+            }
+            plug_agreed_reset(1, 0);
+        } else {
+            for (i = 0; i < n; i++) {
+                void *inst = plugin_inst(items[i]);
+                Unit *u = &g_chU[i];
+                if (inst != u->inst) {
+                    u->inst = inst;
+                    if (now < u->absorbUntil || u->addAt || u->addPend) continue;
+                    if (inst) { u->identAt = now; logmsg("PLUG identity changed: ch %d", i); }
+                }
+            }
         }
     }
     int nm = mix_count(), gone = 0;
@@ -1857,6 +2014,8 @@ static void clips_apply(int arr, const unsigned char *recs, unsigned n) {
 
 static void clips_diff_log(const unsigned char *d, unsigned n);
 
+static int chan_add_pending(void);
+
 static void do_clipsnap(const QItem *it) {
     unsigned n;
     unsigned char *d = clips_copy(it->a, &n);
@@ -1867,6 +2026,12 @@ static void do_clipsnap(const QItem *it) {
     hv = n ? clips_fnv(h, n) : 0;
     free(h);
     if (it->a == g_clipArr && hv != g_clipHash) {
+        if (chan_add_pending()) {
+            // Keep clip pending until chan.add has been sent (prevents Invalid data on peer).
+            g_clipChangedAt = GetTickCount();
+            free(d);
+            return;
+        }
         // mode 1: FL finishing a remote apply (its length fixup is absorbed, real edits still go out)
         clips_diff_log(d, n);
         grp_local_change(0, it->a, d, n, it->mode == 1);
@@ -1887,10 +2052,14 @@ static void do_clips(const QItem *it) {
     logmsg("CLIPS applied arrangement %d (%d clips)", it->a, it->mode);
 }
 
-// A locally added channel whose chan.add has not been queued yet (poll thread).
+static int chan_list_changed(void);
+
+// A locally added channel whose chan.add has not been sent yet (poll or main thread).
 static int chan_add_pending(void) {
     int i;
-    for (i = 0; i < g_nChKnown && i < MAX_CH; i++) if (g_chU[i].addAt) return 1;
+    if (chan_list_changed()) return 1;
+    for (i = 0; i < g_nChKnown && i < MAX_CH; i++)
+        if (g_chU[i].addAt || g_chU[i].addPend) return 1;
     return 0;
 }
 
@@ -1996,6 +2165,9 @@ static void on_clips_set(const char *m) {
 #define PL_TRK_STRIDE 0x114        // arrangement object: playlist track t (1..500) at + t*0x114
 #define PL_TRK_NAME   0x24
 #define PL_TRK_COLOR  0x2c
+#define PL_TRK_ICON   0x30         // int32 track header icon index (0 = none, 0x5d = lock)
+#define PL_TRK_LOCKCONT 0x3d       // uint8 Lock to content (0/1); NOTE: +0x3c is track mute/solo LED, intentionally NOT synced
+#define PL_TRK_GROUPED 0x3e        // uint8 Group with above track (0/1)
 #define PL_TRK_MAX    500
 #define PLTRACK_VA (g_fl.PLTRACK)    // SetPlaylistTrack(arrangement, track, name, color)
 // playlist markers (per arrangement) and the project time signature
@@ -2176,6 +2348,9 @@ static uint64_t meta_hash(int type, int i) {
             char *r = pl_track(i);
             if (!r) return 0;
             h = fnv_add(h, r + PL_TRK_COLOR, 4);
+            h = fnv_add(h, r + PL_TRK_ICON, 4);
+            h = fnv_add(h, r + PL_TRK_LOCKCONT, 1);
+            h = fnv_add(h, r + PL_TRK_GROUPED, 1);
             h = fnv_ustr(h, *(wchar_t **)(r + PL_TRK_NAME));
             break; }
         }
@@ -2231,6 +2406,10 @@ static char *meta_json(int t, int i) {
             r = pl_track(i);
             if (!r) { free(m); return NULL; }
             color = *(uint32_t *)(r + PL_TRK_COLOR); name = *(wchar_t **)(r + PL_TRK_NAME);
+            o += sprintf_s(m + o, cap - o, ",\"ic\":%d,\"lk\":%d,\"gr\":%d",
+                *(int32_t *)(r + PL_TRK_ICON),
+                (int)*(uint8_t *)(r + PL_TRK_LOCKCONT),
+                (int)*(uint8_t *)(r + PL_TRK_GROUPED));
             break;
         case M_ROUTE: {
             int d, k = 0, nm = mix_count();
@@ -2312,9 +2491,11 @@ static void scan_meta(DWORD now) {
             }
             pend[np++] = t * META_MAX + i;
         }
-    if (np >= META_BULK) {
+    if (np >= META_BULK && fl_loading()) {
+        // Only suppress bulk meta changes while FL is actively loading an .flp.
+        // Inserting/deleting/moving Playlist tracks legitimately shifts >24 track headers.
         for (i = 0; i < np; i++) g_mHash[pend[i] / META_MAX][pend[i] % META_MAX] = g_mSeen[pend[i] / META_MAX][pend[i] % META_MAX];
-        logmsg("META bulk change in %d entities: not sent", np);
+        logmsg("META bulk change in %d entities during load: not sent", np);
         return;
     }
     for (i = 0; i < np; i++) enqueue_unit(T_METASNAP, pend[i] / META_MAX, pend[i] % META_MAX, 0, 0, NULL);
@@ -2491,11 +2672,27 @@ static void do_meta(const QItem *it) {
             break; }
         case M_PLT: {
             char *r = pl_track(i);
+            int icon = 0, lockCont = 0, grouped = 0, trk = i % 512, changed = 0;
             if (!r) break;
             if ((name && !ustr_eq(*(wchar_t **)(r + PL_TRK_NAME), name)) || (hasC && *(uint32_t *)(r + PL_TRK_COLOR) != color))
-                ((pltrack_t)(g_flBase + (PLTRACK_VA - IMG_BASE)))(arr_obj(i / 512), i % 512,
+                ((pltrack_t)(g_flBase + (PLTRACK_VA - IMG_BASE)))(arr_obj(i / 512), trk,
                     name ? meta_name_arg(name) : *(wchar_t **)(r + PL_TRK_NAME),
                     hasC ? color : *(uint32_t *)(r + PL_TRK_COLOR));
+            if (int_after(m, NULL, "\"ic\":", &icon) && *(int32_t *)(r + PL_TRK_ICON) != icon) {
+                *(int32_t *)(r + PL_TRK_ICON) = icon; changed = 1;
+            }
+            if (int_after(m, NULL, "\"lk\":", &lockCont)) {
+                uint8_t lv = lockCont ? 1 : 0;
+                if (*(uint8_t *)(r + PL_TRK_LOCKCONT) != lv) { *(uint8_t *)(r + PL_TRK_LOCKCONT) = lv; changed = 1; }
+            }
+            if (int_after(m, NULL, "\"gr\":", &grouped)) {
+                uint8_t gv = (grouped && trk > 1) ? 1 : 0;   // Track 1 can never be grouped above
+                if (*(uint8_t *)(r + PL_TRK_GROUPED) != gv) { *(uint8_t *)(r + PL_TRK_GROUPED) = gv; changed = 1; }
+            }
+            if (changed) {
+                playlist_refresh();
+                ((setmod_t)(g_flBase + (MODIFIED_VA - IMG_BASE)))(1);
+            }
             break; }
         case M_MARK: case M_PMARK:
             marks_apply(t, i, m);
@@ -4274,6 +4471,7 @@ static const int PATOP_SLOT[PATOP_N] = {
     0xf8,       // Insert(pattern): "Insert one"
     0x100,      // SplitByChannel(pats[])
 };
+#define PATOP_CLONE   0            // Clone(pats[])
 #define PATOP_INSERT  4            // the one slot that takes a single pattern number
 #define MSGBOX_VA     (g_fl.MSGBOX)        // FL's message box (text, flags, callback) -> button id (detoured)
 #define MSGBOX_CORE_VA (g_fl.MSGBOX_CORE)  //   25.2: what it calls: (text, flags, 3, callback)
@@ -4316,7 +4514,12 @@ static uint64_t patop_common(int k, void *self, uint64_t a, uint64_t b, uint64_t
     r = g_patOrig[k](self, a, b, c, d, e);
     InterlockedDecrement(&g_patDepth);
     if (!send) return r;
-    if (pat_sig() == sig) { logmsg("PATTERN op 0x%x: nothing changed (cancelled?), not sent", PATOP_SLOT[k]); return r; }
+    // Clone and Insert on an empty/unnamed pattern leave notes/name/color/length/markers
+    // unchanged, so pat_sig() == sig must NOT suppress sending them.
+    if (pat_sig() == sig && k != PATOP_INSERT && k != PATOP_CLONE) {
+        logmsg("PATTERN op 0x%x: nothing changed (cancelled?), not sent", PATOP_SLOT[k]);
+        return r;
+    }
     {
         char m[8192];
         int o = sprintf_s(m, sizeof(m), "{\"t\":\"op\",\"op\":{\"kind\":\"pat.op\",\"s\":%d,\"p\":[", PATOP_SLOT[k]);
@@ -6565,6 +6768,28 @@ static void grp_local_change(int isPat, int idx, const unsigned char *cur, unsig
     int nt = 0, nall = nc;
     memcpy(take, ch, sizeof(uint16_t) * (size_t)nc);
     if (!isPat && nc && (fixup || !user_in_playlist())) nc = clips_drop_derived(Ls, n, Gs, ng, ch, nc);
+    // Structural playlist shift (Insert one / Clone / Delete / Move track / Consolidate group):
+    // send one atomic clips.set instead of dozens of separate clips.part ops so a single peer lock
+    // cannot tear the arrangement in half.
+    if (!isPat && nc >= 6) {
+        size_t cap = 160 + ((size_t)n * CLIP_SIZE + 2) / 3 * 4;
+        char *m = (char *)malloc(cap);
+        if (m) {
+            int o = sprintf_s(m, cap, "{\"t\":\"op\",\"op\":{\"kind\":\"clips.set\",\"arr\":%d,\"data\":\"", idx);
+            b64enc(Ls ? Ls : (const unsigned char *)"", (int)(n * CLIP_SIZE), m + o);
+            strcat_s(m, cap, "\"}}");
+            ws_send(m);
+            free(m);
+            logmsg("CLIPS sent atomic clips.set arrangement %d (%u records, %d track groups changed)", idx, n, nc);
+        }
+        EnterCriticalSection(&g_ulockLock);
+        ustate_set(&g_clipLast, Ls, n, CLIP_SIZE);
+        g_clipLastArr = idx;
+        LeaveCriticalSection(&g_ulockLock);
+        g_clipHash = grp_hash(Ls, n, 0);
+        free(Ls); free(Gs);
+        return;
+    }
     for (k = 0; k < nall; k++) if (!grp_in(take[k], ch, nc)) take[nt++] = take[k];   // derived: as they are
     for (k = 0; k < nc; k++) {
         char key[40];
@@ -6834,7 +7059,8 @@ static void notes_merge_send_all(void) {
 }
 
 static void run_task(const QItem *it) {
-    int remoteHeavy = it->type == T_LOAD || it->type == T_ADDCH || it->type == T_DELCH || it->type == T_FXCLEAR;
+    int remoteHeavy = it->type == T_LOAD || it->type == T_ADDCH || it->type == T_DELCH ||
+                      it->type == T_FXCLEAR || it->type == T_PATOP;
     if (remoteHeavy) wguard_begin();
     run_task_inner(it);
     if (remoteHeavy) wguard_pass();
@@ -6919,20 +7145,42 @@ static void drain_queue_mainthread(void) {
     InterlockedExchange(&g_inHook, 0);
 }
 
+static int is_playlist_or_pr_hwnd(HWND h) {
+    wchar_t t[64];
+    while (h && h != g_mainForm && !is_fl_form(h)) h = GetParent(h);
+    if (!h || h == g_mainForm) return 0;
+    t[0] = 0;
+    InternalGetWindowText(h, t, 64);
+    return wcsstr(t, L"Playlist") != NULL || wcsstr(t, L"Piano roll") != NULL;
+}
+
 static LRESULT CALLBACK getMsgHook(int code, WPARAM wp, LPARAM lp) {
     if (code >= 0 && lp) {
         const MSG *msg = (const MSG *)lp;
         switch (msg->message) {
-        case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_KEYDOWN:
+        case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_KEYDOWN: {
+            DWORD t = GetTickCount();
             g_focusHwnd = msg->hwnd;
-            g_lastInput = GetTickCount();
+            g_lastInput = t;
+            if (is_playlist_or_pr_hwnd(msg->hwnd)) g_lastPlInput = t;
+            else g_lastPlugInput = t;
             break;
+        }
         case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MOUSEWHEEL: case WM_KEYUP:
-        case WM_SYSKEYDOWN: case WM_LBUTTONDBLCLK:
-            g_lastInput = GetTickCount();
+        case WM_SYSKEYDOWN: case WM_LBUTTONDBLCLK: {
+            DWORD t = GetTickCount();
+            g_lastInput = t;
+            if (is_playlist_or_pr_hwnd(msg->hwnd)) g_lastPlInput = t;
+            else g_lastPlugInput = t;
             break;
+        }
         case WM_MOUSEMOVE:
-            if (msg->wParam & (MK_LBUTTON | MK_RBUTTON)) g_lastInput = GetTickCount();   // drags
+            if (msg->wParam & (MK_LBUTTON | MK_RBUTTON)) {
+                DWORD t = GetTickCount();
+                g_lastInput = t;
+                if (is_playlist_or_pr_hwnd(msg->hwnd)) g_lastPlInput = t;
+                else g_lastPlugInput = t;
+            }
             break;
         case WM_FL_OPENPROJ:
             if (msg->hwnd == g_mainForm) proj_begin("FL is opening a project");
@@ -7071,10 +7319,10 @@ static void schedule_units(DWORD now) {
         if (u->addAt && now - u->addAt > SETTLE_IDENT_MS) {
             u->addAt = 0; u->identAt = 0; u->lastAct = 0;
             enqueue_unit(T_SNAP, unit, a, b, SNAP_ADD, NULL);
-        } else if (u->identAt && now - u->identAt > SETTLE_IDENT_MS) {
+        } else if (!u->addPend && u->identAt && now - u->identAt > SETTLE_IDENT_MS) {
             u->identAt = 0; u->lastAct = 0;
             enqueue_unit(T_SNAP, unit, a, b, SNAP_FORCE, NULL);
-        } else if (!u->identAt && u->lastAct && now - u->lastAct > SETTLE_ACT_MS) {
+        } else if (!u->addPend && !u->identAt && u->lastAct && now - u->lastAct > SETTLE_ACT_MS) {
             // a preset-sized burst may carry state params don't cover; plain knob
             // tweaks only move the baseline (a full reload on the peer would glitch audio)
             enqueue_unit(T_SNAP, unit, a, b, u->burst ? SNAP_IF_DIFF : SNAP_BASELINE, NULL);
@@ -7085,7 +7333,8 @@ static void schedule_units(DWORD now) {
         }
     }
     // Round-robin sweep: catches state changes that touch no params (e.g. Serum wavetables).
-    if (now - lastSweep >= SWEEP_MS && g_lastInput && now - g_lastInput < INPUT_RECENT_MS) {
+    // Only sweeps VST/FX slots when the user interacted outside Playlist / Piano roll.
+    if (now - lastSweep >= SWEEP_MS && g_lastPlugInput && now - g_lastPlugInput < INPUT_RECENT_MS) {
         int total = nch + nm * MAX_FX_SLOTS, tries;
         lastSweep = now;
         for (tries = 0; tries < total; tries++) {
@@ -7094,9 +7343,26 @@ static void schedule_units(DWORD now) {
             int a = k < nch ? k : (k - nch) / MAX_FX_SLOTS, b = k < nch ? 0 : (k - nch) % MAX_FX_SLOTS;
             Unit *u = unit_ptr(unit, a, b);
             if (!u || (unit == U_FX && !u->inst)) continue;
-            if (u->lastAct || u->identAt || u->addAt || u->baselineAt || now < u->suppressUntil) continue;
+            if (u->lastAct || u->identAt || u->addAt || u->addPend || u->baselineAt || now < u->suppressUntil) continue;
             enqueue_unit(T_SNAP, unit, a, b, u->hash ? SNAP_IF_DIFF : SNAP_BASELINE, NULL);
             break;
+        }
+    }
+    // Fast automation-clip / native-channel sweep while editing in the Playlist (no VSTs / FX).
+    {
+        static DWORD lastPlSweep = 0;
+        static int plSweepPos = 0;
+        if (nch > 0 && now - lastPlSweep >= 180 && g_lastPlInput && now - g_lastPlInput < 3000) {
+            int tries;
+            lastPlSweep = now;
+            for (tries = 0; tries < nch; tries++) {
+                int a = (plSweepPos++) % nch;
+                Unit *u = unit_ptr(U_CH, a, 0);
+                if (!u || u->inst) continue; // skip VST plugin channels to avoid stalls/popups
+                if (u->lastAct || u->identAt || u->addAt || u->addPend || u->baselineAt || now < u->suppressUntil) continue;
+                enqueue_unit(T_SNAP, U_CH, a, 0, u->hash ? SNAP_IF_DIFF : SNAP_BASELINE, NULL);
+                break;
+            }
         }
     }
     (void)t; (void)s;
@@ -7188,9 +7454,15 @@ static DWORD WINAPI pollThread(LPVOID p) {
                 if (j == ns) seen[ns++] = c;
             }
             if (ns >= BULK_MIN_CONTAINERS) {
-                // Project load/new/revert: never broadcast as edits (see project sync).
-                logmsg("BULK local change (%d values, >=%d containers)", nc, ns);
-                proj_begin("bulk param change");
+                if (fl_loading()) {
+                    // Project load/new/revert: never broadcast as edits (see project sync).
+                    logmsg("BULK local change (%d values, >=%d containers) during load", nc, ns);
+                    proj_begin("bulk param change");
+                } else {
+                    // Play/seek with multiple automation clips can move >=24 params across >=4
+                    // containers in one tick; do NOT pause sync or drop queued remote ops.
+                    logmsg("BULK local change (%d values, >=%d containers) outside load: absorbed", nc, ns);
+                }
                 Sleep(POLL_MS);
                 continue;
             }
@@ -7391,7 +7663,7 @@ static void apply_plug_full(const char *m) {
     while (p && (p = parse_unit(p, &unit, &a, &b, &path)) != NULL) {
         if (!path) continue;
         if (unit == U_FX && a >= 0 && a < MAX_MIX && b >= 0 && b < MAX_FX_SLOTS) keep[a * MAX_FX_SLOTS + b] = 1;
-        if (unit == U_CH && a >= local) { enqueue_unit(T_ADDCH, U_CH, a, 0, 0, path); local++; }
+        if (unit == U_CH && a >= local) { enqueue_unit(T_ADDCH, U_CH, a, -1, 0, path); local++; }
         else enqueue_unit(T_LOAD, unit, a, b, 1, path);
         items++;
     }
@@ -7503,7 +7775,11 @@ static void handle_msg_inner(const char *m) {
     } else if (strstr(m, "\"t\":\"op\"") && strstr(m, "\"kind\":\"plug.state\"")) {
         if (parse_unit(m, &unit, &a, &b, &path) && path) enqueue_unit(T_LOAD, unit, a, b, 0, path);
     } else if (strstr(m, "\"t\":\"op\"") && strstr(m, "\"kind\":\"chan.add\"")) {
-        if (parse_unit(m, &unit, &a, &b, &path) && path) enqueue_unit(T_ADDCH, U_CH, a, 0, 0, path);
+        if (parse_unit(m, &unit, &a, &b, &path) && path) {
+            int at = -1;
+            int_after(m, NULL, "\"at\":", &at);
+            enqueue_unit(T_ADDCH, U_CH, a, at, 0, path);
+        }
     } else if (strstr(m, "\"t\":\"op\"") && strstr(m, "\"kind\":\"chan.del\"")) {
         if (int_after(m, NULL, "\"ch\":", &a)) enqueue_unit(T_DELCH, U_CH, a, 0, 0, NULL);
     } else if (strstr(m, "\"t\":\"op\"") && (strstr(m, "\"kind\":\"notes.merge\"") || strstr(m, "\"kind\":\"notes.mergefull\"") ||
