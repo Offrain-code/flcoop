@@ -3515,8 +3515,8 @@ static void bar_layout(void) {
 
     int hasPop = g_imguiReady ? flim_imgui_has_popup() : 0;
     int needLarge = g_hudExpanded || hasPop;
-    w = needLarge ? 600 : 440;
-    h = needLarge ? 520 : 38;
+    w = g_hudExpanded ? 600 : (hasPop ? 484 : 440);
+    h = g_hudExpanded ? 540 : (hasPop ? 468 : 38);
     if (w > flW - 32) w = flW - 32;
     if (h > flH - 40) h = flH - 40;
     if (w < 260) w = 260;
