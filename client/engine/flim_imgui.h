@@ -32,6 +32,27 @@ typedef struct {
     char time[12];
 } FlimNoteDraw;
 
+#define FLIM_ZONE_PL_RANGE 0
+#define FLIM_ZONE_PL_RECT  1
+#define FLIM_ZONE_PAT      2
+
+typedef struct {
+    int id;
+    int scope;       // FLIM_ZONE_PL_RANGE / PL_RECT / PAT
+    int arr;
+    int pat;
+    int barStart;    // ticks
+    int barEnd;      // ticks
+    int trackStart;  // 1-based inclusive (PL_RECT)
+    int trackEnd;    // 1-based inclusive (PL_RECT)
+    int idle;
+    int canRelease;  // 1 if local user (owner or host) can release this zone
+    int isMine;      // 1 if owned by local user
+    COLORREF color;
+    char ownerName[32];
+    char ownerId[48];
+} FlimZoneDraw;
+
 typedef struct {
     int netState;           // 0=off, 1=connecting, 2=on
     int isLeader;
@@ -71,6 +92,7 @@ typedef struct {
     void (*on_apply_profile)(const char *newNameUtf8, COLORREF newRgb);
     void (*on_save_hotkeys)(char hud, char chat, char claim, char note);
     void (*on_toggle_grid_notes)(int show);
+    void (*on_jump_zone)(int scope, int arr, int pat, int barStart, int trackStart);
 } FlimImGuiCtx;
 
 int  flim_imgui_init(HWND hwnd, int w, int h);
@@ -83,6 +105,7 @@ void flim_imgui_on_coop_state(const char *json);
 void flim_imgui_on_coop_export(const char *json);
 void flim_imgui_reset_state(void);
 int  flim_imgui_get_notes(FlimNoteDraw *out, int maxOut, const char *myId, int isLeader);
+int  flim_imgui_get_zones(FlimZoneDraw *out, int maxOut, const char *myId, int isLeader);
 
 #ifdef __cplusplus
 }

@@ -100,6 +100,21 @@ struct OvClaim {
     std::vector<OvClaimQueueEntry> queue;
 };
 
+struct OvZone {
+    int id = 0;
+    std::string ownerId;
+    std::string ownerName;
+    std::string ownerColor;
+    std::string scope; // "pl_range" | "pl_rect" | "pat"
+    int arr = 0;
+    int pat = 0;
+    int barStart = 0;
+    int barEnd = 0;
+    int trackStart = 1;
+    int trackEnd = 1;
+    bool idle = false;
+};
+
 struct OvMissingVst {
     std::string userId;
     std::string by;
@@ -131,6 +146,7 @@ struct OvState {
     std::vector<OvChatMsg>     chat;
     std::vector<OvHistoryItem> history;
     std::vector<OvClaim>       claims;
+    std::vector<OvZone>        zones;
     std::vector<OvMissingVst>  missingVsts;
     std::vector<OvStickyNote>  notes;
     std::vector<OvInvite>      invites;
@@ -740,6 +756,32 @@ extern "C" int flim_imgui_get_notes(FlimNoteDraw *out, int maxOut, const char *m
     return n;
 }
 
+extern "C" int flim_imgui_get_zones(FlimZoneDraw *out, int maxOut, const char *myId, int isLeader) {
+    if (!out || maxOut <= 0) return 0;
+    std::lock_guard<std::mutex> lk(g_ovMtx);
+    int n = 0;
+    for (const auto &zn : g_ov.zones) {
+        if (n >= maxOut) break;
+        FlimZoneDraw &d = out[n++];
+        d.id = zn.id;
+        d.scope = (zn.scope == "pat") ? FLIM_ZONE_PAT
+                : (zn.scope == "pl_rect" ? FLIM_ZONE_PL_RECT : FLIM_ZONE_PL_RANGE);
+        d.arr = zn.arr;
+        d.pat = zn.pat;
+        d.barStart = zn.barStart;
+        d.barEnd = zn.barEnd;
+        d.trackStart = zn.trackStart;
+        d.trackEnd = zn.trackEnd;
+        d.idle = zn.idle ? 1 : 0;
+        d.isMine = (myId && myId[0] && zn.ownerId == myId) ? 1 : 0;
+        d.canRelease = (isLeader || d.isMine) ? 1 : 0;
+        d.color = parse_hex_colorref(zn.ownerColor, RGB(0x45, 0xC8, 0xF5));
+        strncpy_s(d.ownerName, sizeof(d.ownerName), zn.ownerName.c_str(), _TRUNCATE);
+        strncpy_s(d.ownerId, sizeof(d.ownerId), zn.ownerId.c_str(), _TRUNCATE);
+    }
+    return n;
+}
+
 // ---------------- Parse server coop_state JSON ----------------
 extern "C" void flim_imgui_on_coop_state(const char *json) {
     if (!json) return;
@@ -896,6 +938,37 @@ extern "C" void flim_imgui_on_coop_state(const char *json) {
                         skip_ws(p); if (*p == ',') p++;
                     }
                     if (!cl.key.empty()) next.claims.push_back(std::move(cl));
+                } else skip_jval(p);
+                skip_ws(p); if (*p == ',') p++;
+            }
+        } else if (key == "zones" && *p == '[') {
+            p++;
+            while (*p) {
+                skip_ws(p); if (*p == ']') { p++; break; }
+                if (*p == '{') {
+                    p++;
+                    OvZone zn;
+                    while (*p) {
+                        skip_ws(p); if (*p == '}') { p++; break; }
+                        std::string k; if (!parse_jstr(p, k)) break;
+                        skip_ws(p); if (*p == ':') p++;
+                        skip_ws(p);
+                        if (k == "id") parse_jint(p, zn.id);
+                        else if (k == "ownerId") parse_jstr(p, zn.ownerId);
+                        else if (k == "ownerName") parse_jstr(p, zn.ownerName);
+                        else if (k == "ownerColor") parse_jstr(p, zn.ownerColor);
+                        else if (k == "scope") parse_jstr(p, zn.scope);
+                        else if (k == "arr") parse_jint(p, zn.arr);
+                        else if (k == "pat") parse_jint(p, zn.pat);
+                        else if (k == "barStart") parse_jint(p, zn.barStart);
+                        else if (k == "barEnd") parse_jint(p, zn.barEnd);
+                        else if (k == "trackStart") parse_jint(p, zn.trackStart);
+                        else if (k == "trackEnd") parse_jint(p, zn.trackEnd);
+                        else if (k == "idle") parse_jbool(p, zn.idle);
+                        else skip_jval(p);
+                        skip_ws(p); if (*p == ',') p++;
+                    }
+                    if (zn.id > 0 && !zn.scope.empty()) next.zones.push_back(std::move(zn));
                 } else skip_jval(p);
                 skip_ws(p); if (*p == ',') p++;
             }
@@ -1179,12 +1252,15 @@ static void render_header(const FlimImGuiCtx *ctx, const std::vector<PeerRow> &p
     char stBuf[160];
     if (ctx->netState == 2) {
         int pc = (int)peers.size();
+        int zc = (int)g_ovCache.zones.size();
+        char zBuf[32] = "";
+        if (zc > 0) snprintf(zBuf, sizeof(zBuf), " · %d %s", zc, zc == 1 ? "zona" : "zonas");
         if (ctx->pingMs >= 0)
-            snprintf(stBuf, sizeof(stBuf), "Online · %s · %d part. · %ldms",
-                     ctx->isLeader ? "Host" : "Membro", pc > 0 ? pc : 1, ctx->pingMs);
+            snprintf(stBuf, sizeof(stBuf), "Online · %s · %d part. · %ldms%s",
+                     ctx->isLeader ? "Host" : "Membro", pc > 0 ? pc : 1, ctx->pingMs, zBuf);
         else
-            snprintf(stBuf, sizeof(stBuf), "Online · %s · %d part.",
-                     ctx->isLeader ? "Host" : "Membro", pc > 0 ? pc : 1);
+            snprintf(stBuf, sizeof(stBuf), "Online · %s · %d part.%s",
+                     ctx->isLeader ? "Host" : "Membro", pc > 0 ? pc : 1, zBuf);
     } else if (ctx->netState == 1) {
         snprintf(stBuf, sizeof(stBuf), "%s",
                  status_is_reconnecting(ctx->statusUtf8) ? "Reconectando..." : "Conectando...");
@@ -1267,8 +1343,33 @@ static void render_banners(const FlimImGuiCtx *ctx, const OvState &st) {
         ImGui::PopStyleColor();
     }
 
-    // U7 Claim conflict banner if another peer currently owns our active pattern
+    // Phase 2: Zone lock banner if another peer currently owns our active pattern
+    bool showedZoneBanner = false;
     if (ctx->netState == 2 && ctx->curPat >= 1) {
+        for (const auto &zn : st.zones) {
+            if (zn.scope == "pat" && zn.pat == ctx->curPat && ctx->myId && zn.ownerId != ctx->myId) {
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.15f, 0.16f, 0.19f, 1.0f));
+                ImGui::BeginChild("##p2_zone", ImVec2(0, 30), ImGuiChildFlags_Border, ImGuiWindowFlags_NoScrollbar);
+                ImVec4 ocol = parse_hex_color(zn.ownerColor, ImVec4(0.95f, 0.85f, 0.45f, 1.0f));
+                ImGui::Text("[ZONA] Pattern %d travada por ", zn.pat);
+                ImGui::SameLine(0, 0);
+                ImGui::TextColored(ocol, "%s", zn.ownerName.c_str());
+                if (zn.idle) { ImGui::SameLine(); ImGui::TextDisabled("(ociosa)"); }
+                ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 96);
+                if (ImGui::SmallButton("Pedir acesso")) {
+                    send_coop(ctx, "{\"t\":\"coop\",\"action\":\"zone.request_access\",\"data\":{\"id\":" +
+                              std::to_string(zn.id) + "}}");
+                }
+                ImGui::EndChild();
+                ImGui::PopStyleColor();
+                showedZoneBanner = true;
+                break;
+            }
+        }
+    }
+
+    // U7 Claim conflict banner if another peer currently owns our active pattern
+    if (!showedZoneBanner && ctx->netState == 2 && ctx->curPat >= 1) {
         std::string curKey = "pat:" + std::to_string(ctx->curPat);
         for (const auto &cl : st.claims) {
             if (cl.key == curKey && ctx->myId && cl.ownerId != ctx->myId) {
@@ -1548,6 +1649,83 @@ static void render_tab_status(const FlimImGuiCtx *ctx, const OvState &st, const 
                 ImGui::PopID();
             }
         }
+    }
+
+    // Section: ZONAS TRAVADAS (Phase 2)
+    if (ctx->netState == 2) {
+        ImGui::Spacing();
+        draw_section_header("ZONAS TRAVADAS");
+        ImGui::BeginChild("##card_zones", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border);
+        if (st.zones.empty()) {
+            ImGui::TextDisabled("Nenhuma zona travada. Ctrl+Alt+arraste na Playlist ou Ctrl+Alt+K no Piano Roll.");
+        } else {
+            bool hasMine = false;
+            for (const auto &zn : st.zones) if (ctx->myId && zn.ownerId == ctx->myId) { hasMine = true; break; }
+            for (size_t zi = 0; zi < st.zones.size(); zi++) {
+                const auto &zn = st.zones[zi];
+                bool isMine = (ctx->myId && zn.ownerId == ctx->myId);
+                bool canRel = isMine || (ctx->isLeader != 0);
+                ImVec4 ocol = parse_hex_color(zn.ownerColor, ImVec4(0.42f, 0.78f, 0.96f, 1.0f));
+                char loc[72];
+                if (zn.scope == "pat") {
+                    snprintf(loc, sizeof(loc), "Pattern %d", zn.pat);
+                } else {
+                    int b0 = zn.barStart / 384 + 1;
+                    int b1 = (zn.barEnd + 383) / 384;
+                    if (b1 < b0) b1 = b0;
+                    if (zn.scope == "pl_rect") {
+                        if (zn.trackStart == zn.trackEnd)
+                            snprintf(loc, sizeof(loc), "Track %d · c.%d-%d", zn.trackStart, b0, b1);
+                        else
+                            snprintf(loc, sizeof(loc), "Tracks %d-%d · c.%d-%d", zn.trackStart, zn.trackEnd, b0, b1);
+                    } else {
+                        snprintf(loc, sizeof(loc), "Playlist · c.%d-%d", b0, b1);
+                    }
+                }
+                ImGui::PushID(zn.id + 7000);
+                ImVec2 dp = ImGui::GetCursorScreenPos();
+                ImGui::GetWindowDrawList()->AddCircleFilled(
+                    ImVec2(dp.x + 5.0f, dp.y + 9.0f), 4.0f, ImGui::ColorConvertFloat4ToU32(ocol), 12);
+                ImGui::Dummy(ImVec2(12.0f, 16.0f));
+                ImGui::SameLine(0, 4);
+                ImGui::TextColored(ocol, "%s", zn.ownerName.c_str());
+                ImGui::SameLine();
+                ImGui::Text("%s", loc);
+                ImGui::SameLine();
+                if (zn.idle) ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.38f, 1.0f), "· Ociosa");
+                else ImGui::TextColored(ImVec4(0.45f, 0.86f, 0.58f, 1.0f), "· Ativa");
+
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Ir ate la") && ctx->on_jump_zone) {
+                    int sc = zn.scope == "pat" ? FLIM_ZONE_PAT : (zn.scope == "pl_rect" ? FLIM_ZONE_PL_RECT : FLIM_ZONE_PL_RANGE);
+                    ctx->on_jump_zone(sc, zn.arr, zn.pat, zn.barStart, zn.trackStart);
+                }
+                if (canRel) {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Soltar")) {
+                        send_coop(ctx, "{\"t\":\"coop\",\"action\":\"zone.release\",\"data\":{\"id\":" +
+                                  std::to_string(zn.id) + "}}");
+                    }
+                }
+                if (!isMine) {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Pedir acesso")) {
+                        send_coop(ctx, "{\"t\":\"coop\",\"action\":\"zone.request_access\",\"data\":{\"id\":" +
+                                  std::to_string(zn.id) + "}}");
+                    }
+                }
+                ImGui::PopID();
+            }
+            if (hasMine || ctx->isLeader) {
+                ImGui::Spacing();
+                if (ImGui::SmallButton(ctx->isLeader && !hasMine ? "Soltar todas da sala" : "Soltar todas")) {
+                    send_coop(ctx, ctx->isLeader && !hasMine
+                        ? "{\"t\":\"coop\",\"action\":\"zone.release_all\",\"data\":{\"all\":true}}"
+                        : "{\"t\":\"coop\",\"action\":\"zone.release_all\",\"data\":{}}");
+                }
+            }
+        }
+        ImGui::EndChild();
     }
 
     // Section: CLAIMS ATIVOS
@@ -2204,7 +2382,7 @@ static void render_tab_config(const FlimImGuiCtx *ctx, ULONGLONG now64) {
 
     drawShortcutRow(0,  bHud,              "Expandir / recolher HUD", true);
     drawShortcutRow(1,  bChat,             "Cursor Chat",             true);
-    drawShortcutRow(2,  bClaim,            "Claim (pattern/bloco)",   true);
+    drawShortcutRow(2,  bClaim,            "Travar Pattern (Zona)",   true);
     drawShortcutRow(3,  bNote,             "Sticky Note na grade",    true);
     drawShortcutRow(-1, "Ctrl+Alt+Clique", "Ping visual na grade",    false);
 

@@ -104,6 +104,25 @@ export interface CoopClaim {
   queue: CoopClaimQueueEntry[];
 }
 
+export type CoopZoneScope = "pl_range" | "pl_rect" | "pat";
+
+export interface CoopZone {
+  id: number;
+  ownerId: string;
+  ownerName: string;
+  ownerColor: string;
+  scope: CoopZoneScope;
+  arr: number;
+  pat: number;
+  barStart: number;
+  barEnd: number;
+  trackStart?: number;
+  trackEnd?: number;
+  createdAt: number;
+  lastActiveAt: number;
+  idle: boolean;
+}
+
 export interface CoopMissingVstReport {
   userId: string;
   by: string;
@@ -142,16 +161,16 @@ export type ServerMsg =
   | { t: "project_swap"; flp?: string; epoch: number; flpHash?: string; flpSize?: number; compressed?: boolean } // members: show resync notice, reload
   | { t: "presence"; peers: PeerInfo[] }
   | { t: "role_change"; role: Role; resume?: string; by?: string } // S10 host handover
-  | { t: "coop_state"; polls: CoopPollView[]; chat: CoopChatMessage[]; history: CoopHistoryItem[]; claims: CoopClaim[]; missingVsts: CoopMissingVstReport[]; notes: CoopStickyNote[]; invites: CoopInviteView[]; catchup: string; totalOps: number; startedAt: number }
+  | { t: "coop_state"; polls: CoopPollView[]; chat: CoopChatMessage[]; history: CoopHistoryItem[]; claims: CoopClaim[]; zones: CoopZone[]; missingVsts: CoopMissingVstReport[]; notes: CoopStickyNote[]; invites: CoopInviteView[]; catchup: string; totalOps: number; startedAt: number }
   | { t: "coop_delta"; op: "chat.add" | "history.add" | "poll.update" | "zone.update" | "note.add" | "note.del" | "claims.update" | "vsts.update" | "invites.update"; data: unknown; totalOps?: number }
-  | { t: "coop_fx"; kind: "ping" | "cursor_chat"; fromId: string; by: string; color: string; w?: "pr" | "pl"; p?: number; x?: number; y?: number; text?: string }
+  | { t: "coop_fx"; kind: "ping" | "cursor_chat" | "zone_request"; fromId: string; by: string; color: string; w?: "pr" | "pl"; p?: number; x?: number; y?: number; text?: string; zoneId?: number }
   | { t: "coop_export"; format: "md"; filename: string; content: string }
   | { t: "pong"; ts: number }
   | { t: "leader_left" } // session is ending
   // codes: bad_json, bad_password, bad_owner, owner_required, no_session, full, in_use, id_in_use, session_full,
   // bad_request, too_many_attempts, too_many_connections, data_limit, cooldown (+retry_in ms), idle / time_up
-  // (session closed; time_up + cooldown ms), not_joined, not_leader, locked, unknown
-  | { t: "error"; code: string; msg: string; retry_in?: number; cooldown?: number };
+  // (session closed; time_up + cooldown ms), not_joined, not_leader, locked, zone_locked, zone_conflict, zone_limit, unknown
+  | { t: "error"; code: string; msg: string; retry_in?: number; cooldown?: number; zoneId?: number; ownerName?: string };
 
 export const LOCK_TTL_MS = 30_000; // safety auto-release if a client never releases
 export const PING_INTERVAL_MS = 15_000;

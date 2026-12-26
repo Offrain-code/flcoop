@@ -3046,6 +3046,8 @@ static void fx_update(void);
 static void fx_reset(void);
 static void fx_cleanup_windows(void);
 static void fx_trigger_ping(void);
+static void fx_poll_ctrl_alt_mouse(int dPing, int prevPing);
+static void fx_zone_jump(int scope, int arr, int pat, int barStart, int trackStart);
 static void fx_open_cursor_chat(void);
 static void fx_toggle_claim(void);
 static void fx_open_sticky_note(void);
@@ -3086,6 +3088,10 @@ static void cb_imgui_apply_profile(const char *newNameUtf8, COLORREF newRgb) {
                   escName, g_myColorHex);
         ws_send(msg);
     }
+}
+
+static void cb_imgui_jump_zone(int scope, int arr, int pat, int barStart, int trackStart) {
+    fx_zone_jump(scope, arr, pat, barStart, trackStart);
 }
 
 static void bar_render_imgui(HWND h) {
@@ -3142,6 +3148,7 @@ static void bar_render_imgui(HWND h) {
     ctx.on_apply_profile = cb_imgui_apply_profile;
     ctx.on_save_hotkeys = cb_imgui_save_hotkeys;
     ctx.on_toggle_grid_notes = cb_imgui_toggle_grid_notes;
+    ctx.on_jump_zone = cb_imgui_jump_zone;
 
     int act = flim_imgui_render(&ctx);
     if (act != FLIM_ACT_NONE) PostMessageW(h, WM_FLIM_UI_ACTION, (WPARAM)act, 0);
@@ -3855,7 +3862,7 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                         bar_layout(); InvalidateRect(h, NULL, FALSE);
                     }
                     if (g_netState == NET_ON) {
-                        if (dPing  && !prevPing)  fx_trigger_ping();
+                        fx_poll_ctrl_alt_mouse(dPing, prevPing);
                         if (dChat  && !prevChat)  fx_open_cursor_chat();
                         if (dClaim && !prevClaim) fx_toggle_claim();
                         if (dNote  && !prevNote)  fx_open_sticky_note();
@@ -5840,6 +5847,28 @@ static RECT         g_noteTipRc[2] = { {0,0,0,0}, {0,0,0,0} };
 static int          g_noteDelWantId[2] = { -1, -1 };
 static RECT         g_noteDelWantRc[2] = { {0,0,0,0}, {0,0,0,0} };
 
+// Phase 2: Unified Locked Zones overlay state (click-through + clickable [x] micro-button)
+static HWND         g_zoneDelWnd = NULL;
+static int          g_zoneDelId = -1;
+static int          g_zoneDelHover = 0;
+static int          g_zoneDelWantId[2] = { -1, -1 };
+static RECT         g_zoneDelWantRc[2] = { {0,0,0,0}, {0,0,0,0} };
+static volatile LONG g_zoneFlashId = 0;
+static volatile DWORD g_zoneFlashUntil = 0;
+
+typedef struct {
+    int active;
+    int dragging;
+    int isRuler;     // 1 = started on Playlist ruler (pl_range), 0 = grid (pl_rect)
+    int arr;
+    POINT startPt;
+    int startTick;
+    int curTick;
+    int startTrack;
+    int curTrack;
+} ZoneDragState;
+static ZoneDragState g_zoneDrag = { 0 };
+
 static int fx_jstr(const char *m, const char *key, char *out, int cap) {
     char pat[64];
     const char *p;
@@ -5924,6 +5953,19 @@ static void on_coop_fx(const char *m) {
         if (fx_jstr(m, "text", txt, sizeof(txt)) && txt[0]) {
             fx_set_cursor_chat(fromId[0] ? fromId : by, by, clr, txt);
         }
+    } else if (strcmp(kind, "zone_request") == 0) {
+        int zid = 0;
+        if (int_after(m, NULL, "\"zoneId\":", &zid) && zid > 0) {
+            InterlockedExchange(&g_zoneFlashId, zid);
+            g_zoneFlashUntil = GetTickCount() + 1800;
+        }
+        if (fx_jstr(m, "text", txt, sizeof(txt)) && txt[0]) {
+            fl_hint(txt);
+        } else if (by[0]) {
+            char hb[96];
+            sprintf_s(hb, sizeof(hb), "%s pediu acesso a sua zona travada", by);
+            fl_hint(hb);
+        }
     }
 }
 
@@ -5938,12 +5980,20 @@ static void fx_reset(void) {
     g_noteDelWantId[0] = g_noteDelWantId[1] = -1;
     g_noteDelId = -1;
     if (g_noteDelWnd && IsWindowVisible(g_noteDelWnd)) ShowWindow(g_noteDelWnd, SW_HIDE);
+    g_zoneDelWantId[0] = g_zoneDelWantId[1] = -1;
+    g_zoneDelId = -1;
+    g_zoneDelHover = 0;
+    memset(&g_zoneDrag, 0, sizeof(g_zoneDrag));
+    InterlockedExchange(&g_zoneFlashId, 0);
+    g_zoneFlashUntil = 0;
+    if (g_zoneDelWnd && IsWindowVisible(g_zoneDelWnd)) ShowWindow(g_zoneDelWnd, SW_HIDE);
 }
 
 static void fx_cleanup_windows(void) {
     int i;
     if (g_qchatWnd) { DestroyWindow(g_qchatWnd); g_qchatWnd = NULL; }
     if (g_noteDelWnd) { DestroyWindow(g_noteDelWnd); g_noteDelWnd = NULL; }
+    if (g_zoneDelWnd) { DestroyWindow(g_zoneDelWnd); g_zoneDelWnd = NULL; }
     for (i = 0; i < 2; i++) {
         if (g_fxWnd[i]) { DestroyWindow(g_fxWnd[i]); g_fxWnd[i] = NULL; }
         if (g_fxMemBmp[i]) { DeleteObject(g_fxMemBmp[i]); g_fxMemBmp[i] = NULL; }
@@ -5982,27 +6032,154 @@ static void fx_trigger_ping(void) {
     }
 }
 
+static int pl_point_info(POINT s, int *isRuler, int *arr, int *tick, int *track) {
+    EdGeom g;
+    HWND hw = WindowFromPoint(s);
+    int t, top, hh, yy;
+    if (!ed_geom(1, &g) || (hw != g.h && !IsChild(g.h, hw) && !wnd_class_is(hw, "FlimFx"))) return 0;
+    ScreenToClient(g.h, &s);
+    if (s.x < g.L || s.x >= g.L + g.W) return 0;
+    *arr = cur_arr();
+    *tick = (int)((s.x - g.L + g.hs) * g.tpp);
+    if (*tick < 0) *tick = 0;
+    if (s.y >= g.T - 36 && s.y < g.T) {
+        *isRuler = 1;
+        *track = 1;
+        return 1;
+    }
+    if (s.y < g.T || s.y >= g.T + g.H) return 0;
+    *isRuler = 0;
+    yy = (s.y - g.T) + g.vs;
+    *track = 1;
+    for (t = 1; t <= PL_TRK_MAX && trk_rows(g.arr, t, &top, &hh); t++) {
+        if (hh > 0 && yy >= top && yy < top + hh) { *track = t; break; }
+    }
+    return 1;
+}
+
+static void fx_poll_ctrl_alt_mouse(int dPing, int prevPing) {
+    POINT pt;
+    if (!GetCursorPos(&pt)) return;
+    if (dPing && !prevPing) {
+        int isRuler = 0, arr = 0, tick = 0, track = 1;
+        memset(&g_zoneDrag, 0, sizeof(g_zoneDrag));
+        if (pl_point_info(pt, &isRuler, &arr, &tick, &track)) {
+            g_zoneDrag.active = 1;
+            g_zoneDrag.dragging = 0;
+            g_zoneDrag.isRuler = isRuler;
+            g_zoneDrag.arr = arr;
+            g_zoneDrag.startPt = pt;
+            g_zoneDrag.startTick = tick;
+            g_zoneDrag.curTick = tick;
+            g_zoneDrag.startTrack = track;
+            g_zoneDrag.curTrack = track;
+        } else {
+            fx_trigger_ping();
+        }
+    } else if (dPing && g_zoneDrag.active) {
+        int dx = pt.x - g_zoneDrag.startPt.x;
+        int dy = pt.y - g_zoneDrag.startPt.y;
+        if (!g_zoneDrag.dragging && (dx * dx + dy * dy) >= 64) {
+            g_zoneDrag.dragging = 1;
+        }
+        if (g_zoneDrag.dragging) {
+            EdGeom g;
+            if (ed_geom(1, &g)) {
+                POINT c = pt;
+                int t, top, hh, yy;
+                ScreenToClient(g.h, &c);
+                int tk = (int)((c.x - g.L + g.hs) * g.tpp);
+                if (tk < 0) tk = 0;
+                g_zoneDrag.curTick = tk;
+                yy = (c.y - g.T) + g.vs;
+                if (yy < 0) yy = 0;
+                for (t = 1; t <= PL_TRK_MAX && trk_rows(g.arr, t, &top, &hh); t++) {
+                    if (hh > 0 && yy >= top && yy < top + hh) { g_zoneDrag.curTrack = t; break; }
+                }
+            }
+        }
+    } else if (!dPing && prevPing && g_zoneDrag.active) {
+        if (g_zoneDrag.dragging) {
+            int t0 = g_zoneDrag.startTick < g_zoneDrag.curTick ? g_zoneDrag.startTick : g_zoneDrag.curTick;
+            int t1 = g_zoneDrag.startTick > g_zoneDrag.curTick ? g_zoneDrag.startTick : g_zoneDrag.curTick;
+            int b0 = (t0 / 384) * 384;
+            int b1 = ((t1 + 383) / 384) * 384;
+            if (b1 <= b0) b1 = b0 + 384;
+            char msg[256];
+            if (g_zoneDrag.isRuler) {
+                sprintf_s(msg, sizeof(msg),
+                          "{\"t\":\"coop\",\"action\":\"zone.create\",\"data\":{\"scope\":\"pl_range\",\"arr\":%d,\"barStart\":%d,\"barEnd\":%d}}",
+                          g_zoneDrag.arr, b0, b1);
+            } else {
+                int tr0 = g_zoneDrag.startTrack < g_zoneDrag.curTrack ? g_zoneDrag.startTrack : g_zoneDrag.curTrack;
+                int tr1 = g_zoneDrag.startTrack > g_zoneDrag.curTrack ? g_zoneDrag.startTrack : g_zoneDrag.curTrack;
+                if (tr0 < 1) tr0 = 1;
+                if (tr1 < tr0) tr1 = tr0;
+                sprintf_s(msg, sizeof(msg),
+                          "{\"t\":\"coop\",\"action\":\"zone.create\",\"data\":{\"scope\":\"pl_rect\",\"arr\":%d,\"barStart\":%d,\"barEnd\":%d,\"trackStart\":%d,\"trackEnd\":%d}}",
+                          g_zoneDrag.arr, b0, b1, tr0, tr1);
+            }
+            ws_send(msg);
+        } else {
+            fx_trigger_ping();
+        }
+        memset(&g_zoneDrag, 0, sizeof(g_zoneDrag));
+    }
+}
+
+static void fx_zone_jump(int scope, int arr, int pat, int barStart, int trackStart) {
+    (void)arr;
+    if (scope == FLIM_ZONE_PAT) {
+        char hb[64];
+        sprintf_s(hb, sizeof(hb), "Zona travada no Pattern %d", pat);
+        fl_hint(hb);
+        return;
+    }
+    EdGeom g;
+    if (!ed_geom(1, &g)) {
+        fl_hint("Abra a Playlist para navegar ate a zona");
+        return;
+    }
+    __try {
+        char *form = **(char ***)(g_flBase + (PLFORM_VA - IMG_BASE));
+        char *grid = form ? *(char **)(form + PL_GRID) : NULL;
+        if (form && grid && g.tpp > 0) {
+            int hs = (int)(barStart / g.tpp) - 48;
+            if (hs < 0) hs = 0;
+            *(int *)(form + ED_HSCROLL) = hs;
+            if (scope == FLIM_ZONE_PL_RECT && trackStart >= 1 && trackStart <= PL_TRK_MAX) {
+                int top = 0, hh = 0;
+                if (trk_rows(g.arr, trackStart, &top, &hh)) {
+                    int vs = top - 24;
+                    if (vs < 0) vs = 0;
+                    *(int *)(grid + GRID_VSCROLL) = vs;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    playlist_refresh();
+}
+
 static void fx_toggle_claim(void) {
     POINT pt;
     int ctx = 0, x = 0, y = 0;
-    char key[48] = "", lbl[48] = "", msg[256];
+    char msg[256];
     if (g_netState != NET_ON) return;
     if (GetCursorPos(&pt) && cur_from_screen(1, pt, &ctx, &x, &y)) {
         int bar = x >= 0 ? (x / 384) : 0;
-        int b0 = (bar / 4) * 4 + 1;
-        sprintf_s(key, sizeof(key), "pl:b:%d", b0);
-        sprintf_s(lbl, sizeof(lbl), "Playlist c.%d-%d", b0, b0 + 3);
-    } else {
-        int pat = cur_pat();
-        if (pat < 1) { fl_hint("Abra um Pattern ou aponte na Playlist para usar Claim"); return; }
-        sprintf_s(key, sizeof(key), "pat:%d", pat);
-        sprintf_s(lbl, sizeof(lbl), "Pattern %d", pat);
+        int b0 = (bar / 4) * 4 * 384;
+        int b1 = b0 + 4 * 384;
+        sprintf_s(msg, sizeof(msg),
+                  "{\"t\":\"coop\",\"action\":\"zone.create\",\"data\":{\"scope\":\"pl_range\",\"arr\":%d,\"barStart\":%d,\"barEnd\":%d}}",
+                  ctx, b0, b1);
+        ws_send(msg);
+        return;
     }
+    int pat = cur_pat();
+    if (pat < 1) { fl_hint("Abra um Pattern ou Ctrl+Alt+arraste na Playlist para travar uma Zona"); return; }
     sprintf_s(msg, sizeof(msg),
-              "{\"t\":\"coop\",\"action\":\"claim.toggle\",\"data\":{\"key\":\"%s\",\"label\":\"%s\"}}",
-              key, lbl);
+              "{\"t\":\"coop\",\"action\":\"zone.toggle_pat\",\"data\":{\"pat\":%d}}", pat);
     ws_send(msg);
-    fl_hint(lbl);
 }
 
 // ---- Quick Input Popup: Cursor Chat (Ctrl+Alt+T) & Sticky Note (Ctrl+Alt+N) ----
@@ -6221,6 +6398,76 @@ static HWND note_del_window(void) {
     return g_noteDelWnd;
 }
 
+static LRESULT CALLBACK zone_del_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    if (m == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    if (m == WM_SETCURSOR) { SetCursor(LoadCursor(NULL, IDC_HAND)); return TRUE; }
+    if (m == WM_MOUSEMOVE) {
+        if (!g_zoneDelHover) {
+            TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE, h, 0 };
+            g_zoneDelHover = 1;
+            TrackMouseEvent(&t);
+            InvalidateRect(h, NULL, FALSE);
+        }
+        return 0;
+    }
+    if (m == WM_MOUSELEAVE) {
+        g_zoneDelHover = 0;
+        InvalidateRect(h, NULL, FALSE);
+        return 0;
+    }
+    if (m == WM_LBUTTONDOWN) {
+        if (g_zoneDelId > 0 && g_netState == NET_ON) {
+            char msg[96];
+            sprintf_s(msg, sizeof(msg), "{\"t\":\"coop\",\"action\":\"zone.release\",\"data\":{\"id\":%d}}", g_zoneDelId);
+            ws_send(msg);
+        }
+        g_zoneDelWantId[0] = g_zoneDelWantId[1] = -1;
+        g_zoneDelId = -1;
+        g_zoneDelHover = 0;
+        ShowWindow(h, SW_HIDE);
+        return 0;
+    }
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc; GetClientRect(h, &rc);
+        HBRUSH br = CreateSolidBrush(g_zoneDelHover ? RGB(0x48, 0x26, 0x2A) : RGB(0x22, 0x28, 0x32));
+        HPEN pen = CreatePen(PS_SOLID, 1, g_zoneDelHover ? RGB(0xE0, 0x6C, 0x75) : RGB(0x4A, 0x55, 0x68));
+        HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
+        RoundRect(dc, 0, 0, rc.right, rc.bottom, 4, 4);
+        SelectObject(dc, ob); SelectObject(dc, op);
+        DeleteObject(br); DeleteObject(pen);
+        {
+            HPEN xp = CreatePen(PS_SOLID, 1, g_zoneDelHover ? RGB(0xFF, 0xD8, 0xDC) : RGB(0xC8, 0xD0, 0xD8));
+            HGDIOBJ ox = SelectObject(dc, xp);
+            MoveToEx(dc, 5, 5, NULL); LineTo(dc, rc.right - 4, rc.bottom - 4);
+            MoveToEx(dc, rc.right - 5, 5, NULL); LineTo(dc, 4, rc.bottom - 4);
+            SelectObject(dc, ox);
+            DeleteObject(xp);
+        }
+        EndPaint(h, &ps);
+        return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static HWND zone_del_window(void) {
+    static int reg = 0;
+    if (!reg) {
+        WNDCLASSW wc; memset(&wc, 0, sizeof(wc));
+        wc.lpfnWndProc = zone_del_proc; wc.hInstance = g_hinst; wc.lpszClassName = L"FlimZoneDel";
+        RegisterClassW(&wc);
+        reg = 1;
+    }
+    if (!g_zoneDelWnd) {
+        g_zoneDelWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                                       L"FlimZoneDel", L"", WS_POPUP, 0, 0, 16, 16,
+                                       g_mainForm, NULL, g_hinst, NULL);
+        if (g_zoneDelWnd) SetLayeredWindowAttributes(g_zoneDelWnd, 0, 230, LWA_ALPHA);
+    }
+    return g_zoneDelWnd;
+}
+
 static void fx_draw_note_tip(HDC dc, HFONT f, int cx, int bottomY, int maxW, const wchar_t *txt,
                              COLORREF borderClr, COLORREF textClr, int canDel,
                              RECT *outTipRc, RECT *outDelRc) {
@@ -6308,6 +6555,165 @@ static LRESULT CALLBACK fx_wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         HFONT font = cursor_font(100);
         FillRect(mem, &rc, keyBr);
         DeleteObject(keyBr);
+
+        // 0. Phase 2: Unified Locked Zones (click-through overlay + clickable [x] button)
+        g_zoneDelWantId[pl] = -1;
+        SetRectEmpty(&g_zoneDelWantRc[pl]);
+        {
+            FlimZoneDraw zones[32];
+            int nZones = flim_imgui_get_zones(zones, 32, g_myId, g_isLeader ? 1 : 0);
+            POINT mptZ = { -9999, -9999 };
+            if (GetCursorPos(&mptZ)) ScreenToClient(h, &mptZ);
+            LONG flashId = g_zoneFlashId;
+            int flashActive = (flashId > 0 && (LONG)(g_zoneFlashUntil - now) > 0);
+            int bestDelDist = 999999;
+
+            for (i = 0; i < nZones; i++) {
+                FlimZoneDraw *zn = &zones[i];
+                int x0 = 0, x1 = W, y0 = 0, y1 = H;
+                if (pl == 1) {
+                    if (zn->scope == FLIM_ZONE_PAT || zn->arr != ctx) continue;
+                    x0 = (int)(zn->barStart / g.tpp) - g.hs;
+                    x1 = (int)(zn->barEnd / g.tpp) - g.hs;
+                    if (x1 <= 0 || x0 >= W) continue;
+                    if (zn->scope == FLIM_ZONE_PL_RECT) {
+                        int tTop = 0, tH = 0, bTop = 0, bH = 0;
+                        if (!trk_rows(g.arr, zn->trackStart, &tTop, &tH)) continue;
+                        if (!trk_rows(g.arr, zn->trackEnd, &bTop, &bH)) { bTop = tTop; bH = tH; }
+                        y0 = tTop - g.vs;
+                        y1 = bTop + bH - g.vs;
+                        if (y1 <= 0 || y0 >= H) continue;
+                    }
+                } else {
+                    if (zn->scope != FLIM_ZONE_PAT || zn->pat != ctx) continue;
+                    x0 = 2; x1 = W - 2; y0 = 2; y1 = H - 2;
+                }
+                int cx0 = x0 < 0 ? 0 : x0;
+                int cx1 = x1 > W ? W : x1;
+                int cy0 = y0 < 0 ? 0 : y0;
+                int cy1 = y1 > H ? H : y1;
+                if (cx1 <= cx0 + 2 || cy1 <= cy0 + 2) continue;
+
+                int isFlash = (flashActive && zn->id == (int)flashId);
+                int tintPct = isFlash ? 42 : (zn->isMine ? 14 : 24);
+                COLORREF fillClr = fx_soft_color(zn->color, RGB(0x16, 0x1A, 0x20), tintPct);
+                COLORREF borderClr = isFlash ? RGB(0xFF, 0x55, 0x55)
+                                   : (zn->idle ? fx_soft_color(zn->color, RGB(0x60, 0x68, 0x74), 45) : zn->color);
+
+                if (pl == 1) {
+                    HBRUSH fb = CreateSolidBrush(fillClr);
+                    RECT zr = { cx0, cy0, cx1, cy1 };
+                    FillRect(mem, &zr, fb);
+                    DeleteObject(fb);
+                }
+
+                // Crisp border + top accent strip
+                {
+                    int bw = isFlash ? 3 : (zn->isMine ? 1 : 2);
+                    HPEN bp = CreatePen(zn->idle ? PS_DASH : PS_SOLID, bw, borderClr);
+                    HBRUSH nb = (HBRUSH)GetStockObject(NULL_BRUSH);
+                    HGDIOBJ op = SelectObject(mem, bp), ob = SelectObject(mem, nb);
+                    Rectangle(mem, cx0, cy0, cx1, cy1);
+                    SelectObject(mem, op); SelectObject(mem, ob);
+                    DeleteObject(bp);
+
+                    HBRUSH topBr = CreateSolidBrush(borderClr);
+                    RECT topStrip = { cx0, cy0, cx1, cy0 + 5 };
+                    FillRect(mem, &topStrip, topBr);
+                    DeleteObject(topBr);
+                }
+
+                // Tag pill in top-left corner of zone: "Nome · c.X-Y [x]"
+                {
+                    char lbl[96];
+                    wchar_t wlbl[96];
+                    SIZE ts;
+                    HFONT zf = fx_note_font();
+                    HGDIOBJ of = SelectObject(mem, zf);
+                    if (zn->scope == FLIM_ZONE_PAT) {
+                        sprintf_s(lbl, sizeof(lbl), "%s · Pattern %d%s", zn->ownerName, zn->pat, zn->idle ? " (ociosa)" : "");
+                    } else {
+                        int b0 = zn->barStart / 384 + 1;
+                        int b1 = (zn->barEnd + 383) / 384;
+                        if (b1 < b0) b1 = b0;
+                        if (zn->scope == FLIM_ZONE_PL_RECT)
+                            sprintf_s(lbl, sizeof(lbl), "%s · T%d-%d · c.%d-%d%s", zn->ownerName, zn->trackStart, zn->trackEnd, b0, b1, zn->idle ? " (ociosa)" : "");
+                        else
+                            sprintf_s(lbl, sizeof(lbl), "%s · c.%d-%d%s", zn->ownerName, b0, b1, zn->idle ? " (ociosa)" : "");
+                    }
+                    MultiByteToWideChar(CP_UTF8, 0, lbl, -1, wlbl, 96);
+                    int n = (int)wcslen(wlbl);
+                    GetTextExtentPoint32W(mem, wlbl, n, &ts);
+                    int delExtra = zn->canRelease ? 20 : 0;
+                    int tw = ts.cx + 14 + delExtra;
+                    int th = ts.cy + 6;
+                    if (th < 20) th = 20;
+                    RECT tr = { cx0 + 4, cy0 + 7, cx0 + 4 + tw, cy0 + 7 + th };
+                    if (tr.right > W - 4) { tr.right = W - 4; tr.left = tr.right - tw; if (tr.left < 4) tr.left = 4; }
+                    HBRUSH tb = CreateSolidBrush(RGB(0x1C, 0x21, 0x27));
+                    HPEN tp = CreatePen(PS_SOLID, 1, borderClr);
+                    HGDIOBJ ob = SelectObject(mem, tb), op = SelectObject(mem, tp);
+                    RoundRect(mem, tr.left, tr.top, tr.right, tr.bottom, 5, 5);
+                    SetBkMode(mem, TRANSPARENT);
+                    SetTextColor(mem, RGB(0xE8, 0xEC, 0xF2));
+                    TextOutW(mem, tr.left + 7, tr.top + (th - ts.cy) / 2, wlbl, n);
+                    SelectObject(mem, ob); SelectObject(mem, op); SelectObject(mem, of);
+                    DeleteObject(tb); DeleteObject(tp);
+
+                    if (zn->canRelease) {
+                        int dy = tr.top + (th - 16) / 2;
+                        RECT delRc = { tr.right - 19, dy, tr.right - 3, dy + 16 };
+                        int dx = mptZ.x - (delRc.left + 8);
+                        int ddy = mptZ.y - (delRc.top + 8);
+                        int dist = dx * dx + ddy * ddy;
+                        RECT hitTag = tr;
+                        InflateRect(&hitTag, 24, 16);
+                        if (PtInRect(&hitTag, mptZ) && dist < bestDelDist) {
+                            POINT tl = { delRc.left, delRc.top };
+                            ClientToScreen(h, &tl);
+                            bestDelDist = dist;
+                            g_zoneDelWantId[pl] = zn->id;
+                            SetRect(&g_zoneDelWantRc[pl], tl.x, tl.y, tl.x + 16, tl.y + 16);
+                        }
+                    }
+                }
+            }
+
+            // Live Ctrl+Alt+Drag preview on Playlist
+            if (pl == 1 && g_zoneDrag.active && g_zoneDrag.dragging && g_zoneDrag.arr == ctx) {
+                int t0 = g_zoneDrag.startTick < g_zoneDrag.curTick ? g_zoneDrag.startTick : g_zoneDrag.curTick;
+                int t1 = g_zoneDrag.startTick > g_zoneDrag.curTick ? g_zoneDrag.startTick : g_zoneDrag.curTick;
+                int b0 = (t0 / 384) * 384;
+                int b1 = ((t1 + 383) / 384) * 384;
+                if (b1 <= b0) b1 = b0 + 384;
+                int x0 = (int)(b0 / g.tpp) - g.hs;
+                int x1 = (int)(b1 / g.tpp) - g.hs;
+                int y0 = 0, y1 = H;
+                if (!g_zoneDrag.isRuler) {
+                    int tr0 = g_zoneDrag.startTrack < g_zoneDrag.curTrack ? g_zoneDrag.startTrack : g_zoneDrag.curTrack;
+                    int tr1 = g_zoneDrag.startTrack > g_zoneDrag.curTrack ? g_zoneDrag.startTrack : g_zoneDrag.curTrack;
+                    int top0 = 0, h0 = 0, top1 = 0, h1 = 0;
+                    if (trk_rows(g.arr, tr0, &top0, &h0) && trk_rows(g.arr, tr1, &top1, &h1)) {
+                        y0 = top0 - g.vs;
+                        y1 = top1 + h1 - g.vs;
+                    }
+                }
+                if (x0 < 0) x0 = 0; if (x1 > W) x1 = W;
+                if (y0 < 0) y0 = 0; if (y1 > H) y1 = H;
+                if (x1 > x0 + 2 && y1 > y0 + 2) {
+                    HBRUSH pb = CreateSolidBrush(fx_soft_color(g_myColorRgb, RGB(0x16, 0x1A, 0x20), 22));
+                    RECT pr = { x0, y0, x1, y1 };
+                    FillRect(mem, &pr, pb);
+                    DeleteObject(pb);
+                    HPEN pp = CreatePen(PS_DASH, 2, g_myColorRgb);
+                    HBRUSH nb = (HBRUSH)GetStockObject(NULL_BRUSH);
+                    HGDIOBJ op = SelectObject(mem, pp), ob = SelectObject(mem, nb);
+                    Rectangle(mem, x0, y0, x1, y1);
+                    SelectObject(mem, op); SelectObject(mem, ob);
+                    DeleteObject(pp);
+                }
+            }
+        }
 
         // 1. Visual Pings
         EnterCriticalSection(&g_netTextLock);
@@ -6527,6 +6933,18 @@ static void fx_paint_ed(int pl, DWORD now) {
         if (now - g_fxCChats[i].at < FX_CCHAT_MS) any = 1;
     LeaveCriticalSection(&g_netTextLock);
 
+    if (!any && pl == 1 && g_zoneDrag.active && g_zoneDrag.dragging && g_zoneDrag.arr == ctx) any = 1;
+    if (!any) {
+        FlimZoneDraw zones[32];
+        int nZones = flim_imgui_get_zones(zones, 32, g_myId, g_isLeader ? 1 : 0);
+        for (i = 0; i < nZones; i++) {
+            if ((pl == 1 && zones[i].scope != FLIM_ZONE_PAT && zones[i].arr == ctx) ||
+                (pl == 0 && zones[i].scope == FLIM_ZONE_PAT && zones[i].pat == ctx)) {
+                any = 1; break;
+            }
+        }
+    }
+
     if (!any && g_showGridNotes) {
         FlimNoteDraw notes[32];
         int nNotes = flim_imgui_get_notes(notes, 32, g_myId, g_isLeader ? 1 : 0);
@@ -6565,6 +6983,24 @@ static void fx_update(void) {
         g_noteDelId = -1;
         g_noteDelHover = 0;
         ShowWindow(g_noteDelWnd, SW_HIDE);
+    }
+    {
+        int zpick = -1;
+        if (g_zoneDelWantId[1] > 0) zpick = 1;
+        else if (g_zoneDelWantId[0] > 0) zpick = 0;
+        if (zpick >= 0 && g_netState == NET_ON && g_mainForm && !IsIconic(g_mainForm)) {
+            HWND zw = zone_del_window();
+            if (zw) {
+                RECT r = g_zoneDelWantRc[zpick];
+                g_zoneDelId = g_zoneDelWantId[zpick];
+                SetWindowPos(zw, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                             SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+        } else if (g_zoneDelWnd && IsWindowVisible(g_zoneDelWnd)) {
+            g_zoneDelId = -1;
+            g_zoneDelHover = 0;
+            ShowWindow(g_zoneDelWnd, SW_HIDE);
+        }
     }
 }
 
@@ -6824,12 +7260,40 @@ static void grp_local_change(int isPat, int idx, const unsigned char *cur, unsig
         char key[40], *m;
         size_t cap;
         int o;
+        int t0 = INT_MAX, t1 = 0;
         grp_take(&part, &np, Ls, n, isPat, &sent[k], 1, 1);
+        if (!isPat) {
+            unsigned char *oldPart = NULL;
+            unsigned nOld = 0, ci;
+            grp_take(&oldPart, &nOld, Gs, ng, 0, &sent[k], 1, 1);
+            for (ci = 0; ci < np; ci++) {
+                const unsigned char *r = part + (size_t)ci * CLIP_SIZE;
+                int pos = *(const int32_t *)(r + 0);
+                int len = *(const int32_t *)(r + 8);
+                if (len < 1) len = 1;
+                if (pos < t0) t0 = pos;
+                if (pos + len > t1) t1 = pos + len;
+            }
+            for (ci = 0; ci < nOld; ci++) {
+                const unsigned char *r = oldPart + (size_t)ci * CLIP_SIZE;
+                int pos = *(const int32_t *)(r + 0);
+                int len = *(const int32_t *)(r + 8);
+                if (len < 1) len = 1;
+                if (pos < t0) t0 = pos;
+                if (pos + len > t1) t1 = pos + len;
+            }
+            free(oldPart);
+        }
         grp_key(key, sizeof(key), isPat, idx, sent[k]);
-        cap = 160 + ((size_t)np * sz + 2) / 3 * 4;
+        cap = 200 + ((size_t)np * sz + 2) / 3 * 4;
         m = (char *)malloc(cap);
-        o = sprintf_s(m, cap, "{\"t\":\"op\",\"op\":{\"kind\":\"%s\",\"key\":\"%s\",\"%s\":%d,\"grp\":%u,\"data\":\"",
-                      isPat ? "notes.part" : "clips.part", key, isPat ? "pat" : "arr", idx, sent[k]);
+        if (!isPat && t0 < t1) {
+            o = sprintf_s(m, cap, "{\"t\":\"op\",\"op\":{\"kind\":\"clips.part\",\"key\":\"%s\",\"arr\":%d,\"grp\":%u,\"t0\":%d,\"t1\":%d,\"data\":\"",
+                          key, idx, sent[k], t0, t1);
+        } else {
+            o = sprintf_s(m, cap, "{\"t\":\"op\",\"op\":{\"kind\":\"%s\",\"key\":\"%s\",\"%s\":%d,\"grp\":%u,\"data\":\"",
+                          isPat ? "notes.part" : "clips.part", key, isPat ? "pat" : "arr", idx, sent[k]);
+        }
         b64enc(part ? part : (const unsigned char *)"", (int)(np * sz), m + o);
         strcat_s(m, cap, "\"}}");
         ws_send(m);
@@ -7779,6 +8243,44 @@ static void net_server_error(const char *m) {
     int i;
     uint32_t ms = 0;
     if ((jget_u32(m, "cooldown", &ms) || jget_u32(m, "retry_in", &ms)) && ms) g_coolUntil = GetTickCount64() + ms;
+    if (strstr(m, "\"code\":\"zone_locked\"")) {
+        int zid = 0;
+        char owner[64] = "", hb[128];
+        if (int_after(m, NULL, "\"zoneId\":", &zid) && zid > 0) {
+            InterlockedExchange(&g_zoneFlashId, zid);
+            g_zoneFlashUntil = GetTickCount() + 650;
+        }
+        fx_jstr(m, "ownerName", owner, sizeof(owner));
+        sprintf_s(hb, sizeof(hb), "Bloqueado: zona travada por %s", owner[0] ? owner : "outro participante");
+        fl_hint(hb);
+        // Trigger local revert of the blocked Playlist/Pattern unit
+        {
+            FlimZoneDraw zones[32];
+            int nZones = flim_imgui_get_zones(zones, 32, g_myId, g_isLeader ? 1 : 0);
+            int zi;
+            for (zi = 0; zi < nZones; zi++) {
+                if (zones[zi].id == zid) {
+                    char rkey[32];
+                    if (zones[zi].scope == FLIM_ZONE_PAT) sprintf_s(rkey, sizeof(rkey), "pat:%d", zones[zi].pat);
+                    else sprintf_s(rkey, sizeof(rkey), "clips:%d", zones[zi].arr);
+                    enqueue_unit(T_UNITREVERT, 0, 0, 0, 0, rkey);
+                    break;
+                }
+            }
+        }
+        return;
+    }
+    if (strstr(m, "\"code\":\"zone_conflict\"") || strstr(m, "\"code\":\"zone_limit\"")) {
+        int zid = 0;
+        char emsg[128] = "";
+        if (int_after(m, NULL, "\"zoneId\":", &zid) && zid > 0) {
+            InterlockedExchange(&g_zoneFlashId, zid);
+            g_zoneFlashUntil = GetTickCount() + 650;
+        }
+        if (fx_jstr(m, "msg", emsg, sizeof(emsg)) && emsg[0]) fl_hint(emsg);
+        else fl_hint("Nao foi possivel travar esta zona.");
+        return;
+    }
     if (strstr(m, "\"code\":\"time_up\"")) {
         strcpy_s(g_netErr, sizeof(g_netErr), "Time's up: session ended");
         net_info("Time's up: this session's 15 minutes are over.\n\n"

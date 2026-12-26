@@ -6,6 +6,7 @@ import { addWsEgress } from "./egress";
 import {
   CAP_COOP_DELTA, CAP_FLP_BLOB,
   CoopChatMessage, CoopClaim, CoopHistoryItem, CoopInviteView, CoopMissingVstReport, CoopPollView, CoopStickyNote,
+  CoopZone, CoopZoneScope,
   LOCK_TTL_MS, NotesMode, Op, PeerInfo, Role, ServerMsg, UnitKey, UserInfo,
 } from "./protocol";
 
@@ -123,6 +124,37 @@ export function hashPasswordAsync(pw: string, salt: Buffer): Promise<Buffer> {
 }
 
 const MAX_CLAIMS = 64;
+const MAX_ZONES_PER_USER = 4;
+const ZONE_IDLE_MS = Number(process.env.FLIM_ZONE_IDLE_MS ?? 5 * 60_000);
+const CLIP_RECORD_BYTES = 0x50;
+const CLIP_GRP_OFFSET = 12;
+
+function zonesOverlap(a: Pick<CoopZone, "scope" | "arr" | "pat" | "barStart" | "barEnd" | "trackStart" | "trackEnd">,
+                      b: Pick<CoopZone, "scope" | "arr" | "pat" | "barStart" | "barEnd" | "trackStart" | "trackEnd">): boolean {
+  if (a.scope === "pat" || b.scope === "pat") {
+    return a.scope === "pat" && b.scope === "pat" && a.pat === b.pat;
+  }
+  if (a.arr !== b.arr) return false;
+  if (!(a.barStart < b.barEnd && b.barStart < a.barEnd)) return false;
+  if (a.scope === "pl_rect" && b.scope === "pl_rect") {
+    const aT0 = a.trackStart ?? 1, aT1 = a.trackEnd ?? 500;
+    const bT0 = b.trackStart ?? 1, bT1 = b.trackEnd ?? 500;
+    return aT0 <= bT1 && bT0 <= aT1;
+  }
+  return true;
+}
+
+function zoneLabel(z: Pick<CoopZone, "scope" | "barStart" | "barEnd" | "trackStart" | "trackEnd" | "pat">): string {
+  if (z.scope === "pat") return `Pattern ${z.pat}`;
+  const b0 = Math.floor(z.barStart / 384) + 1;
+  const b1 = Math.max(b0, Math.ceil(z.barEnd / 384));
+  if (z.scope === "pl_rect" && z.trackStart && z.trackEnd) {
+    return z.trackStart === z.trackEnd
+      ? `Track ${z.trackStart} · c.${b0}-${b1}`
+      : `Tracks ${z.trackStart}-${z.trackEnd} · c.${b0}-${b1}`;
+  }
+  return `Playlist c.${b0}-${b1}`;
+}
 
 // One session = one slot. Everything a session holds (clients, locks, snapshot, ops, sample
 // files via blobKey) stays inside it: no message from one session ever reaches another.
@@ -158,6 +190,8 @@ export class Session {
   private notes: CoopStickyNote[] = [];
   private invites = new Map<string, InternalInvite>();
   private claims = new Map<string, CoopClaim>();
+  private zones = new Map<number, CoopZone>();
+  private nextZoneId = 1;
   private missingVsts = new Map<string, CoopMissingVstReport>();
   private leaveMarks = new Map<string, LeaveMark>();
   private memberResumeTokens = new Map<string, string>();
@@ -525,6 +559,7 @@ export class Session {
     this.ringFloorSeq = this.seq;
     this.notes.length = 0;
     this.claims.clear();
+    this.zones.clear();
     this.missingVsts.clear();
     this.pushHistory(from.user.name, from.user.color ?? "", "trocou o projeto (.flp)");
 
@@ -551,6 +586,84 @@ export class Session {
     this.broadcastCoopState();
   }
 
+  private extractClipSpans(dataB64: unknown, fallbackTrack?: number): Array<{ track: number; s: number; e: number }> {
+    const spans: Array<{ track: number; s: number; e: number }> = [];
+    if (typeof dataB64 === "string" && dataB64.length > 0) {
+      const buf = Buffer.from(dataB64, "base64");
+      const count = Math.floor(buf.length / CLIP_RECORD_BYTES);
+      for (let i = 0; i < count; i++) {
+        const o = i * CLIP_RECORD_BYTES;
+        const pos = buf.readInt32LE(o);
+        const len = Math.max(1, buf.readInt32LE(o + 8));
+        const grp = buf.readUInt16LE(o + CLIP_GRP_OFFSET);
+        const track = fallbackTrack && fallbackTrack > 0 ? fallbackTrack : Math.max(1, 500 - grp);
+        spans.push({ track, s: pos, e: pos + len });
+      }
+    }
+    return spans;
+  }
+
+  private checkZonesForOp(from: Client, op: Op): CoopZone | null {
+    if (this.zones.size === 0) return null;
+    const now = Date.now();
+    const kind = op.kind;
+    let idleCleared = false;
+
+    if (kind === "notes.set" || kind === "notes.part" || kind === "notes.merge" || kind === "notes.mergefull") {
+      let pat = typeof op.pat === "number" ? op.pat : -1;
+      if (pat < 1 && typeof op.key === "string" && op.key.startsWith("pat:")) {
+        pat = parseInt(op.key.slice(4), 10);
+      }
+      if (pat >= 1) {
+        for (const z of this.zones.values()) {
+          if (z.scope !== "pat" || z.pat !== pat) continue;
+          if (z.ownerId === from.user.id) {
+            z.lastActiveAt = now;
+            if (z.idle) { z.idle = false; idleCleared = true; }
+          } else {
+            return z;
+          }
+        }
+      }
+    } else if (kind === "clips.part" || kind === "clips.set") {
+      const arr = typeof op.arr === "number" ? op.arr : 0;
+      const grp = typeof op.grp === "number" ? op.grp : -1;
+      const track = grp >= 0 ? Math.max(1, 500 - grp) : 0;
+      const hasExplicitSpan = typeof op.t0 === "number" && typeof op.t1 === "number" && op.t1 > op.t0;
+      const spans: Array<{ track: number; s: number; e: number }> = [];
+      if (hasExplicitSpan && track > 0) {
+        spans.push({ track, s: op.t0 as number, e: op.t1 as number });
+      } else {
+        spans.push(...this.extractClipSpans(op.data, track > 0 ? track : undefined));
+        if (spans.length === 0 && kind === "clips.part" && track > 0) {
+          spans.push({ track, s: 0, e: Number.MAX_SAFE_INTEGER });
+        }
+      }
+      for (const z of this.zones.values()) {
+        if (z.scope === "pat" || z.arr !== arr) continue;
+        let hit = false;
+        for (const sp of spans) {
+          const trackHit = z.scope === "pl_range" ||
+            (sp.track >= (z.trackStart ?? 1) && sp.track <= (z.trackEnd ?? 500));
+          if (trackHit && sp.s < z.barEnd && z.barStart < sp.e) {
+            hit = true;
+            break;
+          }
+        }
+        if (!hit) continue;
+        if (z.ownerId === from.user.id) {
+          z.lastActiveAt = now;
+          if (z.idle) { z.idle = false; idleCleared = true; }
+        } else {
+          return z;
+        }
+      }
+    }
+
+    if (idleCleared) this.emitCoopDelta("zone.update", [...this.zones.values()]);
+    return null;
+  }
+
   relayOp(from: Client, op: Op): void {
     // Backstop: if the op targets a unit locked by someone else, reject it.
     if (op.key) {
@@ -559,6 +672,17 @@ export class Session {
         send(from.ws, { t: "error", code: "locked", msg: `Unit ${op.key} is locked by ${l.owner}` });
         return;
       }
+    }
+    const zoneBlocker = this.checkZonesForOp(from, op);
+    if (zoneBlocker) {
+      send(from.ws, {
+        t: "error",
+        code: "zone_locked",
+        zoneId: zoneBlocker.id,
+        ownerName: zoneBlocker.ownerName,
+        msg: `Zona travada por ${zoneBlocker.ownerName} (${zoneLabel(zoneBlocker)})`,
+      });
+      return;
     }
     this.seq += 1;
     const ephemeral = op.kind === "cur" || op.kind === "focus" || op.kind === "state.req" || op.kind === "state.full";
@@ -604,6 +728,7 @@ export class Session {
     }
     let pollsChanged = false;
     let invitesChanged = false;
+    let zonesChanged = false;
     for (const p of this.polls) {
       if (!p.closed && p.closesAt > 0 && now >= p.closesAt) {
         this.finalizePoll(p);
@@ -615,6 +740,15 @@ export class Session {
         this.invites.delete(code);
         invitesChanged = true;
       }
+    }
+    for (const z of this.zones.values()) {
+      if (!z.idle && now - z.lastActiveAt >= ZONE_IDLE_MS) {
+        z.idle = true;
+        zonesChanged = true;
+      }
+    }
+    if (zonesChanged) {
+      this.emitCoopDelta("zone.update", [...this.zones.values()]);
     }
     if (pollsChanged) {
       this.emitCoopPollsUpdate();
@@ -662,9 +796,10 @@ export class Session {
         this.broadcast({ t: "lock_released", key });
       }
     }
-    // release claims owned by this user (promoting queue) & clear VST report
+    // release claims & zones owned by this user (promoting queue) & clear VST report
     this.missingVsts.delete(client.user.id);
     this.releaseClaimsOf(client.user.id);
+    this.releaseZonesOf(client.user.id);
 
     // leader leaving: immediate close if graceful (bye) or no grace period; otherwise hold room for leaderGraceMs
     // and auto-promote the longest-connected peer if the host does not return.
@@ -805,6 +940,24 @@ export class Session {
     return this.history.map(({ id, by, color, text, time, at }) => ({ id, by, color, text, time, at }));
   }
 
+  private releaseZonesOf(userId: string): boolean {
+    let changed = false;
+    for (const [id, z] of this.zones) {
+      if (z.ownerId === userId) {
+        this.zones.delete(id);
+        changed = true;
+      }
+    }
+    if (changed) this.emitCoopDelta("zone.update", [...this.zones.values()]);
+    return changed;
+  }
+
+  private countZonesOf(userId: string): number {
+    let n = 0;
+    for (const z of this.zones.values()) if (z.ownerId === userId) n++;
+    return n;
+  }
+
   private sendCoopState(client: Client, catchup = ""): void {
     send(client.ws, {
       t: "coop_state",
@@ -812,6 +965,7 @@ export class Session {
       chat: this.chat,
       history: this.historyViews(),
       claims: [...this.claims.values()],
+      zones: [...this.zones.values()],
       missingVsts: [...this.missingVsts.values()],
       notes: this.notes,
       invites: client.user.id === this.leaderId ? this.inviteViews() : [],
@@ -933,6 +1087,12 @@ export class Session {
                 q.name = from.user.name;
                 q.color = from.user.color ?? "";
               }
+            }
+          }
+          for (const z of this.zones.values()) {
+            if (z.ownerId === from.user.id) {
+              z.ownerName = from.user.name;
+              z.ownerColor = from.user.color ?? "";
             }
           }
           const mv = this.missingVsts.get(from.user.id);
@@ -1139,6 +1299,7 @@ export class Session {
         this.missingVsts.delete(target.user.id);
         this.memberResumeTokens.delete(target.user.id);
         this.releaseClaimsOf(target.user.id);
+        this.releaseZonesOf(target.user.id);
         send(target.ws, { t: "error", code: "kicked", msg: `Voce foi removido da sessao por ${from.user.name}.` });
         target.ws.close(4004, "kicked");
         this.pushHistory(from.user.name, from.user.color ?? "", `removeu ${target.user.name} da sessao`);
@@ -1172,6 +1333,142 @@ export class Session {
         if (from.user.id !== this.leaderId) return;
         const code = normalizeInviteCode(data.code);
         if (code && this.invites.delete(code)) this.emitCoopInvitesUpdate(from);
+        return;
+      }
+
+      case "zone.create":
+      case "zone.toggle_pat": {
+        const rawScope = action === "zone.toggle_pat" ? "pat" : String(data.scope ?? "");
+        const scope: CoopZoneScope | null =
+          rawScope === "pl_range" || rawScope === "pl_rect" || rawScope === "pat" ? rawScope : null;
+        if (!scope) return;
+        const arr = Math.max(0, Math.min(64, Math.floor(Number(data.arr) || 0)));
+        const pat = Math.max(0, Math.min(999, Math.floor(Number(data.pat) || 0)));
+        let barStart = Math.max(0, Math.floor(Number(data.barStart) || 0));
+        let barEnd = Math.max(0, Math.floor(Number(data.barEnd) || 0));
+        if (barEnd < barStart) [barStart, barEnd] = [barEnd, barStart];
+        let trackStart = Math.max(1, Math.min(500, Math.floor(Number(data.trackStart) || 1)));
+        let trackEnd = Math.max(1, Math.min(500, Math.floor(Number(data.trackEnd) || 1)));
+        if (trackEnd < trackStart) [trackStart, trackEnd] = [trackEnd, trackStart];
+
+        if (scope === "pat") {
+          if (pat < 1) return;
+          if (action === "zone.toggle_pat") {
+            for (const [id, z] of this.zones) {
+              if (z.scope === "pat" && z.pat === pat && z.ownerId === from.user.id) {
+                this.zones.delete(id);
+                this.pushHistory(from.user.name, from.user.color ?? "", `liberou zona ${zoneLabel(z)}`);
+                this.emitCoopDelta("zone.update", [...this.zones.values()]);
+                return;
+              }
+            }
+          }
+        } else {
+          if (barEnd <= barStart) barEnd = barStart + 384;
+        }
+
+        const candidate: Omit<CoopZone, "id" | "ownerId" | "ownerName" | "ownerColor" | "createdAt" | "lastActiveAt" | "idle"> = {
+          scope,
+          arr: scope === "pat" ? 0 : arr,
+          pat: scope === "pat" ? pat : 0,
+          barStart: scope === "pat" ? 0 : barStart,
+          barEnd: scope === "pat" ? 0 : barEnd,
+          ...(scope === "pl_rect" ? { trackStart, trackEnd } : {}),
+        };
+
+        for (const z of this.zones.values()) {
+          if (zonesOverlap(candidate, z)) {
+            if (z.ownerId !== from.user.id) {
+              send(from.ws, {
+                t: "error",
+                code: "zone_conflict",
+                zoneId: z.id,
+                ownerName: z.ownerName,
+                msg: `Area ja travada por ${z.ownerName} (${zoneLabel(z)})`,
+              });
+              return;
+            }
+          }
+        }
+
+        if (this.countZonesOf(from.user.id) >= MAX_ZONES_PER_USER) {
+          send(from.ws, {
+            t: "error",
+            code: "zone_limit",
+            msg: `Limite de ${MAX_ZONES_PER_USER} zonas simultaneas por participante.`,
+          });
+          return;
+        }
+
+        const now = Date.now();
+        const zone: CoopZone = {
+          id: this.nextZoneId++,
+          ownerId: from.user.id,
+          ownerName: from.user.name,
+          ownerColor: from.user.color ?? "",
+          ...candidate,
+          createdAt: now,
+          lastActiveAt: now,
+          idle: false,
+        };
+        this.zones.set(zone.id, zone);
+        this.pushHistory(from.user.name, from.user.color ?? "", `travou ${zoneLabel(zone)}`);
+        this.emitCoopDelta("zone.update", [...this.zones.values()]);
+        return;
+      }
+
+      case "zone.release": {
+        const id = Math.floor(Number(data.id) || 0);
+        const z = this.zones.get(id);
+        if (!z) return;
+        if (z.ownerId !== from.user.id && from.user.id !== this.leaderId) return;
+        this.zones.delete(id);
+        this.pushHistory(from.user.name, from.user.color ?? "", `liberou ${zoneLabel(z)}`);
+        this.emitCoopDelta("zone.update", [...this.zones.values()]);
+        return;
+      }
+
+      case "zone.release_all": {
+        const releaseEveryone = Boolean(data.all) && from.user.id === this.leaderId;
+        let removed = 0;
+        if (releaseEveryone) {
+          removed = this.zones.size;
+          this.zones.clear();
+        } else {
+          for (const [id, z] of this.zones) {
+            if (z.ownerId === from.user.id) {
+              this.zones.delete(id);
+              removed++;
+            }
+          }
+        }
+        if (removed > 0) {
+          this.pushHistory(from.user.name, from.user.color ?? "",
+            releaseEveryone ? "liberou todas as zonas da sala" : "liberou todas as suas zonas");
+          this.emitCoopDelta("zone.update", [...this.zones.values()]);
+        }
+        return;
+      }
+
+      case "zone.request_access": {
+        const id = Math.floor(Number(data.id) || 0);
+        const z = this.zones.get(id);
+        if (!z || z.ownerId === from.user.id) return;
+        const lbl = zoneLabel(z);
+        this.pushHistory(from.user.name, from.user.color ?? "", `pediu acesso a ${lbl} (${z.ownerName})`);
+        for (const c of this.clients) {
+          if (c.user.id === z.ownerId) {
+            send(c.ws, {
+              t: "coop_fx",
+              kind: "zone_request",
+              zoneId: z.id,
+              fromId: from.user.id,
+              by: from.user.name,
+              color: from.user.color ?? "",
+              text: `${from.user.name} pediu acesso a ${lbl}`,
+            });
+          }
+        }
         return;
       }
 
