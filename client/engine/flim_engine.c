@@ -5853,6 +5853,11 @@ static int          g_zoneDelId = -1;
 static int          g_zoneDelHover = 0;
 static int          g_zoneDelWantId[2] = { -1, -1 };
 static RECT         g_zoneDelWantRc[2] = { {0,0,0,0}, {0,0,0,0} };
+static HWND         g_zoneFillWnd = NULL;
+static HDC          g_zoneFillDC = NULL;
+static HBITMAP      g_zoneFillBmp = NULL;
+static uint32_t    *g_zoneFillBits = NULL;
+static int          g_zoneFillW = 0, g_zoneFillH = 0;
 static volatile LONG g_zoneFlashId = 0;
 static volatile DWORD g_zoneFlashUntil = 0;
 
@@ -5987,6 +5992,7 @@ static void fx_reset(void) {
     InterlockedExchange(&g_zoneFlashId, 0);
     g_zoneFlashUntil = 0;
     if (g_zoneDelWnd && IsWindowVisible(g_zoneDelWnd)) ShowWindow(g_zoneDelWnd, SW_HIDE);
+    if (g_zoneFillWnd && IsWindowVisible(g_zoneFillWnd)) ShowWindow(g_zoneFillWnd, SW_HIDE);
 }
 
 static void fx_cleanup_windows(void) {
@@ -5994,6 +6000,10 @@ static void fx_cleanup_windows(void) {
     if (g_qchatWnd) { DestroyWindow(g_qchatWnd); g_qchatWnd = NULL; }
     if (g_noteDelWnd) { DestroyWindow(g_noteDelWnd); g_noteDelWnd = NULL; }
     if (g_zoneDelWnd) { DestroyWindow(g_zoneDelWnd); g_zoneDelWnd = NULL; }
+    if (g_zoneFillWnd) { DestroyWindow(g_zoneFillWnd); g_zoneFillWnd = NULL; }
+    if (g_zoneFillBmp) { DeleteObject(g_zoneFillBmp); g_zoneFillBmp = NULL; g_zoneFillBits = NULL; }
+    if (g_zoneFillDC) { DeleteDC(g_zoneFillDC); g_zoneFillDC = NULL; }
+    g_zoneFillW = g_zoneFillH = 0;
     for (i = 0; i < 2; i++) {
         if (g_fxWnd[i]) { DestroyWindow(g_fxWnd[i]); g_fxWnd[i] = NULL; }
         if (g_fxMemBmp[i]) { DeleteObject(g_fxMemBmp[i]); g_fxMemBmp[i] = NULL; }
@@ -6468,6 +6478,133 @@ static HWND zone_del_window(void) {
     return g_zoneDelWnd;
 }
 
+static LRESULT CALLBACK zone_fill_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    if (m == WM_NCHITTEST) return HTTRANSPARENT;
+    if (m == WM_ERASEBKGND) return 1;
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static HWND zone_fill_window(void) {
+    static int reg = 0;
+    if (!reg) {
+        WNDCLASSW wc; memset(&wc, 0, sizeof(wc));
+        wc.lpfnWndProc = zone_fill_proc; wc.hInstance = g_hinst; wc.lpszClassName = L"FlimZoneFill";
+        RegisterClassW(&wc);
+        reg = 1;
+    }
+    if (!g_zoneFillWnd) {
+        g_zoneFillWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                                        L"FlimZoneFill", L"", WS_POPUP, 0, 0, 1, 1,
+                                        g_mainForm, NULL, g_hinst, NULL);
+    }
+    return g_zoneFillWnd;
+}
+
+static void zone_fill_rect_px(uint32_t *bits, int W, int H, int x0, int y0, int x1, int y1, COLORREF clr, int alpha) {
+    int x, y;
+    uint32_t r = GetRValue(clr), g = GetGValue(clr), b = GetBValue(clr), a = (uint32_t)alpha;
+    uint32_t px = (a << 24) | (((r * a) / 255) << 16) | (((g * a) / 255) << 8) | ((b * a) / 255);
+    if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
+    if (x1 > W) x1 = W; if (y1 > H) y1 = H;
+    for (y = y0; y < y1; y++) {
+        uint32_t *row = bits + (size_t)y * (size_t)W;
+        for (x = x0; x < x1; x++) row[x] = px;
+    }
+}
+
+static void zone_fill_update(DWORD now) {
+    EdGeom g;
+    FlimZoneDraw zones[32];
+    int nZones, i, any = 0;
+    int ctx = cur_arr();
+    if (g_netState != NET_ON || !g_mainForm || IsIconic(g_mainForm) || !ed_geom(1, &g)) {
+        if (g_zoneFillWnd && IsWindowVisible(g_zoneFillWnd)) ShowWindow(g_zoneFillWnd, SW_HIDE);
+        return;
+    }
+    nZones = flim_imgui_get_zones(zones, 32, g_myId, g_isLeader ? 1 : 0);
+    for (i = 0; i < nZones; i++) {
+        if (zones[i].scope != FLIM_ZONE_PAT && zones[i].arr == ctx) { any = 1; break; }
+    }
+    if (!any && g_zoneDrag.active && g_zoneDrag.dragging && g_zoneDrag.arr == ctx) any = 1;
+    if (!any) {
+        if (g_zoneFillWnd && IsWindowVisible(g_zoneFillWnd)) ShowWindow(g_zoneFillWnd, SW_HIDE);
+        return;
+    }
+    HWND w = zone_fill_window();
+    if (!w) return;
+    int W = g.W, H = g.H;
+    if (!g_zoneFillDC || !g_zoneFillBmp || g_zoneFillW != W || g_zoneFillH != H) {
+        HDC sdc = GetDC(NULL);
+        if (!g_zoneFillDC) g_zoneFillDC = CreateCompatibleDC(sdc);
+        if (g_zoneFillBmp) { DeleteObject(g_zoneFillBmp); g_zoneFillBmp = NULL; g_zoneFillBits = NULL; }
+        BITMAPINFO bi; memset(&bi, 0, sizeof(bi));
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = W;
+        bi.bmiHeader.biHeight = -H;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        g_zoneFillBmp = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, (void **)&g_zoneFillBits, NULL, 0);
+        ReleaseDC(NULL, sdc);
+        g_zoneFillW = W; g_zoneFillH = H;
+    }
+    if (!g_zoneFillBits) return;
+    memset(g_zoneFillBits, 0, (size_t)W * (size_t)H * 4);
+
+    LONG flashId = g_zoneFlashId;
+    int flashActive = (flashId > 0 && (LONG)(g_zoneFlashUntil - now) > 0);
+    for (i = 0; i < nZones; i++) {
+        FlimZoneDraw *zn = &zones[i];
+        int x0, x1, y0 = 0, y1 = H;
+        if (zn->scope == FLIM_ZONE_PAT || zn->arr != ctx) continue;
+        x0 = (int)(zn->barStart / g.tpp) - g.hs;
+        x1 = (int)(zn->barEnd / g.tpp) - g.hs;
+        if (x1 <= 0 || x0 >= W) continue;
+        if (zn->scope == FLIM_ZONE_PL_RECT) {
+            int tTop = 0, tH = 0, bTop = 0, bH = 0;
+            if (!trk_rows(g.arr, zn->trackStart, &tTop, &tH)) continue;
+            if (!trk_rows(g.arr, zn->trackEnd, &bTop, &bH)) { bTop = tTop; bH = tH; }
+            y0 = tTop - g.vs;
+            y1 = bTop + bH - g.vs;
+            if (y1 <= 0 || y0 >= H) continue;
+        }
+        int isFlash = (flashActive && zn->id == (int)flashId);
+        COLORREF clr = isFlash ? RGB(0xFF, 0x45, 0x45) : zn->color;
+        int alpha = isFlash ? 90 : (zn->isMine ? 24 : 48); // ~9% own, ~19% peer, ~35% blocked flash
+        zone_fill_rect_px(g_zoneFillBits, W, H, x0, y0, x1, y1, clr, alpha);
+    }
+
+    if (g_zoneDrag.active && g_zoneDrag.dragging && g_zoneDrag.arr == ctx) {
+        int t0 = g_zoneDrag.startTick < g_zoneDrag.curTick ? g_zoneDrag.startTick : g_zoneDrag.curTick;
+        int t1 = g_zoneDrag.startTick > g_zoneDrag.curTick ? g_zoneDrag.startTick : g_zoneDrag.curTick;
+        int b0 = (t0 / 384) * 384;
+        int b1 = ((t1 + 383) / 384) * 384;
+        if (b1 <= b0) b1 = b0 + 384;
+        int x0 = (int)(b0 / g.tpp) - g.hs;
+        int x1 = (int)(b1 / g.tpp) - g.hs;
+        int y0 = 0, y1 = H;
+        if (!g_zoneDrag.isRuler) {
+            int tr0 = g_zoneDrag.startTrack < g_zoneDrag.curTrack ? g_zoneDrag.startTrack : g_zoneDrag.curTrack;
+            int tr1 = g_zoneDrag.startTrack > g_zoneDrag.curTrack ? g_zoneDrag.startTrack : g_zoneDrag.curTrack;
+            int top0 = 0, h0 = 0, top1 = 0, h1 = 0;
+            if (trk_rows(g.arr, tr0, &top0, &h0) && trk_rows(g.arr, tr1, &top1, &h1)) {
+                y0 = top0 - g.vs;
+                y1 = top1 + h1 - g.vs;
+            }
+        }
+        zone_fill_rect_px(g_zoneFillBits, W, H, x0, y0, x1, y1, g_myColorRgb, 32);
+    }
+
+    POINT org = { g.L, g.T }, src = { 0, 0 };
+    SIZE sz = { W, H };
+    BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    ClientToScreen(g.h, &org);
+    HGDIOBJ ob = SelectObject(g_zoneFillDC, g_zoneFillBmp);
+    UpdateLayeredWindow(w, NULL, &org, &sz, g_zoneFillDC, &src, 0, &bf, ULW_ALPHA);
+    SelectObject(g_zoneFillDC, ob);
+    SetWindowPos(w, HWND_TOP, org.x, org.y, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE);
+}
+
 static void fx_draw_note_tip(HDC dc, HFONT f, int cx, int bottomY, int maxW, const wchar_t *txt,
                              COLORREF borderClr, COLORREF textClr, int canDel,
                              RECT *outTipRc, RECT *outDelRc) {
@@ -6595,19 +6732,10 @@ static LRESULT CALLBACK fx_wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 if (cx1 <= cx0 + 2 || cy1 <= cy0 + 2) continue;
 
                 int isFlash = (flashActive && zn->id == (int)flashId);
-                int tintPct = isFlash ? 42 : (zn->isMine ? 14 : 24);
-                COLORREF fillClr = fx_soft_color(zn->color, RGB(0x16, 0x1A, 0x20), tintPct);
                 COLORREF borderClr = isFlash ? RGB(0xFF, 0x55, 0x55)
                                    : (zn->idle ? fx_soft_color(zn->color, RGB(0x60, 0x68, 0x74), 45) : zn->color);
 
-                if (pl == 1) {
-                    HBRUSH fb = CreateSolidBrush(fillClr);
-                    RECT zr = { cx0, cy0, cx1, cy1 };
-                    FillRect(mem, &zr, fb);
-                    DeleteObject(fb);
-                }
-
-                // Crisp border + top accent strip
+                // Crisp border + top accent strip (translucent fill is rendered by FlimZoneFill with per-pixel alpha)
                 {
                     int bw = isFlash ? 3 : (zn->isMine ? 1 : 2);
                     HPEN bp = CreatePen(zn->idle ? PS_DASH : PS_SOLID, bw, borderClr);
@@ -6701,10 +6829,6 @@ static LRESULT CALLBACK fx_wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 if (x0 < 0) x0 = 0; if (x1 > W) x1 = W;
                 if (y0 < 0) y0 = 0; if (y1 > H) y1 = H;
                 if (x1 > x0 + 2 && y1 > y0 + 2) {
-                    HBRUSH pb = CreateSolidBrush(fx_soft_color(g_myColorRgb, RGB(0x16, 0x1A, 0x20), 22));
-                    RECT pr = { x0, y0, x1, y1 };
-                    FillRect(mem, &pr, pb);
-                    DeleteObject(pb);
                     HPEN pp = CreatePen(PS_DASH, 2, g_myColorRgb);
                     HBRUSH nb = (HBRUSH)GetStockObject(NULL_BRUSH);
                     HGDIOBJ op = SelectObject(mem, pp), ob = SelectObject(mem, nb);
@@ -6967,6 +7091,7 @@ static void fx_paint_ed(int pl, DWORD now) {
 static void fx_update(void) {
     DWORD now = GetTickCount();
     int pick = -1;
+    zone_fill_update(now);
     fx_paint_ed(0, now);
     fx_paint_ed(1, now);
     if (g_noteDelWantId[1] > 0) pick = 1;
