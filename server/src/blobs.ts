@@ -29,6 +29,7 @@ fs.mkdirSync(ROOT, { recursive: true });
 
 // In-memory byte accounting to avoid synchronous directory scans on the Event Loop.
 let totalStoreBytes = 0;
+let inFlightBytes = 0;
 const dirBytes = new Map<string, number>();
 
 function addDirBytes(dir: string, delta: number): void {
@@ -223,17 +224,26 @@ export function handleBlob(
       req.resume();
       return true;
     }
-    if (totalStoreBytes + len > STORE_MAX) {
+    if (totalStoreBytes + inFlightBytes + len > STORE_MAX) {
       console.log(`[blob] store full: refused ${hex.slice(0, 12)} (${len} B)`);
       res.writeHead(507);
       res.end();
       req.resume();
       return true;
     }
+    inFlightBytes += len;
+    let reserved = len;
+    const releaseInFlight = () => {
+      if (reserved > 0) {
+        inFlightBytes = Math.max(0, inFlightBytes - reserved);
+        reserved = 0;
+      }
+    };
     // Pause request stream until async dir/exists checks finish so no data chunks are lost.
     req.pause();
     (async () => {
       if (await existsAsync(hex)) {
+        releaseInFlight();
         if (!res.headersSent) {
           res.writeHead(200);
           res.end();
@@ -244,6 +254,7 @@ export function handleBlob(
       try {
         await fs.promises.mkdir(DIR, { recursive: true });
       } catch {
+        releaseInFlight();
         if (!res.headersSent) {
           res.writeHead(500);
           res.end();
@@ -251,7 +262,10 @@ export function handleBlob(
         req.resume();
         return;
       }
-      if (req.destroyed || res.destroyed) return;
+      if (req.destroyed || res.destroyed) {
+        releaseInFlight();
+        return;
+      }
       const tmp = path.join(DIR, `.${hex}.${process.pid}.${Math.random().toString(36).slice(2)}`);
       const out = fs.createWriteStream(tmp);
       const hash = crypto.createHash("sha256");
@@ -261,6 +275,7 @@ export function handleBlob(
       const fail = (code: number) => {
         if (failed || completed) return;
         failed = true;
+        releaseInFlight();
         out.destroy();
         fs.unlink(tmp, () => {});
         if (!res.headersSent && !res.destroyed) {
@@ -289,6 +304,7 @@ export function handleBlob(
         fs.rename(tmp, file(hex), (err) => {
           if (err) return fail(500);
           completed = true;
+          releaseInFlight();
           addDirBytes(DIR, got);
           console.log(`[blob] stored ${hex.slice(0, 12)} (${got} B)`);
           if (!res.headersSent && !res.destroyed) {

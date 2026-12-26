@@ -711,9 +711,10 @@ static int parse_link(const char *in, NetUrl *u, char sess[4], char invite[16]) 
             char savedA[512] = "";
             flimcfg_get(L"join_link", savedW, 512);
             if (!savedW[0]) flimcfg_get(L"host_url", savedW, 512);
-            if (!savedW[0]) wcscpy_s(savedW, 512, L"https://flim.fly.dev");
-            WideCharToMultiByte(CP_UTF8, 0, savedW, -1, savedA, sizeof(savedA), NULL, NULL);
-            if (parse_url(savedA, u)) { url_root(u); return 1; }
+            if (savedW[0]) {
+                WideCharToMultiByte(CP_UTF8, 0, savedW, -1, savedA, sizeof(savedA), NULL, NULL);
+                if (parse_url(savedA, u)) { url_root(u); return 1; }
+            }
             invite[0] = 0;
         }
     }
@@ -3335,7 +3336,7 @@ static INT_PTR CALLBACK connect_proc(HWND dlg, UINT m, WPARAM wp, LPARAM lp) {
         dlg_text8(dlg, IDC_URL, g_dlgUrl, sizeof(g_dlgUrl));
         if (!parse_link(g_dlgUrl, &u, sess, invite)) {
             MessageBoxW(dlg, L"That doesn't look like a session link or short invite.\n\n"
-                        L"Use the session link (e.g. https://flim.fly.dev/03), an invite link (/i/ABC123), or a 6-char invite code (ABC-123).",
+                        L"Use the session link (e.g. https://seu-servidor/03), an invite link (/i/ABC123), or a 6-char invite code (ABC-123).",
                         L"flcoop", MB_OK | MB_ICONWARNING);
             SetFocus(GetDlgItem(dlg, IDC_URL));
             return TRUE;
@@ -3406,7 +3407,7 @@ static INT_PTR CALLBACK host_proc(HWND dlg, UINT m, WPARAM wp, LPARAM lp) {
             }
         }
         flimcfg_get(L"host_server", v, 512);
-        SetDlgItemTextW(dlg, IDC_HSERVER, v[0] ? v : L"flim.fly.dev");
+        SetDlgItemTextW(dlg, IDC_HSERVER, v[0] ? v : L"");
         {
             wchar_t loc[8];
             flimcfg_get(L"host_local", loc, 8);
@@ -3426,7 +3427,7 @@ static INT_PTR CALLBACK host_proc(HWND dlg, UINT m, WPARAM wp, LPARAM lp) {
             MultiByteToWideChar(CP_UTF8, 0, g_dlgOwner, -1, v, 512);
             SetDlgItemTextW(dlg, IDC_HOWNER, v);
             SecureZeroMemory(g_dlgOwner, sizeof(g_dlgOwner)); SecureZeroMemory(v, sizeof(v));
-            SetWindowTextW(dlg, L"flim - host with the owner key");
+            SetWindowTextW(dlg, L"flcoop - host with the owner key");
         } else {   // no owner row: move the buttons up into its place
             RECT lbl, btn, wr;
             int i, dy;
@@ -3461,7 +3462,7 @@ static INT_PTR CALLBACK host_proc(HWND dlg, UINT m, WPARAM wp, LPARAM lp) {
         } else {
             dlg_text8(dlg, IDC_HSERVER, g_dlgUrl, sizeof(g_dlgUrl));
             if (!parse_url(g_dlgUrl, &u)) {
-                MessageBoxW(dlg, L"Endere\x00E7o de servidor inv\x00E1lido.\n\nExemplos:\n  flim.fly.dev\n  100.64.0.1:8080",
+                MessageBoxW(dlg, L"Endere\x00E7o de servidor inv\x00E1lido.\n\nExemplos:\n  https://seu-tunnel.trycloudflare.com\n  100.64.0.1:8080",
                             L"flcoop", MB_OK | MB_ICONWARNING);
                 SetFocus(GetDlgItem(dlg, IDC_HSERVER));
                 return TRUE;
@@ -3601,67 +3602,6 @@ static void host_clicked(HWND h, int ownerMode) {
     }
 }
 
-// ---- Rooms: launches the separate flimrooms app (cashflowbeatz's Electron app, built from his source) ----
-static const wchar_t ROOMS_HELP[] =
-    L"Rooms (experimental, by cashflowbeatz)\n\n"
-    L"Opens the separate flimrooms app (its own download): create or join a room with your name and an 8-digit code. "
-    L"It starts its own FL Studio with its own flim and connects through cashflowbeatz's Cloudflare relay, "
-    L"so the projects and samples of Rooms sessions go through his server.\n\n"
-    L"Rooms sessions don't mix with Host / Connect sessions.";
-
-#define ROOMS_DOWNLOAD L"https://github.com/fckwader/flim/releases/latest"
-
-// The app: flim.ini rooms_app, else flim-rooms*.exe in rooms\ or next to this engine or in Downloads.
-static int rooms_find(wchar_t *out, int cap) {
-    wchar_t dir[MAX_PATH], pat[MAX_PATH], *s;
-    WIN32_FIND_DATAW fd;
-    HANDLE f;
-    flimcfg_get(L"rooms_app", out, cap);
-    if (out[0] && GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES) return 1;
-    GetModuleFileNameW(g_hinst, dir, MAX_PATH);
-    if ((s = wcsrchr(dir, L'\\')) != NULL) *s = 0;
-    {   // next to flim (rooms\ or the folder itself), or where downloads land
-        static const wchar_t *const where[] = { L"%s\\rooms", L"%s", NULL };
-        wchar_t dl[MAX_PATH], base[MAX_PATH];
-        int i;
-        for (i = 0; i < 3; i++) {
-            if (where[i]) swprintf_s(base, MAX_PATH, where[i], dir);
-            else if (!GetEnvironmentVariableW(L"USERPROFILE", dl, MAX_PATH)) break;
-            else swprintf_s(base, MAX_PATH, L"%s\\Downloads", dl);
-            swprintf_s(pat, MAX_PATH, L"%s\\flim-rooms*.exe", base);
-            if ((f = FindFirstFileW(pat, &fd)) != INVALID_HANDLE_VALUE) {
-                FindClose(f);
-                swprintf_s(out, cap, L"%s\\%s", base, fd.cFileName);
-                return 1;
-            }
-        }
-    }
-    return 0;
-}
-
-static void rooms_clicked(HWND owner) {
-    wchar_t app[MAX_PATH] = L"";
-    HINSTANCE r;
-    if (!rooms_find(app, MAX_PATH)) {
-        OPENFILENAMEW ofn;
-        int a = MessageBoxW(g_mainForm ? g_mainForm : owner,
-            L"flimrooms is a separate download (flim-rooms-...-win64.exe on flim's GitHub releases page).\n\n"
-            L"Yes: open the download page\nNo: you already have it, show where it is",
-            L"flim - Rooms", MB_YESNOCANCEL | MB_ICONINFORMATION);
-        if (a == IDYES) { ShellExecuteW(NULL, L"open", ROOMS_DOWNLOAD, NULL, NULL, SW_SHOWNORMAL); return; }
-        if (a != IDNO) return;
-        memset(&ofn, 0, sizeof(ofn));
-        ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = g_mainForm ? g_mainForm : owner;
-        ofn.lpstrFilter = L"flimrooms app (*.exe)\0*.exe\0"; ofn.lpstrFile = app; ofn.nMaxFile = MAX_PATH;
-        ofn.lpstrTitle = L"flim - where is flimrooms?"; ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-        if (!GetOpenFileNameW(&ofn)) return;
-        flimcfg_set(L"rooms_app", app);
-    }
-    r = ShellExecuteW(g_mainForm ? g_mainForm : owner, L"open", app, NULL, NULL, SW_SHOWNORMAL);
-    logmsg("ROOMS launched %S (%d)", app, (int)(INT_PTR)r);
-    if ((INT_PTR)r <= 32) net_alert("Couldn't start flimrooms (error %d).", (int)(INT_PTR)r);
-}
-
 static void bar_show_menu(HWND h) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
@@ -3693,8 +3633,6 @@ static void bar_show_menu(HWND h) {
     if (!on) {
         AppendMenuW(menu, MF_STRING, 101, L"Conectar...");
         AppendMenuW(menu, MF_STRING, 102, L"Hostear sala...");
-        AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-        AppendMenuW(menu, MF_STRING, 105, L"Rooms");
     } else {
         if (g_hostedText[0] && g_netState == NET_ON) {
             AppendMenuW(menu, MF_STRING, 104, L"Ver / copiar link da sala");
@@ -3711,7 +3649,6 @@ static void bar_show_menu(HWND h) {
     if (cmd == 101 || cmd == 103) bar_clicked(h);
     else if (cmd == 102) host_clicked(h, GetKeyState(VK_CONTROL) < 0);
     else if (cmd == 104) PostMessageW(h, WM_FLIM_HOSTED, 0, 0);
-    else if (cmd == 105) rooms_clicked(h);
     else if (cmd == 106) {
         wchar_t lp[MAX_PATH];
         GetTempPathW(MAX_PATH, lp);
@@ -3798,10 +3735,6 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_NOTIFY:
-        if (((NMHDR *)lp)->code == TTN_GETDISPINFOW && ((NMHDR *)lp)->idFrom == 2) {
-            ((NMTTDISPINFOW *)lp)->lpszText = (LPWSTR)(bar_host_shown() ? ROOMS_HELP : L"");
-            return 0;
-        }
         if (((NMHDR *)lp)->code == TTN_GETDISPINFOW) {
             int cool = !(g_netState == NET_ON && g_endsAt);
             ((NMTTDISPINFOW *)lp)->lpszText = (LPWSTR)(cool
@@ -7913,19 +7846,16 @@ static void handle_msg_inner(const char *m) {
     } else if (strstr(m, "\"t\":\"role_change\"")) {
         char peersCopy[4096] = "";
         int newLeader = strstr(m, "\"role\":\"leader\"") != NULL;
+        const char *rt = strstr(m, "\"resume\":\"");
         InterlockedExchange(&g_isLeader, newLeader ? 1 : 0);
-        if (newLeader) {
-            const char *rt = strstr(m, "\"resume\":\"");
-            if (rt) {
-                int ri = 0; rt += 10;
-                while (rt[ri] && rt[ri] != '"' && ri < (int)sizeof(g_resumeToken) - 1) { g_resumeToken[ri] = rt[ri]; ri++; }
-                g_resumeToken[ri] = 0;
-            }
-            fl_hint("Voce agora e o HOST da sessao!");
-        } else {
+        if (rt) {
+            int ri = 0; rt += 10;
+            while (rt[ri] && rt[ri] != '"' && ri < (int)sizeof(g_resumeToken) - 1) { g_resumeToken[ri] = rt[ri]; ri++; }
+            g_resumeToken[ri] = 0;
+        } else if (!newLeader) {
             g_resumeToken[0] = 0;
-            fl_hint("Host transferido para outro participante.");
         }
+        fl_hint(newLeader ? "Voce agora e o HOST da sessao!" : "Host transferido para outro participante.");
         EnterCriticalSection(&g_netTextLock);
         strncpy_s(peersCopy, sizeof(peersCopy), g_peersJson, _TRUNCATE);
         LeaveCriticalSection(&g_netTextLock);
@@ -9413,7 +9343,10 @@ static DWORD WINAPI netThread(LPVOID p) {
     }
     ws_send(hello);
     SecureZeroMemory(hello, sizeof(hello)); SecureZeroMemory(pw, sizeof(pw));
-    if (!InterlockedExchange(&g_pollStarted, 1)) CreateThread(NULL, 0, pollThread, NULL, 0, NULL);
+    if (!InterlockedExchange(&g_pollStarted, 1)) {
+        HANDLE hPoll = CreateThread(NULL, 0, pollThread, NULL, 0, NULL);
+        if (hPoll) CloseHandle(hPoll);
+    }
 
     for (;;) {
         DWORD got = 0, e;

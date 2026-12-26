@@ -19,6 +19,7 @@ static void flim_upd_cleanup_old(const wchar_t *exeDir) {
     wchar_t p[MAX_PATH * 2];
     swprintf_s(p, MAX_PATH * 2, L"%s\\flcoop.exe.old", exeDir);        DeleteFileW(p);
     swprintf_s(p, MAX_PATH * 2, L"%s\\flcoop_engine.dll.old", exeDir); DeleteFileW(p);
+    swprintf_s(p, MAX_PATH * 2, L"%s\\flcoop-server.exe.old", exeDir); DeleteFileW(p);
     swprintf_s(p, MAX_PATH * 2, L"%s\\flcoop.exe.new", exeDir);        DeleteFileW(p);
     swprintf_s(p, MAX_PATH * 2, L"%s\\flcoop_engine.dll.new", exeDir); DeleteFileW(p);
 }
@@ -208,24 +209,24 @@ static const char *flim_strip_v(const char *s) {
     return s;
 }
 
-static char *flim_read_text_file(const wchar_t *path) {
-    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    if (h == INVALID_HANDLE_VALUE) return NULL;
-    LARGE_INTEGER sz;
-    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > 1024 * 1024) {
-        CloseHandle(h);
-        return NULL;
+static void flim_parse_ver4(const char *s, int v[4]) {
+    v[0] = v[1] = v[2] = v[3] = 0;
+    if (!s) return;
+    for (int i = 0; i < 4 && *s; i++) {
+        v[i] = atoi(s);
+        while (*s && *s != '.') s++;
+        if (*s == '.') s++;
     }
-    char *buf = (char *)malloc((size_t)sz.QuadPart + 1);
-    DWORD rd = 0;
-    if (!buf || !ReadFile(h, buf, (DWORD)sz.QuadPart, &rd, NULL)) {
-        free(buf);
-        CloseHandle(h);
-        return NULL;
+}
+
+static int flim_compare_versions(const char *a, const char *b) {
+    int va[4], vb[4];
+    flim_parse_ver4(a, va);
+    flim_parse_ver4(b, vb);
+    for (int i = 0; i < 4; i++) {
+        if (va[i] != vb[i]) return va[i] > vb[i] ? 1 : -1;
     }
-    buf[rd] = 0;
-    CloseHandle(h);
-    return buf;
+    return 0;
 }
 
 static int flim_extract_zip(const wchar_t *zipPath, const wchar_t *destDir) {
@@ -239,7 +240,6 @@ static int flim_extract_zip(const wchar_t *zipPath, const wchar_t *destDir) {
         return 0;
     DWORD wr = WaitForSingleObject(pi.hProcess, 60000);
     DWORD code = 1;
-    if (wr == WAIT_OBJECT_0) GetExitCodeThread(pi.hThread, &code);
     if (wr == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
@@ -262,9 +262,10 @@ static void flim_cleanup_upd_dir(const wchar_t *dir) {
 // Returns 1 if an update was applied and the new flcoop.exe was relaunched (caller should exit 0).
 static int flim_check_and_update(void) {
     wchar_t exePath[MAX_PATH * 2], exeDir[MAX_PATH * 2];
-    wchar_t apiUrl[512], zipUrl[1024];
+    wchar_t apiUrl[512], zipUrl[1024], sumsUrl[1024];
     char *json = NULL, *sums = NULL;
-    char tag[64] = "", expExe[65] = "", expDll[65] = "", gotExe[65] = "", gotDll[65] = "";
+    char tag[64] = "", expZip[65] = "", gotZip[65] = "";
+    char expExe[65] = "", expDll[65] = "", gotExe[65] = "", gotDll[65] = "";
 
     if (!GetModuleFileNameW(NULL, exePath, MAX_PATH * 2)) return 0;
     wcscpy_s(exeDir, MAX_PATH * 2, exePath);
@@ -279,9 +280,10 @@ static int flim_check_and_update(void) {
     if (!flim_json_str(json, "tag_name", tag, sizeof(tag))) { free(json); return 0; }
 
     const char *remoteVer = flim_strip_v(tag);
-    if (_stricmp(remoteVer, FLIM_VERSION) == 0) { free(json); return 0; }
+    if (flim_compare_versions(remoteVer, FLIM_VERSION) <= 0) { free(json); return 0; }
 
-    if (!flim_find_asset_url(json, "flcoop-windows-x64.zip", zipUrl, 1024)) {
+    if (!flim_find_asset_url(json, "flcoop-windows-x64.zip", zipUrl, 1024) ||
+        !flim_find_asset_url(json, "SHA256SUMS.txt", sumsUrl, 1024)) {
         free(json);
         return 0;
     }
@@ -295,27 +297,50 @@ static int flim_check_and_update(void) {
     if (MessageBoxW(NULL, prompt, L"flcoop - Atualiza\x00E7\x00E3o", MB_YESNO | MB_ICONINFORMATION) != IDYES)
         return 0;
 
-    wchar_t tmpRoot[MAX_PATH], updDir[MAX_PATH * 2], zipPath[MAX_PATH * 2];
-    if (!GetTempPathW(MAX_PATH, tmpRoot)) return 0;
-    swprintf_s(updDir, MAX_PATH * 2, L"%sflcoop_upd_%lu", tmpRoot, GetCurrentProcessId());
-    CreateDirectoryW(updDir, NULL);
-    swprintf_s(zipPath, MAX_PATH * 2, L"%s\\flcoop-windows-x64.zip", updDir);
-
-    if (!flim_http_fetch(zipUrl, NULL, NULL, zipPath, 5000, 120000) || !flim_extract_zip(zipPath, updDir)) {
-        flim_cleanup_upd_dir(updDir);
-        MessageBoxW(NULL, L"Falha ao baixar ou extrair flcoop-windows-x64.zip. Mantendo vers\x00E3o atual.",
+    if (!flim_http_fetch(sumsUrl, &sums, NULL, NULL, 5000, 15000) || !sums) {
+        free(sums);
+        MessageBoxW(NULL, L"Falha ao baixar SHA256SUMS.txt da release. Mantendo vers\x00E3o atual.",
                     L"flcoop", MB_OK | MB_ICONWARNING);
         return 0;
     }
 
-    wchar_t sumsPath[MAX_PATH * 2], extExe[MAX_PATH * 2], extDll[MAX_PATH * 2], extSrv[MAX_PATH * 2];
-    swprintf_s(sumsPath, MAX_PATH * 2, L"%s\\SHA256SUMS.txt", updDir);
+    wchar_t tmpRoot[MAX_PATH], updDir[MAX_PATH * 2], zipPath[MAX_PATH * 2];
+    if (!GetTempPathW(MAX_PATH, tmpRoot)) { free(sums); return 0; }
+    swprintf_s(updDir, MAX_PATH * 2, L"%sflcoop_upd_%lu", tmpRoot, GetCurrentProcessId());
+    CreateDirectoryW(updDir, NULL);
+    swprintf_s(zipPath, MAX_PATH * 2, L"%s\\flcoop-windows-x64.zip", updDir);
+
+    if (!flim_http_fetch(zipUrl, NULL, NULL, zipPath, 5000, 120000)) {
+        free(sums);
+        flim_cleanup_upd_dir(updDir);
+        MessageBoxW(NULL, L"Falha ao baixar flcoop-windows-x64.zip. Mantendo vers\x00E3o atual.",
+                    L"flcoop", MB_OK | MB_ICONWARNING);
+        return 0;
+    }
+
+    if (flim_find_sha256(sums, "flcoop-windows-x64.zip", expZip) &&
+        (!flim_sha256_file(zipPath, gotZip) || _stricmp(gotZip, expZip) != 0)) {
+        free(sums);
+        flim_cleanup_upd_dir(updDir);
+        MessageBoxW(NULL, L"Falha na verifica\x00E7\x00E3o SHA-256 de flcoop-windows-x64.zip. Mantendo vers\x00E3o atual.",
+                    L"flcoop", MB_OK | MB_ICONWARNING);
+        return 0;
+    }
+
+    if (!flim_extract_zip(zipPath, updDir)) {
+        free(sums);
+        flim_cleanup_upd_dir(updDir);
+        MessageBoxW(NULL, L"Falha ao extrair flcoop-windows-x64.zip. Mantendo vers\x00E3o atual.",
+                    L"flcoop", MB_OK | MB_ICONWARNING);
+        return 0;
+    }
+
+    wchar_t extExe[MAX_PATH * 2], extDll[MAX_PATH * 2], extSrv[MAX_PATH * 2];
     swprintf_s(extExe, MAX_PATH * 2, L"%s\\flcoop.exe", updDir);
     swprintf_s(extDll, MAX_PATH * 2, L"%s\\flcoop_engine.dll", updDir);
     swprintf_s(extSrv, MAX_PATH * 2, L"%s\\flcoop-server.exe", updDir);
 
-    sums = flim_read_text_file(sumsPath);
-    if (!sums || !flim_find_sha256(sums, "flcoop.exe", expExe) ||
+    if (!flim_find_sha256(sums, "flcoop.exe", expExe) ||
         !flim_find_sha256(sums, "flcoop_engine.dll", expDll) ||
         !flim_is_valid_pe(extExe) || !flim_is_valid_pe(extDll) ||
         !flim_sha256_file(extExe, gotExe) || !flim_sha256_file(extDll, gotDll) ||

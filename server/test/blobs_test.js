@@ -21,6 +21,7 @@ const srv = spawn(process.execPath, [path.join(__dirname, "..", "dist", "server.
     FLIM_MAX_CONNS_PER_IP: "100",
     FLIM_BLOB_DIR: BLOB_DIR,
     FLIM_BLOB_SESSION_MAX: String(256 * 1024),
+    FLIM_BLOB_STORE_MAX: String(256 * 1024),
   },
   stdio: "ignore",
 });
@@ -118,6 +119,38 @@ function hostSession(name) {
 
   const health = await httpReq("GET", "/health");
   ok(!srvExited && health.status === 200, "server stays alive after concurrent GET + file delete/dropBlobs");
+
+  // 4. Phase 0: inFlightBytes prevents concurrent PUTs from exceeding STORE_MAX (256 KB)
+  const { ws: ws2, blobKey: blobKey2 } = await hostSession("HostB");
+  const bigA = crypto.randomBytes(160 * 1024);
+  const hexA = crypto.createHash("sha256").update(bigA).digest("hex");
+  const bigB = crypto.randomBytes(160 * 1024);
+  const hexB = crypto.createHash("sha256").update(bigB).digest("hex");
+
+  let secondStatus = 0;
+  await new Promise((resolve) => {
+    const reqA = http.request({
+      hostname: "127.0.0.1",
+      port: PORT,
+      method: "PUT",
+      path: `/blob/${hexA}`,
+      headers: { "x-flim-key": blobKey2, "content-length": bigA.length },
+    });
+    reqA.on("error", () => {});
+    reqA.write(bigA.subarray(0, 16 * 1024));
+    setTimeout(async () => {
+      const resB = await httpReq("PUT", `/blob/${hexB}`, { "x-flim-key": blobKey2, "content-length": bigB.length }, bigB);
+      secondStatus = resB.status;
+      reqA.destroy();
+      resolve();
+    }, 80);
+  });
+  ok(secondStatus === 507, "concurrent PUT exceeding STORE_MAX with inFlightBytes refused with 507");
+
+  await sleep(150);
+  const afterRelease = await httpReq("PUT", `/blob/${hexB}`, { "x-flim-key": blobKey2, "content-length": bigB.length }, bigB);
+  ok(afterRelease.status === 201, "inFlightBytes released after aborted PUT allows subsequent 160KB upload");
+  ws2.send(JSON.stringify({ t: "bye" }));
 
   srv.kill();
   process.exit(failed ? 1 : 0);

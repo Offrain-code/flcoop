@@ -21,7 +21,7 @@ static const wchar_t *DEFAULT_FL_DIR = L"C:\\Program Files (x86)\\Image-Line\\FL
 static void fail_box(HWND owner, const wchar_t *fmt, ...) {
     wchar_t msg[1024];
     va_list ap; va_start(ap, fmt); vswprintf_s(msg, 1024, fmt, ap); va_end(ap);
-    MessageBoxW(owner, msg, L"flim", MB_OK | MB_ICONERROR);
+    MessageBoxW(owner, msg, L"flcoop", MB_OK | MB_ICONERROR);
 }
 
 // File version a.b.c.d of an exe/dll; 0 if it has none.

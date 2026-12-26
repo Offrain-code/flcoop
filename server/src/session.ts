@@ -857,8 +857,13 @@ export class Session {
         target.role = "leader";
         this.leaderId = target.user.id;
         this.leaderResumeToken = crypto.randomBytes(32).toString("hex");
+        let exHostTok = this.memberResumeTokens.get(from.user.id);
+        if (!exHostTok) {
+          exHostTok = crypto.randomBytes(24).toString("hex");
+          this.memberResumeTokens.set(from.user.id, exHostTok);
+        }
         send(target.ws, { t: "role_change", role: "leader", resume: this.leaderResumeToken, by: from.user.name });
-        send(from.ws, { t: "role_change", role: "member", by: from.user.name });
+        send(from.ws, { t: "role_change", role: "member", resume: exHostTok, by: from.user.name });
         this.pushHistory(from.user.name, from.user.color ?? "", `transferiu o host para ${target.user.name}`);
         this.broadcast({ t: "presence", peers: this.peers() });
         this.broadcastCoopState();

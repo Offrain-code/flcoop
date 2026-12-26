@@ -117,6 +117,19 @@ function client(name, idOverride) {
   const claimsState = await hostGoodResume.waitLast((m) => m.t === "coop_state" && m.claims && m.claims.some((c) => c.key === "k69"));
   ok(Boolean(claimsState && claimsState.claims.length === 64), "claims map is capped at 64 entries");
 
+  // 5. Phase 0: host.transfer issues member resume token to ex-host so they can auto-reconnect without password
+  hostGoodResume.send({ t: "coop", action: "host.transfer", data: { targetId: goodGuest.user.id } });
+  const exHostRole = await hostGoodResume.waitLast((m) => m.t === "role_change" && m.role === "member");
+  const newHostRole = await guestBack.waitLast((m) => m.t === "role_change" && m.role === "leader");
+  ok(Boolean(exHostRole && exHostRole.resume && newHostRole && newHostRole.resume), "host.transfer sends resume tokens to both new host and ex-host");
+
+  hostGoodResume.ws.close();
+  await sleep(100);
+  const exHostBack = client("Host", host.user.id); await exHostBack.open;
+  exHostBack.send({ t: "join", user: exHostBack.user, session: "01", password: "", resume: exHostRole.resume, ver: "26.12.09" });
+  const exHostBackW = await exHostBack.waitLast((m) => m.t === "welcome");
+  ok(Boolean(exHostBackW && exHostBackW.role === "member"), "ex-host reconnected via member resume token after host.transfer");
+
   srv.kill();
   process.exit(failed ? 1 : 0);
 })();
