@@ -5753,6 +5753,11 @@ static HWND cursor_window(const char *id, const char *name) {
     return h;
 }
 
+// Keep all canvas overlays below the HUD (g_netBar) and above FL Studio.
+static HWND overlay_z_after(void) {
+    return (g_netBar && IsWindow(g_netBar) && IsWindowVisible(g_netBar)) ? g_netBar : HWND_TOP;
+}
+
 // Main thread (net bar timer): place, show or hide every peer's arrow.
 static void cursor_update(void) {
     DWORD now = GetTickCount();
@@ -5811,7 +5816,7 @@ static void cursor_update(void) {
         }
         if (s.x != c->lastSx || s.y != c->lastSy || !IsWindowVisible(c->ov)) {
             c->lastSx = s.x; c->lastSy = s.y;
-            SetWindowPos(c->ov, HWND_TOP, s.x, s.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            SetWindowPos(c->ov, overlay_z_after(), s.x, s.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
     }
     LeaveCriticalSection(&g_netTextLock);
@@ -6117,7 +6122,7 @@ static void glow_paint(int pl, DWORD now) {
         UpdateLayeredWindow(w, NULL, &org, &sz, g_glowDC[pl], &src, 0, &bf, ULW_ALPHA);
         SelectObject(g_glowDC[pl], ob);
         if (!IsWindowVisible(w)) ShowWindow(w, SW_SHOWNOACTIVATE);
-        SetWindowPos(w, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(w, overlay_z_after(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 }
 
@@ -6267,7 +6272,7 @@ static void param_pill_update(DWORD now) {
     if (age > PILL_MS - 300) alpha = alpha * (int)(PILL_MS - age) / 300;
     if (alpha < 10) alpha = 10;
     SetLayeredWindowAttributes(g_paramPillWnd, 0, (BYTE)alpha, LWA_ALPHA);
-    SetWindowPos(g_paramPillWnd, HWND_TOP, x, y, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(g_paramPillWnd, overlay_z_after(), x, y, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(g_paramPillWnd, NULL, FALSE);
 }
 
@@ -6381,7 +6386,7 @@ static void radar_update(DWORD now) {
     if (age > RADAR_MS - 350) alpha = alpha * (int)(RADAR_MS - age) / 350;
     if (alpha < 15) alpha = 15;
     SetLayeredWindowAttributes(g_radarWnd, 0, (BYTE)alpha, LWA_ALPHA);
-    SetWindowPos(g_radarWnd, HWND_TOP, x, y, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(g_radarWnd, overlay_z_after(), x, y, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(g_radarWnd, NULL, FALSE);
 }
 
@@ -6502,7 +6507,7 @@ static void frame_paint(FrameGlow *f, DWORD now) {
         UpdateLayeredWindow(f->ov, sdc, &org, &sz, mdc, &src, 0, &bf, ULW_ALPHA);
         SelectObject(mdc, ob);
         if (!IsWindowVisible(f->ov)) ShowWindow(f->ov, SW_SHOWNOACTIVATE);
-        SetWindowPos(f->ov, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(f->ov, overlay_z_after(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
     DeleteObject(bmp);
     DeleteDC(mdc);
@@ -7606,7 +7611,7 @@ static void zone_fill_update(DWORD now) {
     HGDIOBJ ob = SelectObject(g_zoneFillDC, g_zoneFillBmp);
     UpdateLayeredWindow(w, NULL, &org, &sz, g_zoneFillDC, &src, 0, &bf, ULW_ALPHA);
     SelectObject(g_zoneFillDC, ob);
-    SetWindowPos(w, HWND_TOP, org.x, org.y, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE);
+    SetWindowPos(w, overlay_z_after(), org.x, org.y, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE);
 }
 
 static void fx_draw_note_tip(HDC dc, HFONT f, int cx, int bottomY, int maxW, const wchar_t *txt,
@@ -8056,7 +8061,7 @@ static void pin_ping_update(int pl, DWORD now) {
     ClientToScreen(g.h, &org);
     UpdateLayeredWindow(w, NULL, &org, &sz, g_ppDC[pl], &src, 0, &bf, ULW_ALPHA);
     SelectObject(g_ppDC[pl], oldBmp);
-    SetWindowPos(w, HWND_TOP, org.x, org.y, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE);
+    SetWindowPos(w, overlay_z_after(), org.x, org.y, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE);
 }
 
 static LRESULT CALLBACK fx_wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
@@ -8417,7 +8422,7 @@ static void fx_paint_ed(int pl, DWORD now) {
     if (!(w = fx_window(pl))) return;
     ClientToScreen(g.h, &org);
     org.x += g.L; org.y += g.T;
-    SetWindowPos(w, HWND_TOP, org.x, org.y, g.W, g.H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(w, overlay_z_after(), org.x, org.y, g.W, g.H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     InvalidateRect(w, NULL, FALSE);
 }
 
@@ -8436,7 +8441,7 @@ static void fx_update(void) {
         if (dw) {
             RECT r = g_noteDelWantRc[pick];
             g_noteDelId = g_noteDelWantId[pick];
-            SetWindowPos(dw, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top,
+            SetWindowPos(dw, overlay_z_after(), r.left, r.top, r.right - r.left, r.bottom - r.top,
                          SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
     } else if (g_noteDelWnd && IsWindowVisible(g_noteDelWnd)) {
@@ -8453,7 +8458,7 @@ static void fx_update(void) {
             if (zw) {
                 RECT r = g_zoneDelWantRc[zpick];
                 g_zoneDelId = g_zoneDelWantId[zpick];
-                SetWindowPos(zw, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                SetWindowPos(zw, overlay_z_after(), r.left, r.top, r.right - r.left, r.bottom - r.top,
                              SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
         } else if (g_zoneDelWnd && IsWindowVisible(g_zoneDelWnd)) {
