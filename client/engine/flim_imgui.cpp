@@ -762,7 +762,7 @@ extern "C" int flim_imgui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 extern "C" int flim_imgui_can_drag_header(int x, int y) {
-    if (!g_initOk || y < 0 || y >= g_hdrHeight) return 0;
+    if (!g_initOk || flim_imgui_has_popup() || y < 0 || y >= g_hdrHeight) return 0;
     for (int i = 0; i < g_hdrBtnCount; i++) {
         if (x >= g_hdrBtnRects[i].left && x <= g_hdrBtnRects[i].right &&
             y >= g_hdrBtnRects[i].top  && y <= g_hdrBtnRects[i].bottom) {
@@ -3162,6 +3162,9 @@ extern "C" int flim_imgui_render(const FlimImGuiCtx *ctx) {
     ImGuiWindowFlags wflags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                               ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
                               ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar;
+    if (flim_imgui_has_popup()) {
+        wflags |= ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoBringToFrontOnFocus;
+    }
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ctx->expanded ? ImVec2(14.0f, 10.0f) : ImVec2(10.0f, 6.0f));
     ImGui::Begin("##flim_hud", nullptr, wflags);
