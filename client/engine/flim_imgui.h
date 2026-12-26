@@ -77,6 +77,9 @@ typedef struct {
     char *hkClaim;
     char *hkNote;
     int  *showGridNotes;
+    // Phase 3: Visual intensity (0=Completo, 1=Sutil, 2=Modo Foco) & Follow mode
+    int  *visualMode;
+    const char *followPeerId;
     // Phase 1B: Drift Check, Sample Transfer Progress & Local Host Watchdog
     int syncState;          // 0=Sincronizado, 1=Ajustando, 2=Divergencia
     const char *syncDetail;
@@ -93,6 +96,10 @@ typedef struct {
     void (*on_save_hotkeys)(char hud, char chat, char claim, char note);
     void (*on_toggle_grid_notes)(int show);
     void (*on_jump_zone)(int scope, int arr, int pat, int barStart, int trackStart);
+    int  (*get_peer_loc)(const char *peerId, char *outBuf, int cap);
+    void (*on_set_visual_mode)(int mode);
+    void (*on_jump_peer)(const char *peerId);
+    void (*on_toggle_follow_peer)(const char *peerId);
 } FlimImGuiCtx;
 
 int  flim_imgui_init(HWND hwnd, int w, int h);

@@ -22,6 +22,8 @@ static char g_hkChat  = 'T';
 static char g_hkClaim = 'K';
 static char g_hkNote  = 'N';
 static int  g_showGridNotes = 1;     // 1 = show discreet Sticky Note pins on grid
+static int  g_visualMode    = 0;     // 0 = Completo, 1 = Sutil, 2 = Modo Foco
+static char g_followPeerId[64] = ""; // peer ID currently followed (empty = off)
 
 // U9: Lag-aware turn-taking nudge (>150ms for >=10s)
 static ULONGLONG g_highPingSince     = 0;
@@ -48,6 +50,8 @@ static void hk_load_prefs(void) {
     flimcfg_get(L"hk_note",  v, 16); g_hkNote  = hk_clean_char(v, 'N');
     flimcfg_get(L"show_notes", v, 16);
     g_showGridNotes = (v[0] == L'0') ? 0 : 1;
+    flimcfg_get(L"visual_mode", v, 16);
+    g_visualMode = (v[0] == L'1') ? 1 : (v[0] == L'2') ? 2 : 0;
 }
 
 static void hk_save_prefs(void) {
@@ -58,6 +62,7 @@ static void hk_save_prefs(void) {
     v[0] = (wchar_t)g_hkClaim; flimcfg_set(L"hk_claim", v);
     v[0] = (wchar_t)g_hkNote;  flimcfg_set(L"hk_note",  v);
     flimcfg_set(L"show_notes", g_showGridNotes ? L"1" : L"0");
+    flimcfg_set(L"visual_mode", g_visualMode == 1 ? L"1" : g_visualMode == 2 ? L"2" : L"0");
 }
 
 static void profile_color_sync_hex(void) {

@@ -3048,6 +3048,12 @@ static void fx_cleanup_windows(void);
 static void fx_trigger_ping(void);
 static void fx_poll_ctrl_alt_mouse(int dPing, int prevPing);
 static void fx_zone_jump(int scope, int arr, int pat, int barStart, int trackStart);
+static void fx_jump_to(int pl, int ctx, int tick, int track);
+static int  fx_get_peer_loc(const char *peerId, char *outBuf, int cap);
+static void fx_jump_peer(const char *peerId);
+static void fx_toggle_follow_peer(const char *peerId);
+static void follow_update(void);
+static void param_pill_record(uint32_t id, uint32_t v, const char *fromId, COLORREF clr);
 static void fx_open_cursor_chat(void);
 static void fx_toggle_claim(void);
 static void fx_open_sticky_note(void);
@@ -3094,6 +3100,23 @@ static void cb_imgui_jump_zone(int scope, int arr, int pat, int barStart, int tr
     fx_zone_jump(scope, arr, pat, barStart, trackStart);
 }
 
+static void cb_imgui_set_visual_mode(int mode) {
+    g_visualMode = (mode == 1) ? 1 : (mode == 2) ? 2 : 0;
+    hk_save_prefs();
+}
+
+static int cb_imgui_get_peer_loc(const char *peerId, char *outBuf, int cap) {
+    return fx_get_peer_loc(peerId, outBuf, cap);
+}
+
+static void cb_imgui_jump_peer(const char *peerId) {
+    fx_jump_peer(peerId);
+}
+
+static void cb_imgui_toggle_follow_peer(const char *peerId) {
+    fx_toggle_follow_peer(peerId);
+}
+
 static void bar_render_imgui(HWND h) {
     if (!g_imguiReady || !h || g_modalOpen || g_hudDragging) return;
     char stUtf8[192] = "";
@@ -3135,6 +3158,8 @@ static void bar_render_imgui(HWND h) {
     ctx.hkClaim = &g_hkClaim;
     ctx.hkNote = &g_hkNote;
     ctx.showGridNotes = &g_showGridNotes;
+    ctx.visualMode = &g_visualMode;
+    ctx.followPeerId = g_followPeerId;
     ctx.syncState = syncStateCopy;
     ctx.syncDetail = syncDetCopy;
     ctx.xferActive = (int)g_xferActive;
@@ -3149,6 +3174,10 @@ static void bar_render_imgui(HWND h) {
     ctx.on_save_hotkeys = cb_imgui_save_hotkeys;
     ctx.on_toggle_grid_notes = cb_imgui_toggle_grid_notes;
     ctx.on_jump_zone = cb_imgui_jump_zone;
+    ctx.get_peer_loc = cb_imgui_get_peer_loc;
+    ctx.on_set_visual_mode = cb_imgui_set_visual_mode;
+    ctx.on_jump_peer = cb_imgui_jump_peer;
+    ctx.on_toggle_follow_peer = cb_imgui_toggle_follow_peer;
 
     int act = flim_imgui_render(&ctx);
     if (act != FLIM_ACT_NONE) PostMessageW(h, WM_FLIM_UI_ACTION, (WPARAM)act, 0);
@@ -3844,7 +3873,7 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (g_modalOpen) return 0;
         if (wp == CUR_TIMER) {
-            if (g_netState == NET_ON) { cursor_update(); glow_update(); fx_update(); }
+            if (g_netState == NET_ON) { cursor_update(); glow_update(); fx_update(); follow_update(); }
             {   // 60Hz hotkey polling (responsive, zero conflict with FL Studio)
                 static int prevHud = 0, prevPing = 0, prevChat = 0, prevClaim = 0, prevNote = 0;
                 int ctrlAlt = (GetAsyncKeyState(VK_CONTROL) < 0) && (GetAsyncKeyState(VK_MENU) < 0);
@@ -5239,6 +5268,7 @@ typedef struct { HWND h; int L, T, W, H, hs, vs, topkey, keyh; double tpp; char 
 typedef struct {
     char id[64]; char w[4]; int p, x, y, why; DWORD at; HWND ov; char name[64];
     double rx, ry; int hasPos, lastSx, lastSy;
+    char act[16]; DWORD actAt;
 } PeerCursor;
 static PeerCursor g_cur[FOCUS_MAX];
 static int g_curNoCover = 0;               // FLIM_CURSOR_NOCOVER=1 (tests): show arrows even where FL is covered
@@ -5362,6 +5392,21 @@ static void on_cursor(const char *m) {
         c->w[0] = on ? 'p' : 0; c->w[1] = on ? w[6] : 0; c->w[2] = 0;
         c->p = p; c->x = x; c->y = y; c->at = GetTickCount();
         if (switched) { c->rx = (double)x; c->ry = (double)y; c->hasPos = on; }
+    }
+    LeaveCriticalSection(&g_netTextLock);
+}
+
+static void peer_note_activity(const char *id, const char *act) {
+    int i;
+    DWORD now = GetTickCount();
+    if (!id || !id[0] || !act || !act[0]) return;
+    EnterCriticalSection(&g_netTextLock);
+    for (i = 0; i < g_ncur; i++) {
+        if (strcmp(g_cur[i].id, id) == 0) {
+            strncpy_s(g_cur[i].act, sizeof(g_cur[i].act), act, _TRUNCATE);
+            g_cur[i].actAt = now;
+            break;
+        }
     }
     LeaveCriticalSection(&g_netTextLock);
 }
@@ -5505,16 +5550,23 @@ static void cursor_update(void) {
         q = strchr(p, '"');
         if (!q || q - p >= (int)sizeof(name)) continue;
         memcpy(name, p, q - p); name[q - p] = 0;
-        if (c->ov && strcmp(name, c->name) != 0) { DestroyWindow(c->ov); c->ov = NULL; }   // renamed: new label size
-        if (!c->ov) {
-            strcpy_s(c->name, sizeof(c->name), name);
-            if (!(c->ov = cursor_window(c->id, name))) continue;
-            c->lastSx = -99999; c->lastSy = -99999;
-        } else {
-            COLORREF wantClr = cursor_color(c->id);
-            if ((COLORREF)GetWindowLongPtrW(c->ov, GWLP_USERDATA) != wantClr) {
-                SetWindowLongPtrW(c->ov, GWLP_USERDATA, (LONG_PTR)wantClr);
-                InvalidateRect(c->ov, NULL, FALSE);
+        {
+            char disp[88];
+            if (g_visualMode != 2 && c->act[0] && now - c->actAt < 2500)
+                sprintf_s(disp, sizeof(disp), "%s \xC2\xB7 %s", name, c->act);
+            else
+                strncpy_s(disp, sizeof(disp), name, _TRUNCATE);
+            if (c->ov && strcmp(disp, c->name) != 0) { DestroyWindow(c->ov); c->ov = NULL; }   // renamed or activity tag changed
+            if (!c->ov) {
+                strncpy_s(c->name, sizeof(c->name), disp, _TRUNCATE);
+                if (!(c->ov = cursor_window(c->id, disp))) continue;
+                c->lastSx = -99999; c->lastSy = -99999;
+            } else {
+                COLORREF wantClr = cursor_color(c->id);
+                if ((COLORREF)GetWindowLongPtrW(c->ov, GWLP_USERDATA) != wantClr) {
+                    SetWindowLongPtrW(c->ov, GWLP_USERDATA, (LONG_PTR)wantClr);
+                    InvalidateRect(c->ov, NULL, FALSE);
+                }
             }
         }
         if (s.x != c->lastSx || s.y != c->lastSy || !IsWindowVisible(c->ov)) {
@@ -5525,18 +5577,55 @@ static void cursor_update(void) {
     LeaveCriticalSection(&g_netTextLock);
 }
 
-// ---- what the others just changed: a glow in their color that fades out ----
-// Notes (piano roll) and clips (playlist) another person added or changed get a filled rectangle in
-// that person's color over our editor, fading from GLOW_ALPHA to nothing in GLOW_MS. One click-through
-// per-pixel-alpha window per editor, owned by FL's main form, sized to the editor's grid.
-#define GLOW_MS     1500
-#define GLOW_ALPHA  170
-#define GLOW_MAX    256
-typedef struct { int pl, ctx, x0, x1, y; COLORREF c; DWORD at; } Glow;   // x: ticks; y: key (pr) / track (pl)
-static Glow g_glow[GLOW_MAX];
-static int  g_nglow = 0;                    // guarded by g_netTextLock
-static HWND g_glowWnd[2];
-static char g_lastFrom[64];                 // who sent the op being applied (recv thread)
+// ---- Phase 3: Visual Changes (Ease-out Glow + Ghost removals + Live Param Pill + Edge Radar) ----
+#define GLOW_MS       1600
+#define GLOW_GHOST_MS 1000
+#define GLOW_TAG_MS   1500
+#define GLOW_MAX      256
+#define PILL_MS       1500
+#define RADAR_MS      3000
+
+typedef struct {
+    int pl, ctx, x0, x1, y;
+    int kind;          // 0 = added/edited glow, 1 = ghost removal
+    COLORREF c;
+    DWORD at;
+    char by[32];
+} Glow;
+
+static Glow      g_glow[GLOW_MAX];
+static int       g_nglow = 0;               // guarded by g_netTextLock
+static HWND      g_glowWnd[2] = { NULL, NULL };
+static HDC       g_glowDC[2] = { NULL, NULL };
+static HBITMAP   g_glowBmp[2] = { NULL, NULL };
+static uint32_t *g_glowBits[2] = { NULL, NULL };
+static int       g_glowW[2] = { 0, 0 }, g_glowH[2] = { 0, 0 };
+static char      g_lastFrom[64];            // who sent the op being applied (recv thread)
+
+// Live Param Pill state (Knobs, Mixer, Plugins)
+typedef struct {
+    int active;
+    char who[32];
+    char target[48];
+    int pct;
+    COLORREF c;
+    DWORD at;
+} ParamPillState;
+static ParamPillState g_paramPill = { 0 };
+static HWND           g_paramPillWnd = NULL;
+
+// Edge Radar state (off-viewport peer edits, clickable to jump)
+typedef struct {
+    int active;
+    int pl, ctx, tick, track;
+    int dir;           // 0 = right, 1 = left, 2 = other pattern / top
+    char text[96];
+    COLORREF c;
+    DWORD at;
+} RadarState;
+static RadarState g_radar = { 0 };
+static HWND       g_radarWnd = NULL;
+static int        g_radarHover = 0;
 
 // Recv thread: remember the sender of the op that is about to be queued.
 static void glow_note_sender(const char *m) {
@@ -5546,25 +5635,83 @@ static void glow_note_sender(const char *m) {
     g_lastFrom[i] = 0;
 }
 
-static void glow_add(int pl, int ctx, int x0, int x1, int y, const char *from) {
+static void radar_maybe_record(int pl, int ctx, int x0, int y, const char *who, COLORREF c, int kind) {
+    EdGeom g;
+    int bar = x0 >= 0 ? (x0 / 384 + 1) : 1;
+    int dir = -1;
+    char msg[96] = "";
+    if (g_visualMode == 2) return;
+    if (pl == 0 && ctx != cur_pat()) {
+        dir = 2;
+        sprintf_s(msg, sizeof(msg), "%s %s no Pat %d", who, kind ? "apagou" : "editou", ctx);
+    } else if (ed_geom(pl, &g)) {
+        int px0 = (int)(x0 / g.tpp) - g.hs;
+        if (px0 < -24) {
+            dir = 1;
+            sprintf_s(msg, sizeof(msg), "<- %s %s no c. %d", who, kind ? "apagou" : "editou", bar);
+        } else if (px0 > g.W + 24) {
+            dir = 0;
+            sprintf_s(msg, sizeof(msg), "%s %s no c. %d ->", who, kind ? "apagou" : "editou", bar);
+        } else if (pl == 1) {
+            int top = 0, hh = 0;
+            if (trk_rows(g.arr, y, &top, &hh)) {
+                int py0 = top - g.vs;
+                if (py0 + hh < 0 || py0 > g.H) {
+                    dir = 2;
+                    sprintf_s(msg, sizeof(msg), "%s %s na Trk %d · c. %d", who, kind ? "apagou" : "editou", y, bar);
+                }
+            }
+        }
+    }
+    if (dir < 0 || !msg[0]) return;
+    EnterCriticalSection(&g_netTextLock);
+    g_radar.active = 1;
+    g_radar.pl = pl;
+    g_radar.ctx = ctx;
+    g_radar.tick = x0;
+    g_radar.track = pl ? y : 1;
+    g_radar.dir = dir;
+    strncpy_s(g_radar.text, sizeof(g_radar.text), msg, _TRUNCATE);
+    g_radar.c = c;
+    g_radar.at = GetTickCount();
+    LeaveCriticalSection(&g_netTextLock);
+}
+
+static void glow_add_kind(int pl, int ctx, int x0, int x1, int y, const char *from, int kind) {
     DWORD now = GetTickCount();
     int i, k = -1;
+    char who[32] = "";
+    COLORREF clr = cursor_color(from && from[0] ? from : "?");
+    if (from && from[0]) {
+        peer_name(from, who, sizeof(who));
+        peer_note_activity(from, pl ? "clip" : "notas");
+    }
+    if (!who[0]) strcpy_s(who, sizeof(who), "Peer");
     EnterCriticalSection(&g_netTextLock);
-    for (i = 0; i < g_nglow; i++) if (now - g_glow[i].at >= GLOW_MS) { k = i; break; }   // reuse an expired one
+    for (i = 0; i < g_nglow; i++) {
+        DWORD dur = g_glow[i].kind ? GLOW_GHOST_MS : GLOW_MS;
+        if (now - g_glow[i].at >= dur) { k = i; break; }
+    }
     if (k < 0 && g_nglow < GLOW_MAX) k = g_nglow++;
     if (k >= 0) {
         Glow *g = &g_glow[k];
         g->pl = pl; g->ctx = ctx; g->x0 = x0; g->x1 = x1 > x0 ? x1 : x0 + 1; g->y = y;
-        g->c = cursor_color(from && from[0] ? from : "?"); g->at = now;
+        g->kind = kind; g->c = clr; g->at = now;
+        strncpy_s(g->by, sizeof(g->by), who, _TRUNCATE);
     }
     LeaveCriticalSection(&g_netTextLock);
+    radar_maybe_record(pl, ctx, x0, y, who, clr, kind);
 }
 
-// Main thread: the records of a group that are new / changed after a remote apply glow.
-// old/now: grp_sorted lists of that group before and after (records of other groups are skipped).
+static void glow_add(int pl, int ctx, int x0, int x1, int y, const char *from) {
+    glow_add_kind(pl, ctx, x0, x1, y, from, 0);
+}
+
+// Main thread: highlight added/changed records (glow) AND removed records (ghost outline).
 static void glow_changed(int isPat, int idx, unsigned grp, const unsigned char *old, unsigned no, const unsigned char *now, unsigned nn) {
     size_t sz = isPat ? NOTE_SIZE : CLIP_SIZE;
     unsigned i, j;
+    // Added / modified records -> ease-out glow
     for (i = 0; i < nn; i++) {
         const unsigned char *r = now + i * sz;
         int seen = 0;
@@ -5574,8 +5721,30 @@ static void glow_changed(int isPat, int idx, unsigned grp, const unsigned char *
         {
             int pos = *(const int32_t *)r, len = *(const int32_t *)(r + 8);
             if (len <= 0) len = 96;
-            if (isPat) glow_add(0, idx, pos, pos + len, *(const uint16_t *)(r + 12), g_lastFrom);
-            else glow_add(1, idx, pos, pos + len, 500 - (int)*(const uint16_t *)(r + CLIP_GRP_OFS), g_lastFrom);
+            if (isPat) glow_add_kind(0, idx, pos, pos + len, *(const uint16_t *)(r + 12), g_lastFrom, 0);
+            else glow_add_kind(1, idx, pos, pos + len, 500 - (int)*(const uint16_t *)(r + CLIP_GRP_OFS), g_lastFrom, 0);
+        }
+    }
+    // Removed records -> Ghost effect (dashed outline + shrink + fade in 1000 ms)
+    for (i = 0; i < no; i++) {
+        const unsigned char *r = old + i * sz;
+        int stillThere = 0;
+        if (grp_of(r, isPat) != grp) continue;
+        {
+            int pos = *(const int32_t *)r;
+            int yv = isPat ? (int)*(const uint16_t *)(r + 12) : (500 - (int)*(const uint16_t *)(r + CLIP_GRP_OFS));
+            for (j = 0; j < nn && !stillThere; j++) {
+                const unsigned char *rn = now + j * sz;
+                if (rec_cmp(rn, r, sz) == 0) { stillThere = 1; break; }
+                int p2 = *(const int32_t *)rn;
+                int y2 = isPat ? (int)*(const uint16_t *)(rn + 12) : (500 - (int)*(const uint16_t *)(rn + CLIP_GRP_OFS));
+                if (p2 == pos && y2 == yv) { stillThere = 1; break; } // modified in place, not deleted
+            }
+            if (!stillThere) {
+                int len = *(const int32_t *)(r + 8);
+                if (len <= 0) len = 96;
+                glow_add_kind(isPat ? 0 : 1, idx, pos, pos + len, yv, g_lastFrom, 1);
+            }
         }
     }
 }
@@ -5594,19 +5763,22 @@ static HWND glow_window(int pl) {
     return g_glowWnd[pl];
 }
 
-// Main thread (net bar timer): draw the live glows of one editor; hide its window when none.
+// Main thread (net bar timer): persistent 32-bit DIB ease-out glow + dashed ghost removals.
 static void glow_paint(int pl, DWORD now) {
     EdGeom g;
     HWND w;
     POINT org = { 0, 0 };
     int i, any = 0, ctx = pl ? cur_arr() : cur_pat();
-    uint32_t *px;
-    BITMAPINFO bi;
-    HBITMAP bmp;
-    HDC sdc, mdc;
+    if (g_visualMode == 2) {
+        if (g_glowWnd[pl] && IsWindowVisible(g_glowWnd[pl])) ShowWindow(g_glowWnd[pl], SW_HIDE);
+        return;
+    }
     if (!g_glowWnd[pl] && !g_nglow) return;
     EnterCriticalSection(&g_netTextLock);
-    for (i = 0; i < g_nglow; i++) if (g_glow[i].pl == pl && g_glow[i].ctx == ctx && now - g_glow[i].at < GLOW_MS) any = 1;
+    for (i = 0; i < g_nglow; i++) {
+        DWORD dur = g_glow[i].kind ? GLOW_GHOST_MS : GLOW_MS;
+        if (g_glow[i].pl == pl && g_glow[i].ctx == ctx && now - g_glow[i].at < dur) { any = 1; break; }
+    }
     LeaveCriticalSection(&g_netTextLock);
     if (!any || !ed_geom(pl, &g) || g_netState != NET_ON || IsIconic(g_mainForm)) {
         if (g_glowWnd[pl] && IsWindowVisible(g_glowWnd[pl])) ShowWindow(g_glowWnd[pl], SW_HIDE);
@@ -5615,65 +5787,365 @@ static void glow_paint(int pl, DWORD now) {
     if (!(w = glow_window(pl))) return;
     ClientToScreen(g.h, &org);
     org.x += g.L; org.y += g.T;
-    memset(&bi, 0, sizeof(bi));
-    bi.bmiHeader.biSize = sizeof(bi.bmiHeader); bi.bmiHeader.biWidth = g.W; bi.bmiHeader.biHeight = -g.H;
-    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
-    sdc = GetDC(NULL);
-    mdc = CreateCompatibleDC(sdc);
-    bmp = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
-    if (!bmp) { DeleteDC(mdc); ReleaseDC(NULL, sdc); return; }
-    memset(px, 0, (size_t)g.W * g.H * 4);
+
+    // Persistent DIBSection per editor: reallocate only when grid dimensions change.
+    if (!g_glowDC[pl] || !g_glowBmp[pl] || g_glowW[pl] != g.W || g_glowH[pl] != g.H) {
+        HDC sdc = GetDC(NULL);
+        if (!g_glowDC[pl]) g_glowDC[pl] = CreateCompatibleDC(sdc);
+        if (g_glowBmp[pl]) { DeleteObject(g_glowBmp[pl]); g_glowBmp[pl] = NULL; g_glowBits[pl] = NULL; }
+        BITMAPINFO bi; memset(&bi, 0, sizeof(bi));
+        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+        bi.bmiHeader.biWidth = g.W;
+        bi.bmiHeader.biHeight = -g.H;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        g_glowBmp[pl] = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, (void **)&g_glowBits[pl], NULL, 0);
+        ReleaseDC(NULL, sdc);
+        g_glowW[pl] = g.W; g_glowH[pl] = g.H;
+    }
+    if (!g_glowBmp[pl] || !g_glowBits[pl]) return;
+    uint32_t *px = g_glowBits[pl];
+    memset(px, 0, (size_t)g.W * (size_t)g.H * 4);
+
+    double modeScale = (g_visualMode == 1) ? 0.55 : 1.0;
     EnterCriticalSection(&g_netTextLock);
     for (i = 0; i < g_nglow; i++) {
         Glow *e = &g_glow[i];
-        int x0, x1, y0, y1, x, y, a;
-        if (e->pl != pl || e->ctx != ctx || now - e->at >= GLOW_MS) continue;
-        a = GLOW_ALPHA * (int)(GLOW_MS - (now - e->at)) / GLOW_MS;
+        DWORD dur = e->kind ? GLOW_GHOST_MS : GLOW_MS;
+        DWORD age = now - e->at;
+        int x0, x1, y0, y1, x, y;
+        if (e->pl != pl || e->ctx != ctx || age >= dur) continue;
+        double t = (double)age / (double)dur;
+        double ease = (1.0 - t) * (1.0 - t); // smooth quadratic ease-out
         x0 = (int)(e->x0 / g.tpp) - g.hs; x1 = (int)(e->x1 / g.tpp) - g.hs;
         if (!pl) { y0 = (int)(((double)g.topkey - e->y) * g.keyh) - g.vs; y1 = y0 + g.keyh; }
         else { int top, h; if (!trk_rows(g.arr, e->y, &top, &h)) continue; y0 = top - g.vs; y1 = y0 + h; }
-        if (x1 - x0 < 3) x1 = x0 + 3;
-        if (!g_curNoCover) {                      // under a plugin window etc.: not drawn there
+        if (x1 - x0 < 4) x1 = x0 + 4;
+        if (e->kind == 1) {
+            // Subtle shrink for ghost removals
+            int sh = (int)(t * 3.0);
+            if (x1 - x0 > sh * 2 + 4) { x0 += sh; x1 -= sh; }
+            if (y1 - y0 > sh * 2 + 4) { y0 += sh; y1 -= sh; }
+        }
+        if (!g_curNoCover) {
             POINT c = { (x0 + x1) / 2 + g.L, (y0 + y1) / 2 + g.T };
             HWND hw;
             ClientToScreen(g.h, &c);
             hw = WindowFromPoint(c);
-            if (hw != g.h && !IsChild(g.h, hw)) continue;
+            if (hw != g.h && !IsChild(g.h, hw) && !wnd_class_is(hw, "FlimFx") && !wnd_class_is(hw, "FlimZoneFill")) continue;
         }
-        if (x0 < 0) x0 = 0;
-        if (y0 < 0) y0 = 0;
-        if (x1 > g.W) x1 = g.W;
-        if (y1 > g.H) y1 = g.H;
-        for (y = y0; y < y1; y++)
-            for (x = x0; x < x1; x++) {
-                uint32_t *p = &px[(size_t)y * g.W + x];
-                int edge = y == y0 || y == y1 - 1 || x == x0 || x == x1 - 1, aa = edge ? (a * 3 / 2 > 255 ? 255 : a * 3 / 2) : a;
-                if ((int)(*p >> 24) >= aa) continue;
-                // premultiplied BGRA
-                *p = ((uint32_t)aa << 24) | ((uint32_t)(GetRValue(e->c) * aa / 255) << 16) |
-                     ((uint32_t)(GetGValue(e->c) * aa / 255) << 8) | (uint32_t)(GetBValue(e->c) * aa / 255);
+        int cx0 = x0 < 0 ? 0 : x0, cy0 = y0 < 0 ? 0 : y0;
+        int cx1 = x1 > g.W ? g.W : x1, cy1 = y1 > g.H ? g.H : y1;
+        if (cx1 <= cx0 || cy1 <= cy0) continue;
+
+        int edgeA = (int)((e->kind ? 215.0 : 225.0) * ease * modeScale);
+        int fillA = (int)((e->kind ? 16.0 : 48.0) * ease * modeScale);
+        if (edgeA > 255) edgeA = 255;
+        if (fillA > 255) fillA = 255;
+        uint32_t rr = GetRValue(e->c), gg = GetGValue(e->c), bb = GetBValue(e->c);
+
+        for (y = cy0; y < cy1; y++) {
+            uint32_t *row = px + (size_t)y * (size_t)g.W;
+            int onYEdge = (y <= y0 + 1 || y >= y1 - 2);
+            for (x = cx0; x < cx1; x++) {
+                int onXEdge = (x <= x0 + 1 || x >= x1 - 2);
+                int isEdge = onXEdge || onYEdge;
+                int aa;
+                if (e->kind == 1) {
+                    if (isEdge) {
+                        int dash = ((x - x0) + (y - y0)) & 7;
+                        aa = (dash < 4) ? edgeA : 0;
+                    } else {
+                        aa = fillA;
+                    }
+                } else {
+                    aa = isEdge ? edgeA : fillA;
+                }
+                if (aa <= 0 || (int)(row[x] >> 24) >= aa) continue;
+                row[x] = ((uint32_t)aa << 24) | (((rr * (uint32_t)aa) / 255) << 16) |
+                         (((gg * (uint32_t)aa) / 255) << 8) | ((bb * (uint32_t)aa) / 255);
             }
+        }
     }
     LeaveCriticalSection(&g_netTextLock);
     {
-        HGDIOBJ ob = SelectObject(mdc, bmp);
+        HGDIOBJ ob = SelectObject(g_glowDC[pl], g_glowBmp[pl]);
         SIZE sz = { g.W, g.H };
         POINT src = { 0, 0 };
         BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
-        UpdateLayeredWindow(w, sdc, &org, &sz, mdc, &src, 0, &bf, ULW_ALPHA);
-        SelectObject(mdc, ob);
+        UpdateLayeredWindow(w, NULL, &org, &sz, g_glowDC[pl], &src, 0, &bf, ULW_ALPHA);
+        SelectObject(g_glowDC[pl], ob);
         if (!IsWindowVisible(w)) ShowWindow(w, SW_SHOWNOACTIVATE);
         SetWindowPos(w, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
-    DeleteObject(bmp);
-    DeleteDC(mdc);
-    ReleaseDC(NULL, sdc);
 }
 
-// Knobs: FL draws most of them itself (mixer strips, channel rack rows) and a plugin's own editor is
-// opaque to FL, so a knob someone else turned lights up the window it is in instead: that channel's
-// plugin / settings window or that effect's window when open, else the channel rack / mixer.
-// A frame plus a light tint in their color, fading like the notes. Main thread only.
+// ---- Live Param Pill (Knobs, Mixer, Plugins) ----
+static void param_pill_record(uint32_t id, uint32_t v, const char *fromId, COLORREF clr) {
+    char who[32] = "", target[48] = "";
+    int pct = 0;
+    if (IS_MUTE_ID(id)) return;
+    if (fromId && fromId[0]) {
+        peer_name(fromId, who, sizeof(who));
+        peer_note_activity(fromId, "param");
+    }
+    if (!who[0]) strcpy_s(who, sizeof(who), "Peer");
+
+    if (id < 0x40000000u) {
+        int ch = (int)(id >> 16) + 1;
+        uint32_t sub = id & 0xFFFFu;
+        if (sub == 0) sprintf_s(target, sizeof(target), "Canal %d · Vol", ch);
+        else if (sub == 1) sprintf_s(target, sizeof(target), "Canal %d · Pan", ch);
+        else if (sub >= REC_PLUG_FIRST) sprintf_s(target, sizeof(target), "Canal %d · Plugin", ch);
+        else sprintf_s(target, sizeof(target), "Canal %d · Param", ch);
+    } else if (id >= 0x70000000u) {
+        uint32_t ts = (id - 0x70000000u) >> 16;
+        int trk = (int)(ts >> 6);
+        int sl = (int)(ts & 63);
+        uint32_t sub = id & 0xFFFFu;
+        if (sub < REC_PLUG_FIRST) {
+            if (trk == 0) strcpy_s(target, sizeof(target), "Master · Mixer");
+            else sprintf_s(target, sizeof(target), "Mixer %d", trk);
+        } else {
+            if (trk == 0) sprintf_s(target, sizeof(target), "Master · FX %d", sl + 1);
+            else sprintf_s(target, sizeof(target), "Mixer %d · FX %d", trk, sl + 1);
+        }
+    } else {
+        strcpy_s(target, sizeof(target), "Projeto · Param");
+    }
+
+    if (v <= 12800u) pct = (int)((v * 100u) / 12800u);
+    else if (v <= 16384u) pct = (int)((v * 100u) / 16384u);
+    else if (v <= 65536u) pct = (int)((v * 100u) / 65536u);
+    else pct = (int)(v % 101u);
+    if (pct < 0) pct = 0; if (pct > 100) pct = 100;
+
+    EnterCriticalSection(&g_netTextLock);
+    g_paramPill.active = 1;
+    strncpy_s(g_paramPill.who, sizeof(g_paramPill.who), who, _TRUNCATE);
+    strncpy_s(g_paramPill.target, sizeof(g_paramPill.target), target, _TRUNCATE);
+    g_paramPill.pct = pct;
+    g_paramPill.c = clr;
+    g_paramPill.at = GetTickCount();
+    LeaveCriticalSection(&g_netTextLock);
+}
+
+static LRESULT CALLBACK param_pill_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    if (m == WM_NCHITTEST) return HTTRANSPARENT;
+    if (m == WM_ERASEBKGND) return 1;
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc; GetClientRect(h, &rc);
+        ParamPillState st;
+        EnterCriticalSection(&g_netTextLock);
+        st = g_paramPill;
+        LeaveCriticalSection(&g_netTextLock);
+        HBRUSH bg = CreateSolidBrush(RGB(0x1C, 0x21, 0x27));
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(0x3B, 0x44, 0x50));
+        HGDIOBJ ob = SelectObject(dc, bg), op = SelectObject(dc, pen);
+        RoundRect(dc, 0, 0, rc.right, rc.bottom, 8, 8);
+        SelectObject(dc, ob); SelectObject(dc, op);
+        DeleteObject(bg); DeleteObject(pen);
+
+        // Author color dot
+        HBRUSH dot = CreateSolidBrush(st.c);
+        HPEN dpen = CreatePen(PS_SOLID, 1, st.c);
+        ob = SelectObject(dc, dot); op = SelectObject(dc, dpen);
+        Ellipse(dc, 10, 9, 18, 17);
+        SelectObject(dc, ob); SelectObject(dc, op);
+        DeleteObject(dot); DeleteObject(dpen);
+
+        // Text: "Alex · Mixer 4 · 74%"
+        char line[128];
+        wchar_t wline[128];
+        sprintf_s(line, sizeof(line), "%s \xC2\xB7 %s: %d%%", st.who, st.target, st.pct);
+        MultiByteToWideChar(CP_UTF8, 0, line, -1, wline, 128);
+        HFONT f = CreateFontW(-12, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HGDIOBJ of = SelectObject(dc, f);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(0xEA, 0xEE, 0xF4));
+        RECT tr = { 24, 5, rc.right - 10, 22 };
+        DrawTextW(dc, wline, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(dc, of); DeleteObject(f);
+
+        // Live animated progress bar
+        RECT barBg = { 10, rc.bottom - 8, rc.right - 10, rc.bottom - 4 };
+        HBRUSH bbg = CreateSolidBrush(RGB(0x2B, 0x33, 0x3D));
+        FillRect(dc, &barBg, bbg); DeleteObject(bbg);
+        int fillW = (barBg.right - barBg.left) * st.pct / 100;
+        if (fillW > 0) {
+            RECT barFg = { barBg.left, barBg.top, barBg.left + fillW, barBg.bottom };
+            HBRUSH bfg = CreateSolidBrush(st.c);
+            FillRect(dc, &barFg, bfg); DeleteObject(bfg);
+        }
+        EndPaint(h, &ps);
+        return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static void param_pill_update(DWORD now) {
+    ParamPillState st;
+    EnterCriticalSection(&g_netTextLock);
+    st = g_paramPill;
+    LeaveCriticalSection(&g_netTextLock);
+    if (g_visualMode == 2 || !st.active || now - st.at >= PILL_MS ||
+        g_netState != NET_ON || !g_mainForm || IsIconic(g_mainForm)) {
+        if (g_paramPillWnd && IsWindowVisible(g_paramPillWnd)) ShowWindow(g_paramPillWnd, SW_HIDE);
+        return;
+    }
+    static int reg = 0;
+    if (!reg) {
+        WNDCLASSW wc; memset(&wc, 0, sizeof(wc));
+        wc.lpfnWndProc = param_pill_proc; wc.hInstance = g_hinst; wc.lpszClassName = L"FlimParamPill";
+        RegisterClassW(&wc);
+        reg = 1;
+    }
+    if (!g_paramPillWnd) {
+        g_paramPillWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                                         L"FlimParamPill", L"", WS_POPUP, 0, 0, 260, 34,
+                                         g_mainForm, NULL, g_hinst, NULL);
+    }
+    if (!g_paramPillWnd) return;
+    RECT fl;
+    if (!GetWindowRect(g_mainForm, &fl)) return;
+    int W = 264, H = 34;
+    int x = fl.right - W - 18;
+    int y = fl.top + 48;
+    if (g_netBar && IsWindowVisible(g_netBar)) {
+        RECT br;
+        if (GetWindowRect(g_netBar, &br)) {
+            x = br.right - W;
+            y = br.bottom + 6;
+        }
+    }
+    DWORD age = now - st.at;
+    int alpha = (g_visualMode == 1) ? 190 : 235;
+    if (age > PILL_MS - 300) alpha = alpha * (int)(PILL_MS - age) / 300;
+    if (alpha < 10) alpha = 10;
+    SetLayeredWindowAttributes(g_paramPillWnd, 0, (BYTE)alpha, LWA_ALPHA);
+    SetWindowPos(g_paramPillWnd, HWND_TOP, x, y, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(g_paramPillWnd, NULL, FALSE);
+}
+
+// ---- Edge Radar (clickable off-viewport peer edit alert) ----
+static LRESULT CALLBACK radar_wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    if (m == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    if (m == WM_SETCURSOR) { SetCursor(LoadCursor(NULL, IDC_HAND)); return TRUE; }
+    if (m == WM_MOUSEMOVE) {
+        if (!g_radarHover) {
+            TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE, h, 0 };
+            g_radarHover = 1;
+            TrackMouseEvent(&t);
+            InvalidateRect(h, NULL, FALSE);
+        }
+        return 0;
+    }
+    if (m == WM_MOUSELEAVE) {
+        g_radarHover = 0;
+        InvalidateRect(h, NULL, FALSE);
+        return 0;
+    }
+    if (m == WM_LBUTTONDOWN) {
+        RadarState st;
+        EnterCriticalSection(&g_netTextLock);
+        st = g_radar;
+        g_radar.active = 0;
+        LeaveCriticalSection(&g_netTextLock);
+        ShowWindow(h, SW_HIDE);
+        g_radarHover = 0;
+        if (st.active) fx_jump_to(st.pl, st.ctx, st.tick, st.track);
+        return 0;
+    }
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc; GetClientRect(h, &rc);
+        RadarState st;
+        EnterCriticalSection(&g_netTextLock);
+        st = g_radar;
+        LeaveCriticalSection(&g_netTextLock);
+        HBRUSH bg = CreateSolidBrush(g_radarHover ? RGB(0x26, 0x2D, 0x35) : RGB(0x1C, 0x21, 0x27));
+        HPEN pen = CreatePen(PS_SOLID, 1, st.c);
+        HGDIOBJ ob = SelectObject(dc, bg), op = SelectObject(dc, pen);
+        RoundRect(dc, 0, 0, rc.right, rc.bottom, 8, 8);
+        SelectObject(dc, ob); SelectObject(dc, op);
+        DeleteObject(bg); DeleteObject(pen);
+
+        HBRUSH dot = CreateSolidBrush(st.c);
+        HPEN dpen = CreatePen(PS_SOLID, 1, st.c);
+        ob = SelectObject(dc, dot); op = SelectObject(dc, dpen);
+        Ellipse(dc, 9, 10, 17, 18);
+        SelectObject(dc, ob); SelectObject(dc, op);
+        DeleteObject(dot); DeleteObject(dpen);
+
+        wchar_t wtxt[128];
+        MultiByteToWideChar(CP_UTF8, 0, st.text, -1, wtxt, 128);
+        HFONT f = CreateFontW(-12, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HGDIOBJ of = SelectObject(dc, f);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(0xF0, 0xF3, 0xF8));
+        RECT tr = { 23, 0, rc.right - 8, rc.bottom };
+        DrawTextW(dc, wtxt, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(dc, of); DeleteObject(f);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static void radar_update(DWORD now) {
+    RadarState st;
+    EnterCriticalSection(&g_netTextLock);
+    st = g_radar;
+    LeaveCriticalSection(&g_netTextLock);
+    if (g_visualMode == 2 || !st.active || now - st.at >= RADAR_MS ||
+        g_netState != NET_ON || !g_mainForm || IsIconic(g_mainForm)) {
+        if (g_radarWnd && IsWindowVisible(g_radarWnd)) ShowWindow(g_radarWnd, SW_HIDE);
+        return;
+    }
+    static int reg = 0;
+    if (!reg) {
+        WNDCLASSW wc; memset(&wc, 0, sizeof(wc));
+        wc.lpfnWndProc = radar_wnd_proc; wc.hInstance = g_hinst; wc.lpszClassName = L"FlimRadar";
+        RegisterClassW(&wc);
+        reg = 1;
+    }
+    if (!g_radarWnd) {
+        g_radarWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                                     L"FlimRadar", L"", WS_POPUP, 0, 0, 230, 28,
+                                     g_mainForm, NULL, g_hinst, NULL);
+    }
+    if (!g_radarWnd) return;
+    int W = 228, H = 28;
+    int x = 0, y = 0;
+    EdGeom g;
+    if (ed_geom(st.pl, &g)) {
+        POINT org = { g.L, g.T };
+        ClientToScreen(g.h, &org);
+        if (st.dir == 1) { x = org.x + 12; y = org.y + 36; }
+        else if (st.dir == 0) { x = org.x + g.W - W - 12; y = org.y + 36; }
+        else { x = org.x + (g.W - W) / 2; y = org.y + 10; }
+    } else {
+        RECT fl;
+        if (!GetWindowRect(g_mainForm, &fl)) return;
+        x = fl.right - W - 18;
+        y = fl.top + 88;
+    }
+    DWORD age = now - st.at;
+    int alpha = (g_visualMode == 1) ? 195 : 240;
+    if (age > RADAR_MS - 350) alpha = alpha * (int)(RADAR_MS - age) / 350;
+    if (alpha < 15) alpha = 15;
+    SetLayeredWindowAttributes(g_radarWnd, 0, (BYTE)alpha, LWA_ALPHA);
+    SetWindowPos(g_radarWnd, HWND_TOP, x, y, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(g_radarWnd, NULL, FALSE);
+}
+
+// Knobs: subtle frame highlight (suppressed in Modo Foco; paired with Live Param Pill)
 #define FRAME_MAX   8
 #define CHAN_FORM   0xb8          // channel / mixer slot object: its plugin window (TPluginForm)
 typedef struct { HWND target, ov; COLORREF c; DWORD at; } FrameGlow;
@@ -5704,6 +6176,7 @@ static void glow_param(uint32_t id, COLORREF c) {
     HWND h = NULL;
     int i, k = -1;
     DWORD now = GetTickCount();
+    if (g_visualMode == 2) return;
     if (IS_MUTE_ID(id) || (id >= 0x40000000u && id < 0x70000000u)) return;   // mute bits, tempo etc.
     if (id < 0x40000000u) {
         h = form_hwnd(chan_obj((int)(id >> 16)));
@@ -5731,27 +6204,31 @@ static void frame_paint(FrameGlow *f, DWORD now) {
     HWND above, lvl;
     int W, H, x, y, a;
     if (!f->target) return;
-    if (now - f->at >= GLOW_MS || !IsWindow(f->target) || !IsWindowVisible(f->target) || g_netState != NET_ON ||
-        IsIconic(g_mainForm) || !GetWindowRect(f->target, &r)) {
+    if (g_visualMode == 2 || now - f->at >= GLOW_MS || !IsWindow(f->target) || !IsWindowVisible(f->target) ||
+        g_netState != NET_ON || IsIconic(g_mainForm) || !GetWindowRect(f->target, &r)) {
         if (f->ov && IsWindowVisible(f->ov)) ShowWindow(f->ov, SW_HIDE);
         if (now - f->at >= GLOW_MS) f->target = NULL;
         return;
     }
     W = r.right - r.left; H = r.bottom - r.top;
     if (W <= 0 || H <= 0) return;
-    if (!g_curNoCover) {                          // FL behind another app: not drawn
+    if (!g_curNoCover) {
         POINT c = { (r.left + r.right) / 2, r.top + 8 };
         DWORD pid = 0;
         GetWindowThreadProcessId(WindowFromPoint(c), &pid);
         if (pid != GetCurrentProcessId()) { if (f->ov && IsWindowVisible(f->ov)) ShowWindow(f->ov, SW_HIDE); return; }
     }
     if (!f->ov) {
-        glow_window(0);                           // registers the class
+        glow_window(0);
         f->ov = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"FlimGlow", L"",
                                 WS_POPUP, 0, 0, 1, 1, g_mainForm, NULL, g_hinst, NULL);
         if (!f->ov) return;
     }
-    a = GLOW_ALPHA * (int)(GLOW_MS - (now - f->at)) / GLOW_MS;
+    {
+        double t = (double)(now - f->at) / (double)GLOW_MS;
+        double ease = (1.0 - t) * (1.0 - t);
+        a = (int)((g_visualMode == 1 ? 85.0 : 140.0) * ease);
+    }
     memset(&bi, 0, sizeof(bi));
     bi.bmiHeader.biSize = sizeof(bi.bmiHeader); bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H;
     bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
@@ -5759,13 +6236,15 @@ static void frame_paint(FrameGlow *f, DWORD now) {
     mdc = CreateCompatibleDC(sdc);
     bmp = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
     if (!bmp) { DeleteDC(mdc); ReleaseDC(NULL, sdc); return; }
+    memset(px, 0, (size_t)W * (size_t)H * 4);
     for (y = 0; y < H; y++)
         for (x = 0; x < W; x++) {
-            int edge = x < 3 || y < 3 || x >= W - 3 || y >= H - 3, aa = edge ? (a * 3 / 2 > 255 ? 255 : a * 3 / 2) : a / 5;
+            int edge = x < 2 || y < 2 || x >= W - 2 || y >= H - 2;
+            if (!edge) continue;
+            int aa = a > 255 ? 255 : a;
             px[(size_t)y * W + x] = ((uint32_t)aa << 24) | ((uint32_t)(GetRValue(f->c) * aa / 255) << 16) |
                                     ((uint32_t)(GetGValue(f->c) * aa / 255) << 8) | (uint32_t)(GetBValue(f->c) * aa / 255);
         }
-    // not over windows on top of it: its siblings above it, then its parents' siblings, up to other apps
     for (lvl = f->target; lvl && lvl != GetDesktopWindow(); lvl = GetAncestor(lvl, GA_PARENT))
         for (above = GetWindow(lvl, GW_HWNDPREV); above; above = GetWindow(above, GW_HWNDPREV)) {
             RECT ar;
@@ -5795,6 +6274,8 @@ static void glow_update(void) {
     int i;
     glow_paint(0, now);
     glow_paint(1, now);
+    param_pill_update(now);
+    radar_update(now);
     for (i = 0; i < FRAME_MAX; i++) frame_paint(&g_frame[i], now);
 }
 
@@ -5991,8 +6472,15 @@ static void fx_reset(void) {
     memset(&g_zoneDrag, 0, sizeof(g_zoneDrag));
     InterlockedExchange(&g_zoneFlashId, 0);
     g_zoneFlashUntil = 0;
+    g_followPeerId[0] = 0;
+    EnterCriticalSection(&g_netTextLock);
+    g_paramPill.active = 0;
+    g_radar.active = 0;
+    LeaveCriticalSection(&g_netTextLock);
     if (g_zoneDelWnd && IsWindowVisible(g_zoneDelWnd)) ShowWindow(g_zoneDelWnd, SW_HIDE);
     if (g_zoneFillWnd && IsWindowVisible(g_zoneFillWnd)) ShowWindow(g_zoneFillWnd, SW_HIDE);
+    if (g_paramPillWnd && IsWindowVisible(g_paramPillWnd)) ShowWindow(g_paramPillWnd, SW_HIDE);
+    if (g_radarWnd && IsWindowVisible(g_radarWnd)) ShowWindow(g_radarWnd, SW_HIDE);
 }
 
 static void fx_cleanup_windows(void) {
@@ -6004,7 +6492,13 @@ static void fx_cleanup_windows(void) {
     if (g_zoneFillBmp) { DeleteObject(g_zoneFillBmp); g_zoneFillBmp = NULL; g_zoneFillBits = NULL; }
     if (g_zoneFillDC) { DeleteDC(g_zoneFillDC); g_zoneFillDC = NULL; }
     g_zoneFillW = g_zoneFillH = 0;
+    if (g_paramPillWnd) { DestroyWindow(g_paramPillWnd); g_paramPillWnd = NULL; }
+    if (g_radarWnd) { DestroyWindow(g_radarWnd); g_radarWnd = NULL; }
     for (i = 0; i < 2; i++) {
+        if (g_glowWnd[i]) { DestroyWindow(g_glowWnd[i]); g_glowWnd[i] = NULL; }
+        if (g_glowBmp[i]) { DeleteObject(g_glowBmp[i]); g_glowBmp[i] = NULL; g_glowBits[i] = NULL; }
+        if (g_glowDC[i]) { DeleteDC(g_glowDC[i]); g_glowDC[i] = NULL; }
+        g_glowW[i] = g_glowH[i] = 0;
         if (g_fxWnd[i]) { DestroyWindow(g_fxWnd[i]); g_fxWnd[i] = NULL; }
         if (g_fxMemBmp[i]) { DeleteObject(g_fxMemBmp[i]); g_fxMemBmp[i] = NULL; }
         if (g_fxMemDC[i]) { DeleteDC(g_fxMemDC[i]); g_fxMemDC[i] = NULL; }
@@ -6168,6 +6662,210 @@ static void fx_zone_jump(int scope, int arr, int pat, int barStart, int trackSta
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
     playlist_refresh();
+}
+
+static void fx_jump_to(int pl, int ctx, int tick, int track) {
+    EdGeom g;
+    if (pl == 0) {
+        if (ctx != cur_pat()) {
+            char hb[64];
+            sprintf_s(hb, sizeof(hb), "Atividade no Pattern %d", ctx);
+            fl_hint(hb);
+            return;
+        }
+        if (!ed_geom(0, &g)) {
+            fl_hint("Abra o Piano Roll para navegar ate la");
+            return;
+        }
+        __try {
+            char *form = **(char ***)(g_flBase + (PRFORM_VA - IMG_BASE));
+            if (form && g.tpp > 0) {
+                int hs = (int)(tick / g.tpp) - g.W / 3;
+                if (hs < 0) hs = 0;
+                *(int *)(form + ED_HSCROLL) = hs;
+                InvalidateRect(g.h, NULL, FALSE);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        return;
+    }
+    if (!ed_geom(1, &g)) {
+        fl_hint("Abra a Playlist para navegar ate la");
+        return;
+    }
+    __try {
+        char *form = **(char ***)(g_flBase + (PLFORM_VA - IMG_BASE));
+        char *grid = form ? *(char **)(form + PL_GRID) : NULL;
+        if (form && grid && g.tpp > 0) {
+            int hs = (int)(tick / g.tpp) - g.W / 3;
+            if (hs < 0) hs = 0;
+            *(int *)(form + ED_HSCROLL) = hs;
+            if (track >= 1 && track <= PL_TRK_MAX) {
+                int top = 0, hh = 0;
+                if (trk_rows(g.arr, track, &top, &hh)) {
+                    int vs = top - g.H / 3;
+                    if (vs < 0) vs = 0;
+                    *(int *)(grid + GRID_VSCROLL) = vs;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    playlist_refresh();
+}
+
+static int fx_get_peer_loc(const char *peerId, char *outBuf, int cap) {
+    int i, found = 0;
+    DWORD now = GetTickCount();
+    if (!peerId || !peerId[0] || !outBuf || cap <= 0) return 0;
+    outBuf[0] = 0;
+    EnterCriticalSection(&g_netTextLock);
+    for (i = 0; i < g_ncur; i++) {
+        if (strcmp(g_cur[i].id, peerId) == 0 && g_cur[i].w[0] && now - g_cur[i].at < CUR_STALE_MS) {
+            int bar = g_cur[i].x >= 0 ? (g_cur[i].x / 384 + 1) : 1;
+            if (g_cur[i].w[1] == 'l') {
+                int trk = g_cur[i].y / 100;
+                if (trk >= 1 && trk <= PL_TRK_MAX)
+                    sprintf_s(outBuf, cap, "Playlist \xC2\xB7 Trk %d \xC2\xB7 c.%d", trk, bar);
+                else
+                    sprintf_s(outBuf, cap, "Playlist \xC2\xB7 c.%d", bar);
+            } else {
+                sprintf_s(outBuf, cap, "Piano Roll \xC2\xB7 Pat %d \xC2\xB7 c.%d", g_cur[i].p, bar);
+            }
+            found = 1;
+            break;
+        }
+    }
+    if (!found) {
+        for (i = 0; i < g_nfocus; i++) {
+            if (strcmp(g_focus[i].id, peerId) == 0 && g_focus[i].where[0]) {
+                strncpy_s(outBuf, cap, g_focus[i].where, _TRUNCATE);
+                found = 1;
+                break;
+            }
+        }
+    }
+    LeaveCriticalSection(&g_netTextLock);
+    return found;
+}
+
+static void fx_jump_peer(const char *peerId) {
+    int i, found = 0, pl = 1, ctx = 0, tick = 0, track = 1;
+    char who[32] = "";
+    if (!peerId || !peerId[0]) return;
+    peer_name(peerId, who, sizeof(who));
+    EnterCriticalSection(&g_netTextLock);
+    for (i = 0; i < g_ncur; i++) {
+        if (strcmp(g_cur[i].id, peerId) == 0 && g_cur[i].w[0]) {
+            pl = (g_cur[i].w[1] == 'l') ? 1 : 0;
+            ctx = g_cur[i].p;
+            tick = g_cur[i].x;
+            track = pl ? (g_cur[i].y / 100) : 1;
+            found = 1;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_netTextLock);
+    if (!found) {
+        char loc[64] = "";
+        if (fx_get_peer_loc(peerId, loc, sizeof(loc))) {
+            char hb[128];
+            sprintf_s(hb, sizeof(hb), "%s esta em: %s", who[0] ? who : "Produtor", loc);
+            fl_hint(hb);
+        } else {
+            fl_hint("Produtor nao esta com o cursor em um editor no momento");
+        }
+        return;
+    }
+    fx_jump_to(pl, ctx, tick, track);
+}
+
+static void fx_toggle_follow_peer(const char *peerId) {
+    char who[32] = "", hb[96];
+    if (!peerId || !peerId[0]) { g_followPeerId[0] = 0; return; }
+    if (strcmp(g_followPeerId, peerId) == 0) {
+        g_followPeerId[0] = 0;
+        fl_hint("Modo Seguir desativado");
+        return;
+    }
+    strncpy_s(g_followPeerId, sizeof(g_followPeerId), peerId, _TRUNCATE);
+    peer_name(peerId, who, sizeof(who));
+    sprintf_s(hb, sizeof(hb), "Seguindo %s (mexa no FL para pausar)", who[0] ? who : "produtor");
+    fl_hint(hb);
+    fx_jump_peer(peerId);
+}
+
+static void follow_update(void) {
+    static DWORD lastStep = 0;
+    DWORD now = GetTickCount();
+    if (!g_followPeerId[0] || g_netState != NET_ON || !g_mainForm || IsIconic(g_mainForm)) return;
+    // Pause automatically if local user interacts with Playlist/Piano Roll (never fight local input)
+    if (now - g_lastPlInput < 350 &&
+        ((GetAsyncKeyState(VK_LBUTTON) < 0) || (GetAsyncKeyState(VK_RBUTTON) < 0) || (GetAsyncKeyState(VK_MBUTTON) < 0))) {
+        g_followPeerId[0] = 0;
+        fl_hint("Modo Seguir pausado (controle local)");
+        return;
+    }
+    if (now - lastStep < 120) return;
+    lastStep = now;
+
+    int i, found = 0, pl = 1, ctx = 0, tick = 0, track = 1;
+    EnterCriticalSection(&g_netTextLock);
+    char pat[96];
+    sprintf_s(pat, sizeof(pat), "\"id\":\"%s\"", g_followPeerId);
+    if (!strstr(g_peersJson, pat)) {
+        g_followPeerId[0] = 0;
+        LeaveCriticalSection(&g_netTextLock);
+        return;
+    }
+    for (i = 0; i < g_ncur; i++) {
+        if (strcmp(g_cur[i].id, g_followPeerId) == 0 && g_cur[i].w[0] && now - g_cur[i].at < CUR_STALE_MS) {
+            pl = (g_cur[i].w[1] == 'l') ? 1 : 0;
+            ctx = g_cur[i].p;
+            tick = g_cur[i].x;
+            track = pl ? (g_cur[i].y / 100) : 1;
+            found = 1;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_netTextLock);
+    if (!found) return;
+    if (pl == 0 && ctx != cur_pat()) return;
+    EdGeom g;
+    if (!ed_geom(pl, &g) || g.tpp <= 0) return;
+    int px = (int)(tick / g.tpp) - g.hs;
+    int marginX = g.W / 5;
+    int needMove = (px < marginX || px > g.W - marginX);
+    int wantHs = (int)(tick / g.tpp) - g.W / 2;
+    if (wantHs < 0) wantHs = 0;
+    int wantVs = g.vs;
+    if (pl == 1 && track >= 1 && track <= PL_TRK_MAX) {
+        int top = 0, hh = 0;
+        if (trk_rows(g.arr, track, &top, &hh)) {
+            int py = top - g.vs;
+            int marginY = g.H / 5;
+            if (py < marginY || py + hh > g.H - marginY) {
+                needMove = 1;
+                wantVs = top - g.H / 2;
+                if (wantVs < 0) wantVs = 0;
+            }
+        }
+    }
+    if (!needMove) return;
+    __try {
+        char *form = **(char ***)(g_flBase + ((pl ? PLFORM_VA : PRFORM_VA) - IMG_BASE));
+        char *grid = form ? *(char **)(form + (pl ? PL_GRID : PR_GRID)) : NULL;
+        if (form) {
+            int nhs = g.hs + (wantHs - g.hs) / 2;
+            if (nhs < 0) nhs = 0;
+            *(int *)(form + ED_HSCROLL) = nhs;
+            if (pl == 1 && grid) {
+                int nvs = g.vs + (wantVs - g.vs) / 2;
+                if (nvs < 0) nvs = 0;
+                *(int *)(grid + GRID_VSCROLL) = nvs;
+            }
+            if (pl == 0) InvalidateRect(g.h, NULL, FALSE);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    if (pl == 1) playlist_refresh();
 }
 
 static void fx_toggle_claim(void) {
@@ -6839,6 +7537,66 @@ static LRESULT CALLBACK fx_wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             }
         }
 
+        // 0.5 Floating author tags above recently edited/removed glow clusters (1.5 s)
+        if (g_visualMode != 2) {
+            typedef struct { char by[32]; COLORREF c; int minX, minY, count, ghostOnly; } GlowTag;
+            GlowTag tags[8];
+            int nTags = 0, ti;
+            EnterCriticalSection(&g_netTextLock);
+            for (i = 0; i < g_nglow; i++) {
+                Glow *e = &g_glow[i];
+                DWORD age = now - e->at;
+                if (e->pl != pl || e->ctx != ctx || age >= GLOW_TAG_MS || !e->by[0]) continue;
+                int x0 = (int)(e->x0 / g.tpp) - g.hs;
+                int y0;
+                if (!pl) y0 = (int)(((double)g.topkey - e->y) * g.keyh) - g.vs;
+                else { int top, hh; if (!trk_rows(g.arr, e->y, &top, &hh)) continue; y0 = top - g.vs; }
+                if (x0 < -40 || x0 > W + 40 || y0 < -40 || y0 > H + 40) continue;
+                for (ti = 0; ti < nTags && strcmp(tags[ti].by, e->by) != 0; ti++) {}
+                if (ti == nTags && nTags < 8) {
+                    strncpy_s(tags[ti].by, sizeof(tags[ti].by), e->by, _TRUNCATE);
+                    tags[ti].c = e->c;
+                    tags[ti].minX = x0;
+                    tags[ti].minY = y0;
+                    tags[ti].count = 1;
+                    tags[ti].ghostOnly = e->kind ? 1 : 0;
+                    nTags++;
+                } else if (ti < nTags) {
+                    if (x0 < tags[ti].minX) tags[ti].minX = x0;
+                    if (y0 < tags[ti].minY) tags[ti].minY = y0;
+                    tags[ti].count++;
+                    if (!e->kind) tags[ti].ghostOnly = 0;
+                }
+            }
+            LeaveCriticalSection(&g_netTextLock);
+            for (ti = 0; ti < nTags; ti++) {
+                char tb[64];
+                wchar_t wtb[64];
+                SIZE ts;
+                if (tags[ti].ghostOnly) sprintf_s(tb, sizeof(tb), "%s \xC2\xB7 apagou", tags[ti].by);
+                else if (tags[ti].count > 1) sprintf_s(tb, sizeof(tb), "%s (%d)", tags[ti].by, tags[ti].count);
+                else strncpy_s(tb, sizeof(tb), tags[ti].by, _TRUNCATE);
+                MultiByteToWideChar(CP_UTF8, 0, tb, -1, wtb, 64);
+                HFONT f = fx_note_font();
+                HGDIOBJ of = SelectObject(mem, f);
+                GetTextExtentPoint32W(mem, wtb, (int)wcslen(wtb), &ts);
+                int tx = tags[ti].minX;
+                int ty = tags[ti].minY - ts.cy - 6;
+                if (tx < 4) tx = 4;
+                if (tx + ts.cx + 12 > W - 4) tx = W - ts.cx - 16;
+                if (ty < 4) ty = tags[ti].minY + 4;
+                HBRUSH bg = CreateSolidBrush(RGB(0x1C, 0x21, 0x27));
+                HPEN pen = CreatePen(PS_SOLID, 1, tags[ti].c);
+                HGDIOBJ ob = SelectObject(mem, bg), op = SelectObject(mem, pen);
+                RoundRect(mem, tx, ty, tx + ts.cx + 12, ty + ts.cy + 4, 5, 5);
+                SetBkMode(mem, TRANSPARENT);
+                SetTextColor(mem, tags[ti].c);
+                TextOutW(mem, tx + 6, ty + 2, wtb, (int)wcslen(wtb));
+                SelectObject(mem, ob); SelectObject(mem, op); SelectObject(mem, of);
+                DeleteObject(bg); DeleteObject(pen);
+            }
+        }
+
         // 1. Visual Pings
         EnterCriticalSection(&g_netTextLock);
         for (i = 0; i < g_nFxPings; i++) {
@@ -7067,6 +7825,14 @@ static void fx_paint_ed(int pl, DWORD now) {
                 any = 1; break;
             }
         }
+    }
+
+    if (!any && g_visualMode != 2) {
+        EnterCriticalSection(&g_netTextLock);
+        for (i = 0; i < g_nglow; i++) {
+            if (g_glow[i].pl == pl && g_glow[i].ctx == ctx && now - g_glow[i].at < GLOW_TAG_MS) { any = 1; break; }
+        }
+        LeaveCriticalSection(&g_netTextLock);
     }
 
     if (!any && g_showGridNotes) {
@@ -8635,7 +9401,9 @@ static void handle_msg_inner(const char *m) {
             char from[64]; const char *f = strstr(m, "\"from\":\""); int i = 0;
             if (f) for (f += 8; f[i] && f[i] != '"' && i < (int)sizeof(from) - 1; i++) from[i] = f[i];
             from[i] = 0;
-            route_inbound(id, v, 0, (int)(0x80000000u | cursor_color(from[0] ? from : "?")));
+            COLORREF pclr = cursor_color(from[0] ? from : "?");
+            param_pill_record(id, v, from, pclr);
+            route_inbound(id, v, 0, (int)(0x80000000u | pclr));
         }
     } else if ((strstr(m, "\"t\":\"lock\"") || strstr(m, "\"t\":\"lock_released\"")) && on_unit_lock(m)) {
         // pattern / playlist lock (mutexing)

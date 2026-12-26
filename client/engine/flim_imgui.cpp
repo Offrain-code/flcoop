@@ -1253,8 +1253,12 @@ static void render_header(const FlimImGuiCtx *ctx, const std::vector<PeerRow> &p
     if (ctx->netState == 2) {
         int pc = (int)peers.size();
         int zc = (int)g_ovCache.zones.size();
-        char zBuf[32] = "";
+        int vm = ctx->visualMode ? *ctx->visualMode : 0;
+        bool following = (ctx->followPeerId && ctx->followPeerId[0] != 0);
+        char zBuf[64] = "";
         if (zc > 0) snprintf(zBuf, sizeof(zBuf), " · %d %s", zc, zc == 1 ? "zona" : "zonas");
+        if (vm == 2) strncat_s(zBuf, sizeof(zBuf), " · Foco", _TRUNCATE);
+        if (following) strncat_s(zBuf, sizeof(zBuf), " · Seguindo", _TRUNCATE);
         if (ctx->pingMs >= 0)
             snprintf(stBuf, sizeof(stBuf), "Online · %s · %d part. · %ldms%s",
                      ctx->isLeader ? "Host" : "Membro", pc > 0 ? pc : 1, ctx->pingMs, zBuf);
@@ -1499,6 +1503,27 @@ static void render_tab_status(const FlimImGuiCtx *ctx, const OvState &st, const 
             if (g_fontBold) ImGui::PopFont();
             ImGui::SameLine();
             ImGui::TextDisabled("%s", pr.role == "leader" ? (isMe ? "Host · voce" : "Host") : (isMe ? "Membro · voce" : "Membro"));
+            if (!isMe) {
+                char locBuf[96] = "";
+                bool hasLoc = (ctx->get_peer_loc && ctx->get_peer_loc(pr.id.c_str(), locBuf, (int)sizeof(locBuf)) && locBuf[0]);
+                if (hasLoc) {
+                    ImGui::TextDisabled("%s", locBuf);
+                }
+                bool isFollowing = (ctx->followPeerId && pr.id == ctx->followPeerId);
+                if (ImGui::SmallButton("Ir")) {
+                    if (ctx->on_jump_peer) ctx->on_jump_peer(pr.id.c_str());
+                }
+                ImGui::SameLine(0, 6);
+                if (isFollowing) {
+                    ImGui::PushStyleColor(ImGuiCol_Button,        ImVec4(0.18f, 0.42f, 0.56f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.52f, 0.68f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonActive,  ImVec4(0.14f, 0.34f, 0.46f, 1.0f));
+                }
+                if (ImGui::SmallButton(isFollowing ? "Seguindo" : "Seguir")) {
+                    if (ctx->on_toggle_follow_peer) ctx->on_toggle_follow_peer(pr.id.c_str());
+                }
+                if (isFollowing) ImGui::PopStyleColor(3);
+            }
             ImGui::EndGroup();
 
             if (ctx->isLeader && !isMe) {
@@ -2279,6 +2304,37 @@ static void render_tab_config(const FlimImGuiCtx *ctx, ULONGLONG now64) {
         ImGui::PopTextWrapPos();
     }
     ImGui::EndGroup();
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    // Section 1.5: Intensidade Visual (Phase 3)
+    {
+        int vm = ctx->visualMode ? *ctx->visualMode : 0;
+        if (g_fontLg) ImGui::PushFont(g_fontLg);
+        ImGui::TextUnformatted("Intensidade Visual");
+        if (g_fontLg) ImGui::PopFont();
+        const char *vmDesc = (vm == 0) ? "Brilhos ease-out, fantasmas em remocoes, pilula de knobs e radar de borda."
+                           : (vm == 1) ? "Brilhos e fantasmas mais suaves (50% menos opacidade)."
+                                       : "Modo Foco: desliga brilhos, pilula de knobs e radar sem desconectar.";
+        ImGui::TextDisabled("%s", vmDesc);
+        ImGui::Spacing();
+        if (draw_pill_button("Completo", vm == 0, ImVec2(104.0f, 28.0f))) {
+            if (ctx->visualMode) *ctx->visualMode = 0;
+            if (ctx->on_set_visual_mode) ctx->on_set_visual_mode(0);
+        }
+        ImGui::SameLine(0, 8);
+        if (draw_pill_button("Sutil", vm == 1, ImVec2(88.0f, 28.0f))) {
+            if (ctx->visualMode) *ctx->visualMode = 1;
+            if (ctx->on_set_visual_mode) ctx->on_set_visual_mode(1);
+        }
+        ImGui::SameLine(0, 8);
+        if (draw_pill_button("Modo Foco", vm == 2, ImVec2(110.0f, 28.0f))) {
+            if (ctx->visualMode) *ctx->visualMode = 2;
+            if (ctx->on_set_visual_mode) ctx->on_set_visual_mode(2);
+        }
+    }
 
     ImGui::Spacing();
     ImGui::Separator();
