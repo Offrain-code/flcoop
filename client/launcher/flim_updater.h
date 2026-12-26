@@ -259,6 +259,124 @@ static void flim_cleanup_upd_dir(const wchar_t *dir) {
     RemoveDirectoryW(dir);
 }
 
+// Phase 5: Option 1 dark update prompt (#1C2127 bg, #262D35 buttons, #3B4450 1px border, Segoe UI)
+typedef struct {
+    const wchar_t *msg;
+    int result;
+    int done;
+    int hoverBtn; // 1 = yes, 2 = no
+    RECT rcYes;
+    RECT rcNo;
+} FlimUpdDlg;
+
+static LRESULT CALLBACK flim_upd_dlg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    FlimUpdDlg *st = (FlimUpdDlg *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (m == WM_CREATE) {
+        CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
+        SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)cs->lpCreateParams);
+        return 0;
+    }
+    if (!st) return DefWindowProcW(h, m, wp, lp);
+    if (m == WM_KEYDOWN) {
+        if (wp == VK_RETURN) { st->result = 1; st->done = 1; DestroyWindow(h); return 0; }
+        if (wp == VK_ESCAPE) { st->result = 0; st->done = 1; DestroyWindow(h); return 0; }
+    }
+    if (m == WM_MOUSEMOVE) {
+        POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+        int hv = PtInRect(&st->rcYes, pt) ? 1 : (PtInRect(&st->rcNo, pt) ? 2 : 0);
+        if (hv != st->hoverBtn) { st->hoverBtn = hv; InvalidateRect(h, NULL, FALSE); }
+        return 0;
+    }
+    if (m == WM_LBUTTONDOWN) {
+        POINT pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+        if (PtInRect(&st->rcYes, pt)) { st->result = 1; st->done = 1; DestroyWindow(h); return 0; }
+        if (PtInRect(&st->rcNo, pt))  { st->result = 0; st->done = 1; DestroyWindow(h); return 0; }
+        ReleaseCapture();
+        SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+        return 0;
+    }
+    if (m == WM_CLOSE) { st->result = 0; st->done = 1; DestroyWindow(h); return 0; }
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc; GetClientRect(h, &rc);
+        HBRUSH bg = CreateSolidBrush(RGB(0x1C, 0x21, 0x27));
+        HPEN bd = CreatePen(PS_SOLID, 1, RGB(0x3B, 0x44, 0x50));
+        HGDIOBJ ob = SelectObject(dc, bg), op = SelectObject(dc, bd);
+        Rectangle(dc, 0, 0, rc.right, rc.bottom);
+        SelectObject(dc, ob); SelectObject(dc, op);
+        DeleteObject(bg); DeleteObject(bd);
+
+        HFONT fTitle = CreateFontW(-17, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT fBody  = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        SetBkMode(dc, TRANSPARENT);
+        HGDIOBJ of = SelectObject(dc, fTitle);
+        SetTextColor(dc, RGB(0xF0, 0xF2, 0xF5));
+        RECT tr = { 20, 16, rc.right - 20, 42 };
+        DrawTextW(dc, L"flcoop \x00B7 Atualiza\x00E7\x00E3o Dispon\x00EDvel", -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        HPEN sep = CreatePen(PS_SOLID, 1, RGB(0x3B, 0x44, 0x50));
+        op = SelectObject(dc, sep);
+        MoveToEx(dc, 20, 48, NULL); LineTo(dc, rc.right - 20, 48);
+        SelectObject(dc, op); DeleteObject(sep);
+
+        SelectObject(dc, fBody);
+        SetTextColor(dc, RGB(0xC8, 0xD0, 0xDA));
+        RECT mr = { 20, 58, rc.right - 20, rc.bottom - 58 };
+        DrawTextW(dc, st->msg, -1, &mr, DT_LEFT | DT_WORDBREAK);
+
+        // Buttons: Atualizar agora (primary) + Depois
+        SetRect(&st->rcYes, 20, rc.bottom - 46, 170, rc.bottom - 16);
+        SetRect(&st->rcNo,  180, rc.bottom - 46, 276, rc.bottom - 16);
+        for (int bi = 1; bi <= 2; bi++) {
+            RECT br = (bi == 1) ? st->rcYes : st->rcNo;
+            COLORREF fill = (bi == 1)
+                ? (st->hoverBtn == 1 ? RGB(0x2F, 0x43, 0x54) : RGB(0x26, 0x36, 0x44))
+                : (st->hoverBtn == 2 ? RGB(0x2F, 0x38, 0x42) : RGB(0x26, 0x2D, 0x35));
+            COLORREF bclr = (bi == 1) ? RGB(0x3D, 0xC8, 0xFF) : RGB(0x3B, 0x44, 0x50);
+            HBRUSH bb = CreateSolidBrush(fill);
+            HPEN bp = CreatePen(PS_SOLID, 1, bclr);
+            ob = SelectObject(dc, bb); op = SelectObject(dc, bp);
+            RoundRect(dc, br.left, br.top, br.right, br.bottom, 6, 6);
+            SelectObject(dc, ob); SelectObject(dc, op);
+            DeleteObject(bb); DeleteObject(bp);
+            SetTextColor(dc, RGB(0xF0, 0xF2, 0xF5));
+            DrawTextW(dc, bi == 1 ? L"Atualizar agora" : L"Depois", -1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+
+        SelectObject(dc, of);
+        DeleteObject(fTitle); DeleteObject(fBody);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static int flim_upd_prompt_dark(const wchar_t *msg) {
+    WNDCLASSW wc; memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = flim_upd_dlg_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"FlimUpdDarkDlg";
+    wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    RegisterClassW(&wc);
+
+    FlimUpdDlg st; memset(&st, 0, sizeof(st));
+    st.msg = msg;
+    int W = 400, H = 224;
+    int x = (GetSystemMetrics(SM_CXSCREEN) - W) / 2;
+    int y = (GetSystemMetrics(SM_CYSCREEN) - H) / 2;
+    HWND hw = CreateWindowExW(WS_EX_TOPMOST, L"FlimUpdDarkDlg", L"flcoop", WS_POPUP | WS_VISIBLE,
+                              x, y, W, H, NULL, NULL, wc.hInstance, &st);
+    if (!hw) return 0;
+    SetForegroundWindow(hw);
+    MSG gm;
+    while (!st.done && GetMessageW(&gm, NULL, 0, 0) > 0) {
+        TranslateMessage(&gm);
+        DispatchMessageW(&gm);
+    }
+    return st.result;
+}
+
 // Returns 1 if an update was applied and the new flcoop.exe was relaunched (caller should exit 0).
 static int flim_check_and_update(void) {
     wchar_t exePath[MAX_PATH * 2], exeDir[MAX_PATH * 2];
@@ -294,7 +412,7 @@ static int flim_check_and_update(void) {
     swprintf_s(prompt, 512,
                L"Nova vers\x00E3o do flcoop dispon\x00EDvel!\n\nAtual: v%s\nNova:  v%s\n\nDeseja atualizar automaticamente agora?",
                FLIM_VERSION_W, remoteW);
-    if (MessageBoxW(NULL, prompt, L"flcoop - Atualiza\x00E7\x00E3o", MB_YESNO | MB_ICONINFORMATION) != IDYES)
+    if (!flim_upd_prompt_dark(prompt))
         return 0;
 
     if (!flim_http_fetch(sumsUrl, &sums, NULL, NULL, 5000, 15000) || !sums) {

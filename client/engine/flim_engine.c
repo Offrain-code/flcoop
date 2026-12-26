@@ -35,6 +35,7 @@
 #include <stdarg.h>
 #include <string.h>
 #include <stdint.h>
+#include <math.h>
 #include <ctype.h>
 #include <share.h>
 #include <shlobj.h>
@@ -3164,6 +3165,104 @@ static void cb_imgui_toggle_sync_play(int enabled) {
     ws_send(msg);
 }
 
+// Phase 5: Recent sessions persistence (newline-separated "url|label", max 5)
+static char g_recentSessionsBuf[1024] = "";
+static int  g_recentSessionsLoaded = 0;
+
+static void flcoop_load_recents(void) {
+    wchar_t w[1024];
+    g_recentSessionsLoaded = 1;
+    g_recentSessionsBuf[0] = 0;
+    flimcfg_get(L"recent_sessions", w, 1024);
+    if (w[0]) {
+        WideCharToMultiByte(CP_UTF8, 0, w, -1, g_recentSessionsBuf, sizeof(g_recentSessionsBuf), NULL, NULL);
+        // Stored with ';' separator in INI -> convert to '\n' for ImGui
+        for (char *p = g_recentSessionsBuf; *p; p++) if (*p == ';') *p = '\n';
+    }
+}
+
+static void flcoop_save_recent(const char *url, const char *label) {
+    if (!url || !url[0]) return;
+    if (!g_recentSessionsLoaded) flcoop_load_recents();
+    char cleanUrl[320], cleanLbl[96];
+    strncpy_s(cleanUrl, sizeof(cleanUrl), url, _TRUNCATE);
+    strncpy_s(cleanLbl, sizeof(cleanLbl), (label && label[0]) ? label : url, _TRUNCATE);
+    for (char *p = cleanUrl; *p; p++) if (*p == ';' || *p == '|' || *p == '\n' || *p == '\r') *p = ' ';
+    for (char *p = cleanLbl; *p; p++) if (*p == ';' || *p == '|' || *p == '\n' || *p == '\r') *p = ' ';
+
+    char nextBuf[1024] = "";
+    char iniBuf[1024] = "";
+    sprintf_s(nextBuf, sizeof(nextBuf), "%s|%s", cleanUrl, cleanLbl);
+    sprintf_s(iniBuf, sizeof(iniBuf), "%s|%s", cleanUrl, cleanLbl);
+    int cnt = 1;
+    const char *p = g_recentSessionsBuf;
+    while (*p && cnt < 5) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len > 0 && len < 420) {
+            char line[424];
+            memcpy(line, p, len); line[len] = 0;
+            if (strncmp(line, cleanUrl, strlen(cleanUrl)) != 0 || line[strlen(cleanUrl)] != '|') {
+                strcat_s(nextBuf, sizeof(nextBuf), "\n");
+                strcat_s(nextBuf, sizeof(nextBuf), line);
+                strcat_s(iniBuf, sizeof(iniBuf), ";");
+                strcat_s(iniBuf, sizeof(iniBuf), line);
+                cnt++;
+            }
+        }
+        p = nl ? (nl + 1) : (p + len);
+    }
+    strncpy_s(g_recentSessionsBuf, sizeof(g_recentSessionsBuf), nextBuf, _TRUNCATE);
+    wchar_t w[1024];
+    MultiByteToWideChar(CP_UTF8, 0, iniBuf, -1, w, 1024);
+    flimcfg_set(L"recent_sessions", w);
+}
+
+static void cb_imgui_do_connect(const char *urlOrInvite, const char *password, const char *name) {
+    if (name && name[0]) {
+        wchar_t wn[64];
+        strncpy_s(g_myName, sizeof(g_myName), name, _TRUNCATE);
+        MultiByteToWideChar(CP_UTF8, 0, g_myName, -1, wn, 64);
+        flimcfg_set(L"name", wn);
+    }
+    if (!urlOrInvite || !urlOrInvite[0]) return;
+    flcoop_save_recent(urlOrInvite, urlOrInvite);
+    net_connect(urlOrInvite, password ? password : "", 0, NULL);
+}
+
+static DWORD WINAPI lhost_boot_thread(LPVOID p);
+static void cb_imgui_do_host(int localHost, const char *url, const char *password, const char *ownerKey, const char *name) {
+    if (name && name[0]) {
+        wchar_t wn[64];
+        strncpy_s(g_myName, sizeof(g_myName), name, _TRUNCATE);
+        MultiByteToWideChar(CP_UTF8, 0, g_myName, -1, wn, 64);
+        flimcfg_set(L"name", wn);
+    }
+    if (localHost) {
+        char *pwCopy = (char *)malloc(256);
+        if (pwCopy) {
+            strncpy_s(pwCopy, 256, password ? password : "", _TRUNCATE);
+            HANDLE th = CreateThread(NULL, 0, lhost_boot_thread, pwCopy, 0, NULL);
+            if (th) CloseHandle(th);
+            else { SecureZeroMemory(pwCopy, 256); free(pwCopy); }
+        }
+    } else if (url && url[0]) {
+        flcoop_save_recent(url, url);
+        net_connect(url, password ? password : "", 1, (ownerKey && ownerKey[0]) ? ownerKey : NULL);
+    }
+}
+
+static void cb_imgui_do_disconnect(void) {
+    net_disconnect();
+}
+
+static void cb_imgui_open_logs(void) {
+    wchar_t lp[MAX_PATH];
+    GetTempPathW(MAX_PATH, lp);
+    wcscat_s(lp, MAX_PATH, L"flcoop_engine.log");
+    ShellExecuteW(NULL, L"open", lp, NULL, NULL, SW_SHOWNORMAL);
+}
+
 static void bar_render_imgui(HWND h) {
     if (!g_imguiReady || !h || g_modalOpen || g_hudDragging) return;
     char stUtf8[192] = "";
@@ -3183,6 +3282,10 @@ static void bar_render_imgui(HWND h) {
     char syncDetCopy[64] = "";
     int syncStateCopy = sync_state_get(syncDetCopy, sizeof(syncDetCopy));
 
+    if (!g_recentSessionsLoaded) flcoop_load_recents();
+    char hostedUtf8[700] = "";
+    if (g_hostedText[0]) strncpy_s(hostedUtf8, sizeof(hostedUtf8), g_hostedText, _TRUNCATE);
+
     FlimImGuiCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.netState = g_netState;
@@ -3195,6 +3298,8 @@ static void bar_render_imgui(HWND h) {
     ctx.myName = g_myName;
     ctx.myId = g_myId;
     ctx.baseLinkUrl = baseLink;
+    ctx.hostedLink = hostedUtf8;
+    ctx.recentSessions = g_recentSessionsBuf;
     ctx.myColorRgb = &g_myColorRgb;
     ctx.lagNudgeActive = &g_lagNudgeActive;
     ctx.lagNudgeDismissed = &g_lagNudgeDismissed;
@@ -3239,9 +3344,14 @@ static void bar_render_imgui(HWND h) {
     ctx.on_export_zip = cb_imgui_export_zip;
     ctx.on_clean_cache = cb_imgui_clean_cache;
     ctx.on_toggle_sync_play = cb_imgui_toggle_sync_play;
+    ctx.on_do_connect = cb_imgui_do_connect;
+    ctx.on_do_host = cb_imgui_do_host;
+    ctx.on_do_disconnect = cb_imgui_do_disconnect;
+    ctx.on_open_logs = cb_imgui_open_logs;
 
     int act = flim_imgui_render(&ctx);
     if (act != FLIM_ACT_NONE) PostMessageW(h, WM_FLIM_UI_ACTION, (WPARAM)act, 0);
+    bar_layout();
 }
 
 static void bar_paint(HWND h) {
@@ -3281,13 +3391,13 @@ static void bar_paint(HWND h) {
         if (g_barFont) DeleteObject(g_barFont);
         g_barFontH = hdrH;
         g_barFont = CreateFontW(-(hdrH * 13 / BAR_H_REF), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                                CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+                                CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
     }
     if (!g_verFont || g_verFontH != hdrH) {
         if (g_verFont) DeleteObject(g_verFont);
         g_verFontH = hdrH;
         g_verFont = CreateFontW(-(hdrH * 11 / BAR_H_REF), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                                CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+                                CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
     }
     SetBkMode(mem, TRANSPARENT);
     oldFont = SelectObject(mem, g_barFont);
@@ -3345,7 +3455,7 @@ static void bar_paint(HWND h) {
         }
         int rightLim = g_timerRc.right ? g_timerRc.left - 6 : g_expX - 6;
         if (rightLim > x + 16) {
-            const wchar_t *sym = st == NET_ON ? (g_lagNudgeActive ? L"[!] " : L"[*] ") : st == NET_CONNECTING ? L"[~] " : st == NET_ERR ? L"[!] " : L"[.] ";
+            const wchar_t *sym = st == NET_ON ? (g_lagNudgeActive ? L"\x25B2 " : L"\x25CF ") : st == NET_CONNECTING ? L"\x25CB " : st == NET_ERR ? L"\x25B2 " : L"\x25CB ";
             wchar_t line[320];
             LONG pms = g_pingMs;
             EnterCriticalSection(&g_netTextLock);
@@ -3403,16 +3513,18 @@ static void bar_layout(void) {
     flW = flRc.right - flRc.left;
     flH = flRc.bottom - flRc.top;
 
-    w = g_hudExpanded ? 600 : 420;
-    h = g_hudExpanded ? 520 : 38;
+    int hasPop = g_imguiReady ? flim_imgui_has_popup() : 0;
+    int needLarge = g_hudExpanded || hasPop;
+    w = needLarge ? 600 : 440;
+    h = needLarge ? 520 : 38;
     if (w > flW - 32) w = flW - 32;
     if (h > flH - 40) h = flH - 40;
     if (w < 260) w = 260;
 
-    // Allow keyboard focus only when expanded so ImGui inputs work without stealing focus when compact.
+    // Allow keyboard focus when expanded or showing a unified Option 1 popup without stealing focus when compact.
     {
         LONG_PTR ex = GetWindowLongPtrW(g_netBar, GWL_EXSTYLE);
-        LONG_PTR want = g_hudExpanded ? (ex & ~WS_EX_NOACTIVATE) : (ex | WS_EX_NOACTIVATE);
+        LONG_PTR want = needLarge ? (ex & ~WS_EX_NOACTIVATE) : (ex | WS_EX_NOACTIVATE);
         if (want != ex) SetWindowLongPtrW(g_netBar, GWL_EXSTYLE, want);
     }
 
@@ -3864,11 +3976,52 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_FLIM_STATUS: InvalidateRect(h, NULL, FALSE); return 0;
     case WM_FLIM_UI_ACTION: {
         int act = (int)wp;
-        if (act == FLIM_ACT_CONNECT) { g_modalOpen = 1; bar_clicked(h); g_modalOpen = 0; }
-        else if (act == FLIM_ACT_HOST) { g_modalOpen = 1; host_clicked(h, 0); g_modalOpen = 0; }
-        else if (act == FLIM_ACT_HOST_CTRL) { g_modalOpen = 1; host_clicked(h, 1); g_modalOpen = 0; }
-        else if (act == FLIM_ACT_OPEN_MENU) { g_modalOpen = 1; bar_show_menu(h); g_modalOpen = 0; }
-        else if (act == FLIM_ACT_TOGGLE_EXPAND) {
+        if (act == FLIM_ACT_CONNECT) {
+            if (g_imguiReady) {
+                if (g_netState == NET_ON || g_netState == NET_CONNECTING)
+                    flim_imgui_open_popup(FLIM_POP_DISCONNECT, "Desconectar", "", "", 0);
+                else
+                    flim_imgui_open_popup(FLIM_POP_CONNECT, "Conectar / Criar Sala", "", "", 0);
+                bar_layout();
+                SetForegroundWindow(h);
+            } else {
+                g_modalOpen = 1; bar_clicked(h); g_modalOpen = 0;
+            }
+        } else if (act == FLIM_ACT_HOST || act == FLIM_ACT_HOST_CTRL) {
+            int ownerMode = (act == FLIM_ACT_HOST_CTRL) ? 1 : 0;
+            if (g_imguiReady) {
+                unsigned cs = cooldown_secs();
+                if (cs && !ownerMode) {
+                    char msg[200];
+                    sprintf_s(msg, sizeof(msg), "Cooldown ativo: voce pode hostear novamente em %u:%02u.", cs / 60, cs % 60);
+                    flim_imgui_open_popup(FLIM_POP_ALERT, "Cooldown", msg, "", 0);
+                } else {
+                    flim_imgui_open_popup(FLIM_POP_HOST, "Conectar / Criar Sala", "", "", ownerMode);
+                }
+                bar_layout();
+                SetForegroundWindow(h);
+            } else {
+                g_modalOpen = 1; host_clicked(h, ownerMode); g_modalOpen = 0;
+            }
+        } else if (act == FLIM_ACT_OPEN_MENU) {
+            if (g_imguiReady) {
+                flim_imgui_open_popup(FLIM_POP_CTX_MENU, "flcoop", "", "", 0);
+                bar_layout();
+            } else {
+                g_modalOpen = 1; bar_show_menu(h); g_modalOpen = 0;
+            }
+        } else if (act == FLIM_ACT_CMD_PALETTE) {
+            if (g_imguiReady) {
+                flim_imgui_open_popup(FLIM_POP_CMD_PALETTE, "Acoes Rapidas (Ctrl+K)", "", "", 0);
+                bar_layout();
+                SetForegroundWindow(h);
+            }
+        } else if (act == FLIM_ACT_VST_CHECK) {
+            if (g_imguiReady) {
+                flim_imgui_open_popup(FLIM_POP_VST_CHECK, "Raio-X de Plugins (VST Check)", "", "", 0);
+                bar_layout();
+            }
+        } else if (act == FLIM_ACT_TOGGLE_EXPAND) {
             g_hudExpanded = !g_hudExpanded;
             hud_save_prefs();
             bar_layout();
@@ -3912,20 +4065,32 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_FLIM_HOSTED: {
         static int showing = 0;
         if (showing || !g_hostedText[0]) return 0;
+        if (g_imguiReady) {
+            flim_imgui_open_popup(FLIM_POP_HOSTED, "Sala Criada", g_hostedText, "", 0);
+            bar_layout();
+            return 0;
+        }
         showing = 1; g_modalOpen = 1;
         DialogBoxParamW(g_hinst, MAKEINTRESOURCEW(IDD_HOSTED), g_mainForm ? g_mainForm : h, hosted_proc, 0);
         g_modalOpen = 0; showing = 0;
         return 0;
     }
     case WM_FLIM_ALERT: {
+        char u8[400] = "";
         wchar_t w[400];
         EnterCriticalSection(&g_netTextLock);
         int info;
+        strncpy_s(u8, sizeof(u8), g_alert, _TRUNCATE);
         MultiByteToWideChar(CP_UTF8, 0, g_alert, -1, w, 400);
         g_alert[0] = 0;
         info = g_alertInfo;
         LeaveCriticalSection(&g_netTextLock);
-        if (!w[0]) return 0;
+        if (!u8[0]) return 0;
+        if (g_imguiReady) {
+            flim_imgui_open_popup(FLIM_POP_ALERT, info ? "Aviso" : "Atencao", u8, "", 0);
+            bar_layout();
+            return 0;
+        }
         g_modalOpen = 1;
         MessageBoxW(g_mainForm ? g_mainForm : h, w, L"flcoop", MB_OK | (info ? MB_ICONINFORMATION : MB_ICONWARNING));
         g_modalOpen = 0;
@@ -5516,7 +5681,7 @@ static COLORREF cursor_color(const char *id) {
     return pal[h % (sizeof(pal) / sizeof(pal[0]))];
 }
 static HFONT cursor_font(int sc) {
-    return CreateFontW(-13 * sc / 100, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+    return CreateFontW(-13 * sc / 100, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
 }
 
 // Cursor + name label; everything in CUR_KEY is see-through. Uses each peer's synced color.
@@ -6414,6 +6579,15 @@ static HDC          g_zoneFillDC = NULL;
 static HBITMAP      g_zoneFillBmp = NULL;
 static uint32_t    *g_zoneFillBits = NULL;
 static int          g_zoneFillW = 0, g_zoneFillH = 0;
+
+// Phase 5: Per-pixel alpha anti-aliased layer for Pins (Sticky Notes) & Ping
+static HWND         g_ppWnd[2] = { NULL, NULL };
+static HDC          g_ppDC[2] = { NULL, NULL };
+static HBITMAP      g_ppBmp[2] = { NULL, NULL };
+static uint32_t    *g_ppBits[2] = { NULL, NULL };
+static int          g_ppW[2] = { 0, 0 }, g_ppH[2] = { 0, 0 };
+static HFONT        g_ppMetaFont = NULL;
+static HFONT        g_ppBodyFont = NULL;
 static volatile LONG g_zoneFlashId = 0;
 static volatile DWORD g_zoneFlashUntil = 0;
 
@@ -6520,13 +6694,18 @@ static void on_coop_fx(const char *m) {
             InterlockedExchange(&g_zoneFlashId, zid);
             g_zoneFlashUntil = GetTickCount() + 1800;
         }
+        char reqBody[192] = "";
         if (fx_jstr(m, "text", txt, sizeof(txt)) && txt[0]) {
-            fl_hint(txt);
+            strncpy_s(reqBody, sizeof(reqBody), txt, _TRUNCATE);
         } else if (by[0]) {
-            char hb[96];
-            sprintf_s(hb, sizeof(hb), "%s pediu acesso a sua zona travada", by);
-            fl_hint(hb);
+            sprintf_s(reqBody, sizeof(reqBody), "%s pediu acesso a sua zona travada", by);
         }
+        if (reqBody[0]) fl_hint(reqBody);
+        if (g_imguiReady && zid > 0) {
+            flim_imgui_open_popup(FLIM_POP_ACCESS_REQ, "Pedido de Acesso", reqBody, fromId, zid);
+        }
+    } else if (strcmp(kind, "zone_denied") == 0) {
+        if (fx_jstr(m, "text", txt, sizeof(txt)) && txt[0]) fl_hint(txt);
     } else if (strcmp(kind, "transport") == 0) {
         if (g_syncPlayEnabled && g_mainForm) {
             int wantPlay = strstr(m, "\"playing\":true") != NULL ? 1 : 0;
@@ -6567,6 +6746,8 @@ static void fx_reset(void) {
     LeaveCriticalSection(&g_netTextLock);
     if (g_zoneDelWnd && IsWindowVisible(g_zoneDelWnd)) ShowWindow(g_zoneDelWnd, SW_HIDE);
     if (g_zoneFillWnd && IsWindowVisible(g_zoneFillWnd)) ShowWindow(g_zoneFillWnd, SW_HIDE);
+    if (g_ppWnd[0] && IsWindowVisible(g_ppWnd[0])) ShowWindow(g_ppWnd[0], SW_HIDE);
+    if (g_ppWnd[1] && IsWindowVisible(g_ppWnd[1])) ShowWindow(g_ppWnd[1], SW_HIDE);
     if (g_paramPillWnd && IsWindowVisible(g_paramPillWnd)) ShowWindow(g_paramPillWnd, SW_HIDE);
     if (g_radarWnd && IsWindowVisible(g_radarWnd)) ShowWindow(g_radarWnd, SW_HIDE);
 }
@@ -6591,10 +6772,16 @@ static void fx_cleanup_windows(void) {
         if (g_fxMemBmp[i]) { DeleteObject(g_fxMemBmp[i]); g_fxMemBmp[i] = NULL; }
         if (g_fxMemDC[i]) { DeleteDC(g_fxMemDC[i]); g_fxMemDC[i] = NULL; }
         g_fxMemW[i] = g_fxMemH[i] = 0;
+        if (g_ppWnd[i]) { DestroyWindow(g_ppWnd[i]); g_ppWnd[i] = NULL; }
+        if (g_ppBmp[i]) { DeleteObject(g_ppBmp[i]); g_ppBmp[i] = NULL; g_ppBits[i] = NULL; }
+        if (g_ppDC[i]) { DeleteDC(g_ppDC[i]); g_ppDC[i] = NULL; }
+        g_ppW[i] = g_ppH[i] = 0;
     }
     if (g_qchatFont) { DeleteObject(g_qchatFont); g_qchatFont = NULL; }
     if (g_qchatBgBrush) { DeleteObject(g_qchatBgBrush); g_qchatBgBrush = NULL; }
     if (g_fxNoteFont) { DeleteObject(g_fxNoteFont); g_fxNoteFont = NULL; }
+    if (g_ppMetaFont) { DeleteObject(g_ppMetaFont); g_ppMetaFont = NULL; }
+    if (g_ppBodyFont) { DeleteObject(g_ppBodyFont); g_ppBodyFont = NULL; }
 }
 
 static void fx_clamp_popup(int *x, int *y, int w, int h) {
@@ -7026,20 +7213,49 @@ static LRESULT CALLBACK qchat_wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_CTLCOLOREDIT) {
         HDC dc = (HDC)wp;
         SetTextColor(dc, RGB(0xF0, 0xF2, 0xF5));
-        SetBkColor(dc, RGB(0x16, 0x18, 0x1C));
+        SetBkColor(dc, RGB(0x26, 0x2D, 0x35));
         return (LRESULT)g_qchatBgBrush;
     }
     if (m == WM_PAINT) {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(h, &ps);
         RECT rc;
-        HBRUSH bg = CreateSolidBrush(RGB(0x11, 0x12, 0x14));
+        GetClientRect(h, &rc);
+        // Option 1: #1C2127 container, author-color 1px border, #262D35 input area, PIN/CHAT tag
+        HBRUSH bg = CreateSolidBrush(RGB(0x1C, 0x21, 0x27));
         HPEN pen = CreatePen(PS_SOLID, 1, g_myColorRgb);
         HGDIOBJ ob = SelectObject(dc, bg), op = SelectObject(dc, pen);
-        GetClientRect(h, &rc);
         Rectangle(dc, 0, 0, rc.right, rc.bottom);
         SelectObject(dc, ob); SelectObject(dc, op);
         DeleteObject(bg); DeleteObject(pen);
+
+        // Input field box (#262D35 with #3B4450 1px border)
+        {
+            HBRUSH fld = CreateSolidBrush(RGB(0x26, 0x2D, 0x35));
+            HPEN fpen = CreatePen(PS_SOLID, 1, RGB(0x3B, 0x44, 0x50));
+            HGDIOBJ ofb = SelectObject(dc, fld), ofp = SelectObject(dc, fpen);
+            RoundRect(dc, 48, 5, rc.right - 6, rc.bottom - 5, 5, 5);
+            SelectObject(dc, ofb); SelectObject(dc, ofp);
+            DeleteObject(fld); DeleteObject(fpen);
+        }
+
+        // Badge pill on the left: "PIN" or "CHAT"
+        {
+            HBRUSH bdg = CreateSolidBrush(RGB(0x26, 0x2D, 0x35));
+            HPEN bpen = CreatePen(PS_SOLID, 1, g_myColorRgb);
+            HGDIOBJ obb = SelectObject(dc, bdg), obp = SelectObject(dc, bpen);
+            HFONT bf = CreateFontW(-11, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
+                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                   DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            HGDIOBJ obf = SelectObject(dc, bf);
+            RECT br = { 6, 7, 42, rc.bottom - 7 };
+            RoundRect(dc, br.left, br.top, br.right, br.bottom, 4, 4);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, g_myColorRgb);
+            DrawTextW(dc, g_qchatMode == 1 ? L"PIN" : L"CHAT", -1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(dc, obb); SelectObject(dc, obp); SelectObject(dc, obf);
+            DeleteObject(bdg); DeleteObject(bpen); DeleteObject(bf);
+        }
         EndPaint(h, &ps);
         return 0;
     }
@@ -7053,7 +7269,7 @@ static LRESULT CALLBACK qchat_wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
 static void fx_open_quick_input(int mode, const wchar_t *cue, int limit) {
     static int reg = 0;
     POINT pt;
-    int x, y, w = 310, h = 34;
+    int x, y, w = 336, h = 38;
     if (g_netState != NET_ON || !g_mainForm) return;
     g_qchatMode = mode;
     if (g_qchatWnd) { DestroyWindow(g_qchatWnd); g_qchatWnd = NULL; }
@@ -7065,9 +7281,11 @@ static void fx_open_quick_input(int mode, const wchar_t *cue, int limit) {
         reg = 1;
     }
     if (!g_qchatFont)
-        g_qchatFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+        g_qchatFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                                  OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                  DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
     if (!g_qchatBgBrush)
-        g_qchatBgBrush = CreateSolidBrush(RGB(0x16, 0x18, 0x1C));
+        g_qchatBgBrush = CreateSolidBrush(RGB(0x26, 0x2D, 0x35));
     GetCursorPos(&pt);
     x = pt.x + 12; y = pt.y + 12;
     fx_clamp_popup(&x, &y, w, h);
@@ -7075,7 +7293,7 @@ static void fx_open_quick_input(int mode, const wchar_t *cue, int limit) {
                                  WS_POPUP | WS_VISIBLE, x, y, w, h, g_mainForm, NULL, g_hinst, NULL);
     if (!g_qchatWnd) return;
     g_qchatEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                  6, 7, w - 12, 20, g_qchatWnd, (HMENU)1, g_hinst, NULL);
+                                  54, 10, w - 66, 18, g_qchatWnd, (HMENU)1, g_hinst, NULL);
     SendMessageW(g_qchatEdit, WM_SETFONT, (WPARAM)g_qchatFont, TRUE);
     SendMessageW(g_qchatEdit, EM_LIMITTEXT, limit, 0);
     SendMessageW(g_qchatEdit, EM_SETCUEBANNER, TRUE, (LPARAM)cue);
@@ -7157,14 +7375,14 @@ static LRESULT CALLBACK note_del_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(h, &ps);
         RECT rc; GetClientRect(h, &rc);
-        HBRUSH br = CreateSolidBrush(g_noteDelHover ? RGB(0x48, 0x26, 0x2A) : RGB(0x28, 0x30, 0x3C));
-        HPEN pen = CreatePen(PS_SOLID, 1, g_noteDelHover ? RGB(0xE0, 0x6C, 0x75) : RGB(0x4A, 0x55, 0x68));
+        HBRUSH br = CreateSolidBrush(g_noteDelHover ? RGB(0x46, 0x26, 0x2B) : RGB(0x1C, 0x21, 0x27));
+        HPEN pen = CreatePen(PS_SOLID, 1, g_noteDelHover ? RGB(0xE0, 0x6C, 0x75) : RGB(0x1C, 0x21, 0x27));
         HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen);
         RoundRect(dc, 0, 0, rc.right, rc.bottom, 4, 4);
         SelectObject(dc, ob); SelectObject(dc, op);
         DeleteObject(br); DeleteObject(pen);
         {
-            HPEN xp = CreatePen(PS_SOLID, 1, g_noteDelHover ? RGB(0xFF, 0xD8, 0xDC) : RGB(0xC8, 0xD0, 0xD8));
+            HPEN xp = CreatePen(PS_SOLID, 1, g_noteDelHover ? RGB(0xFF, 0xD8, 0xDC) : RGB(0x9A, 0xA5, 0xB4));
             HGDIOBJ ox = SelectObject(dc, xp);
             MoveToEx(dc, 5, 5, NULL); LineTo(dc, rc.right - 4, rc.bottom - 4);
             MoveToEx(dc, rc.right - 5, 5, NULL); LineTo(dc, 4, rc.bottom - 4);
@@ -7433,21 +7651,412 @@ static void fx_draw_note_tip(HDC dc, HFONT f, int cx, int bottomY, int maxW, con
 static void fx_draw_pill(HDC dc, HFONT f, int cx, int bottomY, const wchar_t *txt, COLORREF borderClr, COLORREF textClr) {
     SIZE ts;
     RECT r;
-    HBRUSH br = CreateSolidBrush(RGB(0x14, 0x16, 0x1A));
+    HBRUSH br = CreateSolidBrush(RGB(0x1C, 0x21, 0x27));
     HPEN pen = CreatePen(PS_SOLID, 1, borderClr);
     HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen), of = SelectObject(dc, f);
     int n = (int)wcslen(txt);
     GetTextExtentPoint32W(dc, txt, n, &ts);
-    r.left = cx - (ts.cx + 10) / 2;
-    r.right = r.left + ts.cx + 10;
+    r.left = cx - (ts.cx + 12) / 2;
+    r.right = r.left + ts.cx + 12;
     r.bottom = bottomY;
-    r.top = bottomY - (ts.cy + 4);
+    r.top = bottomY - (ts.cy + 6);
     RoundRect(dc, r.left, r.top, r.right, r.bottom, 6, 6);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, textClr);
-    TextOutW(dc, r.left + 5, r.top + 2, txt, n);
+    TextOutW(dc, r.left + 6, r.top + 3, txt, n);
     SelectObject(dc, ob); SelectObject(dc, op); SelectObject(dc, of);
     DeleteObject(br); DeleteObject(pen);
+}
+
+// ---------------- Phase 5: Per-pixel alpha anti-aliased Pins & Ping layer ----------------
+static LRESULT CALLBACK pp_wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    if (m == WM_NCHITTEST) return HTTRANSPARENT;
+    if (m == WM_ERASEBKGND) return 1;
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static HWND pp_window(int pl) {
+    static int reg = 0;
+    if (!reg) {
+        WNDCLASSW wc; memset(&wc, 0, sizeof(wc));
+        wc.lpfnWndProc = pp_wnd_proc; wc.hInstance = g_hinst; wc.lpszClassName = L"FlimPinPing";
+        RegisterClassW(&wc);
+        reg = 1;
+    }
+    if (!g_ppWnd[pl]) {
+        g_ppWnd[pl] = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                                      L"FlimPinPing", L"", WS_POPUP, 0, 0, 1, 1,
+                                      g_mainForm, NULL, g_hinst, NULL);
+    }
+    return g_ppWnd[pl];
+}
+
+static void pp_blend_px(uint32_t *bits, int W, int H, int x, int y, uint32_t sr, uint32_t sg, uint32_t sb, uint32_t sa) {
+    if (x < 0 || y < 0 || x >= W || y >= H || sa == 0) return;
+    uint32_t *dst = bits + (size_t)y * (size_t)W + x;
+    if (sa >= 255) {
+        *dst = (255u << 24) | (sr << 16) | (sg << 8) | sb;
+        return;
+    }
+    uint32_t d = *dst;
+    uint32_t da = (d >> 24) & 0xFF, dr = (d >> 16) & 0xFF, dg = (d >> 8) & 0xFF, db = d & 0xFF;
+    uint32_t inv = 255 - sa;
+    uint32_t oa = sa + (da * inv + 127) / 255;
+    uint32_t or_ = (sr * sa + dr * inv + 127) / 255;
+    uint32_t og = (sg * sa + dg * inv + 127) / 255;
+    uint32_t ob = (sb * sa + db * inv + 127) / 255;
+    if (oa > 255) oa = 255;
+    if (or_ > oa) or_ = oa;
+    if (og > oa) og = oa;
+    if (ob > oa) ob = oa;
+    *dst = (oa << 24) | (or_ << 16) | (og << 8) | ob;
+}
+
+static void pp_fill_circle_aa(uint32_t *bits, int W, int H, float cx, float cy, float radius, COLORREF clr, int alpha) {
+    int x0 = (int)(cx - radius - 2.0f), x1 = (int)(cx + radius + 2.0f);
+    int y0 = (int)(cy - radius - 2.0f), y1 = (int)(cy + radius + 2.0f);
+    uint32_t r = GetRValue(clr), g = GetGValue(clr), b = GetBValue(clr);
+    if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
+    if (x1 >= W) x1 = W - 1; if (y1 >= H) y1 = H - 1;
+    for (int y = y0; y <= y1; y++) {
+        float dy = ((float)y + 0.5f) - cy;
+        for (int x = x0; x <= x1; x++) {
+            float dx = ((float)x + 0.5f) - cx;
+            float dist = sqrtf(dx * dx + dy * dy);
+            float cov = radius + 0.5f - dist;
+            if (cov <= 0.0f) continue;
+            if (cov > 1.0f) cov = 1.0f;
+            pp_blend_px(bits, W, H, x, y, r, g, b, (uint32_t)(cov * (float)alpha + 0.5f));
+        }
+    }
+}
+
+static void pp_stroke_ring_aa(uint32_t *bits, int W, int H, float cx, float cy, float radius, float thickness, COLORREF clr, int alpha) {
+    float halfT = thickness * 0.5f;
+    int x0 = (int)(cx - radius - halfT - 2.0f), x1 = (int)(cx + radius + halfT + 2.0f);
+    int y0 = (int)(cy - radius - halfT - 2.0f), y1 = (int)(cy + radius + halfT + 2.0f);
+    uint32_t r = GetRValue(clr), g = GetGValue(clr), b = GetBValue(clr);
+    if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0;
+    if (x1 >= W) x1 = W - 1; if (y1 >= H) y1 = H - 1;
+    for (int y = y0; y <= y1; y++) {
+        float dy = ((float)y + 0.5f) - cy;
+        for (int x = x0; x <= x1; x++) {
+            float dx = ((float)x + 0.5f) - cx;
+            float dist = sqrtf(dx * dx + dy * dy);
+            float diff = dist - radius;
+            float d = diff < 0.0f ? -diff : diff;
+            float cov = halfT + 0.5f - d;
+            if (cov <= 0.0f) continue;
+            if (cov > 1.0f) cov = 1.0f;
+            pp_blend_px(bits, W, H, x, y, r, g, b, (uint32_t)(cov * (float)alpha + 0.5f));
+        }
+    }
+}
+
+static void pp_fill_roundrect_aa(uint32_t *bits, int W, int H, int x0, int y0, int x1, int y1, float rad,
+                                 COLORREF fillClr, COLORREF borderClr, int alpha, COLORREF accentClr, int accentW) {
+    float hw = (float)(x1 - x0) * 0.5f;
+    float hh = (float)(y1 - y0) * 0.5f;
+    float cx = (float)x0 + hw, cy = (float)y0 + hh;
+    if (rad > hw) rad = hw;
+    if (rad > hh) rad = hh;
+    int rx0 = x0 - 1, ry0 = y0 - 1, rx1 = x1 + 1, ry1 = y1 + 1;
+    if (rx0 < 0) rx0 = 0; if (ry0 < 0) ry0 = 0;
+    if (rx1 > W) rx1 = W; if (ry1 > H) ry1 = H;
+    uint32_t fr = GetRValue(fillClr), fg = GetGValue(fillClr), fb = GetBValue(fillClr);
+    uint32_t br = GetRValue(borderClr), bg = GetGValue(borderClr), bb = GetBValue(borderClr);
+    uint32_t ar = GetRValue(accentClr), ag = GetGValue(accentClr), ab = GetBValue(accentClr);
+    for (int y = ry0; y < ry1; y++) {
+        float py = fabsf(((float)y + 0.5f) - cy) - (hh - rad);
+        for (int x = rx0; x < rx1; x++) {
+            float px = fabsf(((float)x + 0.5f) - cx) - (hw - rad);
+            float qx = px > 0.0f ? px : 0.0f;
+            float qy = py > 0.0f ? py : 0.0f;
+            float outside = sqrtf(qx * qx + qy * qy);
+            float inside = (px > py ? px : py);
+            if (inside > 0.0f) inside = 0.0f;
+            float sdf = outside + inside - rad; // < 0 inside
+            float cov = 0.5f - sdf;
+            if (cov <= 0.0f) continue;
+            if (cov > 1.0f) cov = 1.0f;
+            uint32_t cr = fr, cg = fg, cb = fb;
+            if (sdf > -1.15f) {
+                cr = br; cg = bg; cb = bb;
+            } else if (accentW > 0 && x >= x0 + 1 && x < x0 + 1 + accentW) {
+                cr = ar; cg = ag; cb = ab;
+            }
+            pp_blend_px(bits, W, H, x, y, cr, cg, cb, (uint32_t)(cov * (float)alpha + 0.5f));
+        }
+    }
+}
+
+static void pp_ensure_fonts(void) {
+    if (!g_ppMetaFont) {
+        g_ppMetaFont = CreateFontW(-11, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET,
+                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                   DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    }
+    if (!g_ppBodyFont) {
+        g_ppBodyFont = CreateFontW(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                                   OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                   DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    }
+}
+
+// Draw crisp Segoe UI text directly on an opaque card region in the 32-bit DIB and fix alpha to 255.
+static void pp_draw_card_text(HDC dc, uint32_t *bits, int W, int H, HFONT font,
+                              int x, int y, int maxW, int maxH, const wchar_t *txt, COLORREF clr, int cardAlpha) {
+    if (!txt || !txt[0] || maxW <= 2 || maxH <= 2) return;
+    RECT tr = { x, y, x + maxW, y + maxH };
+    HGDIOBJ of = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, clr);
+    DrawTextW(dc, txt, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(dc, of);
+    int rx0 = x < 0 ? 0 : x, ry0 = y < 0 ? 0 : y;
+    int rx1 = (x + maxW) > W ? W : (x + maxW);
+    int ry1 = (y + maxH) > H ? H : (y + maxH);
+    uint32_t a = (uint32_t)cardAlpha;
+    for (int py = ry0; py < ry1; py++) {
+        uint32_t *row = bits + (size_t)py * (size_t)W;
+        for (int px = rx0; px < rx1; px++) {
+            uint32_t v = row[px];
+            if ((v >> 24) == 0 && (v & 0x00FFFFFFu) != 0) {
+                uint32_t r = (v >> 16) & 0xFF, g = (v >> 8) & 0xFF, b = v & 0xFF;
+                row[px] = (a << 24) | (((r * a) / 255) << 16) | (((g * a) / 255) << 8) | ((b * a) / 255);
+            }
+        }
+    }
+}
+
+static void pin_ping_update(int pl, DWORD now) {
+    EdGeom g;
+    int ctx = pl ? cur_arr() : cur_pat();
+    int i, hasPings = 0, nNotes = 0;
+    FlimNoteDraw notes[32];
+
+    g_noteDelWantId[pl] = -1;
+    SetRectEmpty(&g_noteDelWantRc[pl]);
+
+    if (g_netState != NET_ON || !g_mainForm || IsIconic(g_mainForm) || !ed_geom(pl, &g)) {
+        if (g_ppWnd[pl] && IsWindowVisible(g_ppWnd[pl])) ShowWindow(g_ppWnd[pl], SW_HIDE);
+        g_noteHoverId[pl] = -1;
+        return;
+    }
+
+    EnterCriticalSection(&g_netTextLock);
+    for (i = 0; i < g_nFxPings; i++) {
+        if (g_fxPings[i].pl == pl && g_fxPings[i].ctx == ctx && now - g_fxPings[i].at < g_fxPings[i].dur) {
+            hasPings = 1; break;
+        }
+    }
+    LeaveCriticalSection(&g_netTextLock);
+
+    if (g_showGridNotes) {
+        nNotes = flim_imgui_get_notes(notes, 32, g_myId, g_isLeader ? 1 : 0);
+        int visibleNotes = 0;
+        for (i = 0; i < nNotes; i++) if (notes[i].pl == pl && notes[i].p == ctx) visibleNotes++;
+        if (visibleNotes == 0) nNotes = 0;
+    }
+
+    if (!hasPings && nNotes == 0) {
+        if (g_ppWnd[pl] && IsWindowVisible(g_ppWnd[pl])) ShowWindow(g_ppWnd[pl], SW_HIDE);
+        g_noteHoverId[pl] = -1;
+        return;
+    }
+
+    HWND w = pp_window(pl);
+    if (!w) return;
+    int W = g.W, H = g.H;
+    if (W <= 0 || H <= 0) return;
+
+    if (!g_ppDC[pl] || !g_ppBmp[pl] || g_ppW[pl] != W || g_ppH[pl] != H) {
+        HDC sdc = GetDC(NULL);
+        if (!g_ppDC[pl]) g_ppDC[pl] = CreateCompatibleDC(sdc);
+        if (g_ppBmp[pl]) { DeleteObject(g_ppBmp[pl]); g_ppBmp[pl] = NULL; g_ppBits[pl] = NULL; }
+        BITMAPINFO bi; memset(&bi, 0, sizeof(bi));
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = W;
+        bi.bmiHeader.biHeight = -H;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        g_ppBmp[pl] = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, (void **)&g_ppBits[pl], NULL, 0);
+        ReleaseDC(NULL, sdc);
+        g_ppW[pl] = W; g_ppH[pl] = H;
+    }
+    if (!g_ppBits[pl]) return;
+    memset(g_ppBits[pl], 0, (size_t)W * (size_t)H * 4);
+    pp_ensure_fonts();
+
+    HGDIOBJ oldBmp = SelectObject(g_ppDC[pl], g_ppBmp[pl]);
+    uint32_t *bits = g_ppBits[pl];
+
+    // 1. Visual Pings (Ctrl+Alt+Click, 2.5s): AA ease-out waves + center dot with thin ring + Option 1 Segoe UI pill (no [!], no cross)
+    if (hasPings) {
+        EnterCriticalSection(&g_netTextLock);
+        for (i = 0; i < g_nFxPings; i++) {
+            FxPing *pg = &g_fxPings[i];
+            DWORD dt = now - pg->at;
+            int sx, sy;
+            if (pg->pl != pl || pg->ctx != ctx || dt >= pg->dur) continue;
+            sx = (int)(pg->x / g.tpp) - g.hs;
+            if (!pl) sy = (int)(((double)g.topkey - pg->y / 100.0) * g.keyh) - g.vs;
+            else {
+                int t = pg->y / 100, top, hh;
+                if (t < 1 || t > PL_TRK_MAX || !trk_rows(g.arr, t, &top, &hh)) continue;
+                sy = top - g.vs + hh * (pg->y % 100) / 100;
+            }
+            if (sx < -60 || sy < -60 || sx > W + 60 || sy > H + 60) continue;
+
+            float frac = (float)dt / (float)pg->dur;
+            float fadeAll = frac > 0.72f ? (1.0f - (frac - 0.72f) / 0.28f) : 1.0f;
+            if (fadeAll < 0.0f) fadeAll = 0.0f;
+
+            // Two staggered expanding ease-out rings
+            for (int wave = 0; wave < 2; wave++) {
+                DWORD wdt = (dt + (wave ? 450 : 0)) % 950;
+                float p = (float)wdt / 950.0f;
+                float ease = 1.0f - (1.0f - p) * (1.0f - p);
+                float rad = 8.0f + ease * 36.0f;
+                int a = (int)((1.0f - p) * fadeAll * 215.0f);
+                if (a > 2) pp_stroke_ring_aa(bits, W, H, (float)sx, (float)sy, rad, 1.8f, pg->c, a);
+            }
+
+            // Center dot + thin ring in author color (no thick cross)
+            int coreA = (int)(fadeAll * 245.0f);
+            pp_stroke_ring_aa(bits, W, H, (float)sx, (float)sy, 7.5f, 1.4f, pg->c, (int)(fadeAll * 210.0f));
+            pp_fill_circle_aa(bits, W, H, (float)sx, (float)sy, 3.6f, pg->c, coreA);
+
+            // Option 1 Segoe UI pill: #1C2127 bg, #3B4450 1px border, colored dot + author name (no [!])
+            wchar_t wby[64];
+            SIZE ts = { 48, 14 };
+            MultiByteToWideChar(CP_UTF8, 0, pg->by, -1, wby, 64);
+            HGDIOBJ of = SelectObject(g_ppDC[pl], g_ppMetaFont);
+            GetTextExtentPoint32W(g_ppDC[pl], wby, (int)wcslen(wby), &ts);
+            SelectObject(g_ppDC[pl], of);
+
+            int pw = ts.cx + 26;
+            int ph = 22;
+            int px0 = sx - pw / 2;
+            int py0 = sy - 16 - ph;
+            if (px0 < 6) px0 = 6;
+            if (px0 + pw > W - 6) px0 = W - 6 - pw;
+            if (py0 < 6) py0 = sy + 16;
+            int pillA = (int)(fadeAll * 245.0f);
+            pp_fill_roundrect_aa(bits, W, H, px0, py0, px0 + pw, py0 + ph, 6.0f,
+                                 RGB(0x1C, 0x21, 0x27), RGB(0x3B, 0x44, 0x50), pillA, 0, 0);
+            pp_fill_circle_aa(bits, W, H, (float)(px0 + 10), (float)(py0 + ph / 2), 3.2f, pg->c, pillA);
+            pp_draw_card_text(g_ppDC[pl], bits, W, H, g_ppMetaFont,
+                              px0 + 18, py0 + 3, pw - 22, ph - 6, wby, RGB(0xF0, 0xF2, 0xF5), pillA);
+        }
+        LeaveCriticalSection(&g_netTextLock);
+    }
+
+    // 2. Sticky Notes / Pins (Ctrl+Alt+N): 10px AA dot + 1.5px #1C2127 ring; Option 1 hover card with 3px accent bar & integrated X
+    if (nNotes > 0) {
+        POINT mpt = { -9999, -9999 };
+        int hoverIdx = -1, hoverSx = 0, hoverSy = 0, bestDist2 = 28 * 28;
+        int prevIdx = -1, prevSx = 0, prevSy = 0;
+        if (GetCursorPos(&mpt)) {
+            POINT org = { g.L, g.T };
+            ClientToScreen(g.h, &org);
+            mpt.x -= org.x; mpt.y -= org.y;
+        }
+
+        for (i = 0; i < nNotes; i++) {
+            FlimNoteDraw *nt = &notes[i];
+            int sx, sy, dx, dy, d2;
+            if (nt->pl != pl || nt->p != ctx) continue;
+            sx = (int)(nt->x / g.tpp) - g.hs;
+            if (!pl) sy = (int)(((double)g.topkey - nt->y / 100.0) * g.keyh) - g.vs;
+            else {
+                int t = nt->y / 100, top, hh;
+                if (t < 1 || t > PL_TRK_MAX || !trk_rows(g.arr, t, &top, &hh)) continue;
+                sy = top - g.vs + hh * (nt->y % 100) / 100;
+            }
+            if (sx < -20 || sy < -20 || sx > W + 20 || sy > H + 20) continue;
+
+            // Closed pin: 10px diameter (r=5.0) in author color + 1.5px #1C2127 outer ring
+            pp_fill_circle_aa(bits, W, H, (float)sx, (float)sy, 6.5f, RGB(0x1C, 0x21, 0x27), 245);
+            pp_fill_circle_aa(bits, W, H, (float)sx, (float)sy, 5.0f, nt->color, 255);
+
+            if (nt->id == g_noteHoverId[pl]) { prevIdx = i; prevSx = sx; prevSy = sy; }
+            dx = mpt.x - sx; dy = mpt.y - sy;
+            d2 = dx * dx + dy * dy;
+            if (d2 <= bestDist2) { bestDist2 = d2; hoverIdx = i; hoverSx = sx; hoverSy = sy; }
+        }
+
+        if (hoverIdx < 0 && prevIdx >= 0 && !IsRectEmpty(&g_noteTipRc[pl])) {
+            RECT keepRc = g_noteTipRc[pl];
+            InflateRect(&keepRc, 12, 14);
+            if (PtInRect(&keepRc, mpt)) { hoverIdx = prevIdx; hoverSx = prevSx; hoverSy = prevSy; }
+        }
+
+        if (hoverIdx >= 0) {
+            FlimNoteDraw *nt = &notes[hoverIdx];
+            // Subtle highlight ring around hovered pin
+            pp_stroke_ring_aa(bits, W, H, (float)hoverSx, (float)hoverSy, 8.5f, 1.4f, nt->color, 220);
+
+            char meta[80];
+            wchar_t wmeta[80], wbody[160];
+            if (nt->time[0]) sprintf_s(meta, sizeof(meta), "%s \xC2\xB7 %s", nt->by, nt->time);
+            else strncpy_s(meta, sizeof(meta), nt->by, _TRUNCATE);
+            MultiByteToWideChar(CP_UTF8, 0, meta, -1, wmeta, 80);
+            MultiByteToWideChar(CP_UTF8, 0, nt->text, -1, wbody, 160);
+
+            SIZE sm = { 60, 13 }, sb = { 90, 16 };
+            HGDIOBJ of = SelectObject(g_ppDC[pl], g_ppMetaFont);
+            GetTextExtentPoint32W(g_ppDC[pl], wmeta, (int)wcslen(wmeta), &sm);
+            SelectObject(g_ppDC[pl], g_ppBodyFont);
+            GetTextExtentPoint32W(g_ppDC[pl], wbody, (int)wcslen(wbody), &sb);
+            SelectObject(g_ppDC[pl], of);
+
+            int textW = sm.cx + (nt->canDel ? 22 : 0);
+            if (sb.cx > textW) textW = sb.cx;
+            if (textW < 96) textW = 96;
+            if (textW > 260) textW = 260;
+            int cw = textW + 22; // 3px accent bar + padding
+            int ch = 44;
+            int cx0 = hoverSx - cw / 2;
+            int cy0 = hoverSy - 12 - ch;
+            if (cx0 < 6) cx0 = 6;
+            if (cx0 + cw > W - 6) cx0 = W - 6 - cw;
+            if (cx0 < 6) cx0 = 6;
+            if (cy0 < 6) cy0 = hoverSy + 14;
+
+            pp_fill_roundrect_aa(bits, W, H, cx0, cy0, cx0 + cw, cy0 + ch, 6.0f,
+                                 RGB(0x1C, 0x21, 0x27), RGB(0x3B, 0x44, 0x50), 252, nt->color, 3);
+            pp_draw_card_text(g_ppDC[pl], bits, W, H, g_ppMetaFont,
+                              cx0 + 11, cy0 + 5, cw - (nt->canDel ? 34 : 18), 15, wmeta, RGB(0x9A, 0xA5, 0xB4), 252);
+            pp_draw_card_text(g_ppDC[pl], bits, W, H, g_ppBodyFont,
+                              cx0 + 11, cy0 + 21, cw - 18, 18, wbody, RGB(0xF0, 0xF2, 0xF5), 252);
+
+            g_noteHoverId[pl] = nt->id;
+            SetRect(&g_noteTipRc[pl], cx0, cy0, cx0 + cw, cy0 + ch);
+            if (nt->canDel) {
+                POINT org = { g.L, g.T };
+                ClientToScreen(g.h, &org);
+                int dx0 = cx0 + cw - 20, dy0 = cy0 + 5;
+                g_noteDelWantId[pl] = nt->id;
+                SetRect(&g_noteDelWantRc[pl], org.x + dx0, org.y + dy0, org.x + dx0 + 16, org.y + dy0 + 16);
+            }
+        } else {
+            g_noteHoverId[pl] = -1;
+            SetRectEmpty(&g_noteTipRc[pl]);
+        }
+    } else {
+        g_noteHoverId[pl] = -1;
+        SetRectEmpty(&g_noteTipRc[pl]);
+    }
+
+    POINT org = { g.L, g.T }, src = { 0, 0 };
+    SIZE sz = { W, H };
+    BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    ClientToScreen(g.h, &org);
+    UpdateLayeredWindow(w, NULL, &org, &sz, g_ppDC[pl], &src, 0, &bf, ULW_ALPHA);
+    SelectObject(g_ppDC[pl], oldBmp);
+    SetWindowPos(w, HWND_TOP, org.x, org.y, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE);
 }
 
 static LRESULT CALLBACK fx_wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
@@ -7685,135 +8294,7 @@ static LRESULT CALLBACK fx_wnd_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             }
         }
 
-        // 1. Visual Pings
-        EnterCriticalSection(&g_netTextLock);
-        for (i = 0; i < g_nFxPings; i++) {
-            FxPing *pg = &g_fxPings[i];
-            DWORD dt = now - pg->at;
-            int sx, sy;
-            if (pg->pl != pl || pg->ctx != ctx || dt >= pg->dur) continue;
-            sx = (int)(pg->x / g.tpp) - g.hs;
-            if (!pl) sy = (int)(((double)g.topkey - pg->y / 100.0) * g.keyh) - g.vs;
-            else {
-                int t = pg->y / 100, top, hh;
-                if (t < 1 || t > PL_TRK_MAX || !trk_rows(g.arr, t, &top, &hh)) continue;
-                sy = top - g.vs + hh * (pg->y % 100) / 100;
-            }
-            if (sx < -40 || sy < -40 || sx > W + 40 || sy > H + 40) continue;
-            {
-                double frac = (double)dt / (double)pg->dur;
-                double pulse = (double)(dt % 850) / 850.0;
-                int r1 = 8 + (int)(pulse * 34.0);
-                int r2 = 4 + (int)(((double)((dt + 425) % 850) / 850.0) * 28.0);
-                HPEN pen = CreatePen(PS_SOLID, 2, pg->c);
-                HBRUSH nb = (HBRUSH)GetStockObject(NULL_BRUSH);
-                HBRUSH dotBr = CreateSolidBrush(pg->c);
-                HGDIOBJ op = SelectObject(mem, pen), ob = SelectObject(mem, nb);
-                Ellipse(mem, sx - r1, sy - r1, sx + r1, sy + r1);
-                if (frac < 0.85) Ellipse(mem, sx - r2, sy - r2, sx + r2, sy + r2);
-                MoveToEx(mem, sx - 6, sy, NULL); LineTo(mem, sx + 7, sy);
-                MoveToEx(mem, sx, sy - 6, NULL); LineTo(mem, sx, sy + 7);
-                SelectObject(mem, dotBr);
-                Ellipse(mem, sx - 3, sy - 3, sx + 4, sy + 4);
-                SelectObject(mem, op); SelectObject(mem, ob);
-                DeleteObject(pen); DeleteObject(dotBr);
-
-                wchar_t wlbl[64];
-                char lbl[64];
-                sprintf_s(lbl, sizeof(lbl), "[!] %s", pg->by);
-                MultiByteToWideChar(CP_UTF8, 0, lbl, -1, wlbl, 64);
-                fx_draw_pill(mem, font, sx, sy - 16, wlbl, pg->c, pg->c);
-            }
-        }
-        LeaveCriticalSection(&g_netTextLock);
-
-        // 2. Sticky Notes anchored on grid (Ctrl+Alt+N): discreet semi-transparent pin, expands on hover with clickable X
-        g_noteDelWantId[pl] = -1;
-        SetRectEmpty(&g_noteDelWantRc[pl]);
-        if (g_showGridNotes) {
-            FlimNoteDraw notes[32];
-            int nNotes = flim_imgui_get_notes(notes, 32, g_myId, g_isLeader ? 1 : 0);
-            POINT mpt = { -9999, -9999 };
-            int hoverIdx = -1, hoverSx = 0, hoverSy = 0, bestDist2 = 28 * 28;
-            int prevIdx = -1, prevSx = 0, prevSy = 0;
-            if (GetCursorPos(&mpt)) ScreenToClient(h, &mpt);
-
-            for (i = 0; i < nNotes; i++) {
-                FlimNoteDraw *nt = &notes[i];
-                int sx, sy, dx, dy, d2;
-                if (nt->pl != pl || nt->p != ctx) continue;
-                sx = (int)(nt->x / g.tpp) - g.hs;
-                if (!pl) sy = (int)(((double)g.topkey - nt->y / 100.0) * g.keyh) - g.vs;
-                else {
-                    int t = nt->y / 100, top, hh;
-                    if (t < 1 || t > PL_TRK_MAX || !trk_rows(g.arr, t, &top, &hh)) continue;
-                    sy = top - g.vs + hh * (nt->y % 100) / 100;
-                }
-                if (sx < -20 || sy < -20 || sx > W + 20 || sy > H + 20) continue;
-                {
-                    COLORREF pinFill = fx_soft_color(nt->color, RGB(0x2B, 0x35, 0x44), 55);
-                    HPEN rim = CreatePen(PS_SOLID, 1, RGB(0x1B, 0x22, 0x2B));
-                    HBRUSH dotBr = CreateSolidBrush(pinFill);
-                    HGDIOBJ op = SelectObject(mem, rim), ob = SelectObject(mem, dotBr);
-                    Ellipse(mem, sx - 3, sy - 3, sx + 4, sy + 4);
-                    SelectObject(mem, op); SelectObject(mem, ob);
-                    DeleteObject(rim); DeleteObject(dotBr);
-                }
-                if (nt->id == g_noteHoverId[pl]) { prevIdx = i; prevSx = sx; prevSy = sy; }
-                dx = mpt.x - sx; dy = mpt.y - sy;
-                d2 = dx * dx + dy * dy;
-                if (d2 <= bestDist2) {
-                    bestDist2 = d2;
-                    hoverIdx = i;
-                    hoverSx = sx;
-                    hoverSy = sy;
-                }
-            }
-
-            // Keep previously hovered note open while cursor moves from pin into its tooltip / X button
-            if (hoverIdx < 0 && prevIdx >= 0 && !IsRectEmpty(&g_noteTipRc[pl])) {
-                RECT keepRc = g_noteTipRc[pl];
-                InflateRect(&keepRc, 10, 14);
-                if (PtInRect(&keepRc, mpt)) {
-                    hoverIdx = prevIdx;
-                    hoverSx = prevSx;
-                    hoverSy = prevSy;
-                }
-            }
-
-            if (hoverIdx >= 0) {
-                FlimNoteDraw *nt = &notes[hoverIdx];
-                COLORREF softBorder = fx_soft_color(nt->color, RGB(0x3B, 0x47, 0x58), 45);
-                HPEN ring = CreatePen(PS_SOLID, 1, softBorder);
-                HBRUSH nb = (HBRUSH)GetStockObject(NULL_BRUSH);
-                HGDIOBJ op = SelectObject(mem, ring), ob = SelectObject(mem, nb);
-                Ellipse(mem, hoverSx - 6, hoverSy - 6, hoverSx + 7, hoverSy + 7);
-                SelectObject(mem, op); SelectObject(mem, ob);
-                DeleteObject(ring);
-
-                char lbl[180];
-                wchar_t wlbl[180];
-                RECT tipRc, delRc;
-                sprintf_s(lbl, sizeof(lbl), "%s - %s", nt->text, nt->by);
-                MultiByteToWideChar(CP_UTF8, 0, lbl, -1, wlbl, 180);
-                fx_draw_note_tip(mem, fx_note_font(), hoverSx, hoverSy - 10, W, wlbl,
-                                 softBorder, RGB(0xC8, 0xD0, 0xD8), nt->canDel, &tipRc, &delRc);
-                g_noteHoverId[pl] = nt->id;
-                g_noteTipRc[pl] = tipRc;
-                if (nt->canDel && !IsRectEmpty(&delRc)) {
-                    POINT tl = { delRc.left, delRc.top };
-                    ClientToScreen(h, &tl);
-                    g_noteDelWantId[pl] = nt->id;
-                    SetRect(&g_noteDelWantRc[pl], tl.x, tl.y, tl.x + (delRc.right - delRc.left), tl.y + (delRc.bottom - delRc.top));
-                }
-            } else {
-                g_noteHoverId[pl] = -1;
-                SetRectEmpty(&g_noteTipRc[pl]);
-            }
-        } else {
-            g_noteHoverId[pl] = -1;
-            SetRectEmpty(&g_noteTipRc[pl]);
-        }
+        // 1 & 2. Visual Pings and Sticky Notes are rendered on the 32-bit anti-aliased FlimPinPing layer.
 
         // 3. Ephemeral Cursor Chat bubbles (5.5s, anchored beside peer or self cursor)
         EnterCriticalSection(&g_netTextLock);
@@ -7931,8 +8412,6 @@ static void fx_paint_ed(int pl, DWORD now) {
 
     if (!any || !ed_geom(pl, &g) || g_netState != NET_ON || !g_mainForm || IsIconic(g_mainForm)) {
         if (g_fxWnd[pl] && IsWindowVisible(g_fxWnd[pl])) ShowWindow(g_fxWnd[pl], SW_HIDE);
-        g_noteHoverId[pl] = -1;
-        g_noteDelWantId[pl] = -1;
         return;
     }
     if (!(w = fx_window(pl))) return;
@@ -7948,6 +8427,8 @@ static void fx_update(void) {
     zone_fill_update(now);
     fx_paint_ed(0, now);
     fx_paint_ed(1, now);
+    pin_ping_update(0, now);
+    pin_ping_update(1, now);
     if (g_noteDelWantId[1] > 0) pick = 1;
     else if (g_noteDelWantId[0] > 0) pick = 0;
     if (pick >= 0 && g_netState == NET_ON && g_mainForm && !IsIconic(g_mainForm)) {

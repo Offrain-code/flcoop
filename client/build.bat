@@ -32,7 +32,7 @@ rc /nologo /fo "%OUT%\flim.res" "%ROOT%launcher\flim.rc"
 if errorlevel 1 exit /b 1
 
 echo === compiling launcher exe ===
-cl /nologo /O2 /W3 "%ROOT%launcher\flim.c" "%OUT%\flim.res" /Fe:"%OUT%\flcoop.exe" /Fo:"%OUT%\\" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib winhttp.lib
+cl /nologo /O2 /W3 "%ROOT%launcher\flim.c" "%OUT%\flim.res" /Fe:"%OUT%\flcoop.exe" /Fo:"%OUT%\\" /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib gdi32.lib winhttp.lib
 if errorlevel 1 exit /b 1
 
 echo === done ===

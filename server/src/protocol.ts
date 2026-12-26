@@ -161,6 +161,15 @@ export interface CoopCheckpoint {
   compressed?: boolean;
 }
 
+export interface CoopTodoItem {
+  id: number;
+  text: string;
+  done: boolean;
+  by: string;
+  doneBy?: string;
+  time: string;
+}
+
 // ---- server -> client ----
 export type ServerMsg =
   // blob: this session's key for the sample store (header x-flim-key, see blobs.ts)
@@ -174,9 +183,9 @@ export type ServerMsg =
   | { t: "project_swap"; flp?: string; epoch: number; flpHash?: string; flpSize?: number; compressed?: boolean } // members: show resync notice, reload
   | { t: "presence"; peers: PeerInfo[] }
   | { t: "role_change"; role: Role; resume?: string; by?: string } // S10 host handover
-  | { t: "coop_state"; polls: CoopPollView[]; chat: CoopChatMessage[]; history: CoopHistoryItem[]; claims: CoopClaim[]; zones: CoopZone[]; missingVsts: CoopMissingVstReport[]; notes: CoopStickyNote[]; invites: CoopInviteView[]; checkpoints: CoopCheckpoint[]; syncPlay: boolean; catchup: string; totalOps: number; startedAt: number }
-  | { t: "coop_delta"; op: "chat.add" | "history.add" | "poll.update" | "zone.update" | "note.add" | "note.del" | "claims.update" | "vsts.update" | "invites.update" | "checkpoint.update" | "syncplay.update"; data: unknown; totalOps?: number }
-  | { t: "coop_fx"; kind: "ping" | "cursor_chat" | "zone_request" | "transport"; fromId: string; by: string; color: string; w?: "pr" | "pl"; p?: number; x?: number; y?: number; text?: string; zoneId?: number; playing?: boolean; bar?: number }
+  | { t: "coop_state"; polls: CoopPollView[]; chat: CoopChatMessage[]; history: CoopHistoryItem[]; claims: CoopClaim[]; zones: CoopZone[]; missingVsts: CoopMissingVstReport[]; notes: CoopStickyNote[]; invites: CoopInviteView[]; checkpoints: CoopCheckpoint[]; todos: CoopTodoItem[]; syncPlay: boolean; catchup: string; totalOps: number; startedAt: number }
+  | { t: "coop_delta"; op: "chat.add" | "history.add" | "poll.update" | "zone.update" | "note.add" | "note.del" | "claims.update" | "vsts.update" | "invites.update" | "checkpoint.update" | "syncplay.update" | "todo.update"; data: unknown; totalOps?: number }
+  | { t: "coop_fx"; kind: "ping" | "cursor_chat" | "zone_request" | "zone_denied" | "transport"; fromId: string; by: string; color: string; w?: "pr" | "pl"; p?: number; x?: number; y?: number; text?: string; zoneId?: number; playing?: boolean; bar?: number }
   | { t: "coop_export"; format: "md"; filename: string; content: string }
   | { t: "pong"; ts: number }
   | { t: "leader_left" } // session is ending

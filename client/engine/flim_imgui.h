@@ -22,6 +22,21 @@ extern "C" {
 #define FLIM_ACT_SAVE_CHECKPOINT 11
 #define FLIM_ACT_EXPORT_ZIP    12
 #define FLIM_ACT_CLEAN_CACHE   13
+#define FLIM_ACT_CMD_PALETTE   14
+#define FLIM_ACT_VST_CHECK     15
+
+// Phase 5: Unified Option 1 modal popups (replaces legacy Win32 DialogBox/MessageBox/TrackPopupMenu)
+#define FLIM_POP_NONE          0
+#define FLIM_POP_CONNECT       1
+#define FLIM_POP_HOST          2
+#define FLIM_POP_HOSTED        3
+#define FLIM_POP_DISCONNECT    4
+#define FLIM_POP_ALERT         5
+#define FLIM_POP_ACCESS_REQ    6
+#define FLIM_POP_VST_CHECK     7
+#define FLIM_POP_RESTORE_CP    8
+#define FLIM_POP_CTX_MENU      9
+#define FLIM_POP_CMD_PALETTE   10
 
 typedef struct {
     int id;
@@ -67,6 +82,8 @@ typedef struct {
     const char *myName;
     const char *myId;
     const char *baseLinkUrl; // e.g. tunnel URL for short invite links (S11)
+    const char *hostedLink;  // full hosted link/code text when hosting
+    const char *recentSessions; // newline-separated "url|label" recent sessions from flim.ini
     COLORREF   *myColorRgb; // RGB chosen by local user (synced to all peers)
     // U9 Lag-aware nudge
     int *lagNudgeActive;
@@ -114,6 +131,11 @@ typedef struct {
     void (*on_export_zip)(void);
     void (*on_clean_cache)(int olderThanDays);
     void (*on_toggle_sync_play)(int enabled);
+    // Phase 5: Unified Option 1 modal actions (non-blocking, executed outside Win32 DialogBox)
+    void (*on_do_connect)(const char *urlOrInvite, const char *password, const char *name);
+    void (*on_do_host)(int localHost, const char *url, const char *password, const char *ownerKey, const char *name);
+    void (*on_do_disconnect)(void);
+    void (*on_open_logs)(void);
 } FlimImGuiCtx;
 
 int  flim_imgui_init(HWND hwnd, int w, int h);
@@ -127,6 +149,8 @@ void flim_imgui_on_coop_export(const char *json);
 void flim_imgui_reset_state(void);
 int  flim_imgui_get_notes(FlimNoteDraw *out, int maxOut, const char *myId, int isLeader);
 int  flim_imgui_get_zones(FlimZoneDraw *out, int maxOut, const char *myId, int isLeader);
+void flim_imgui_open_popup(int kind, const char *title, const char *body, const char *extra1, int id1);
+int  flim_imgui_has_popup(void);
 
 #ifdef __cplusplus
 }

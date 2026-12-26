@@ -8,7 +8,7 @@ import { addWsEgress } from "./egress";
 import {
   CAP_COOP_DELTA, CAP_FLP_BLOB,
   CoopChatMessage, CoopCheckpoint, CoopClaim, CoopHistoryItem, CoopInviteView, CoopMissingVstReport, CoopPollView, CoopStickyNote,
-  CoopZone, CoopZoneScope,
+  CoopTodoItem, CoopZone, CoopZoneScope,
   LOCK_TTL_MS, NotesMode, Op, PeerInfo, Role, ServerMsg, UnitKey, UserInfo,
 } from "./protocol";
 
@@ -204,6 +204,8 @@ export class Session {
   private checkpoints: InternalCheckpoint[] = [];
   private nextCheckpointId = 1;
   private lastCheckpointHistIdx = 0;
+  private todos: CoopTodoItem[] = [];
+  private nextTodoId = 1;
   private syncPlayEnabled = false;
   private lastTransportAt = 0;
   private lastTransportBy = "";
@@ -1013,6 +1015,7 @@ export class Session {
         history: this.historyViews().slice(-80),
         notes: this.notes.slice(-50),
         checkpoints: this.checkpointViews(),
+        todos: this.todos.slice(-50),
         syncPlay: this.syncPlayEnabled,
         totalOps: this.totalEditOps,
       };
@@ -1034,6 +1037,10 @@ export class Session {
         if (Array.isArray(raw.checkpoints)) {
           this.checkpoints = (raw.checkpoints as CoopCheckpoint[]).slice(-MAX_CHECKPOINTS).map((c) => ({ ...c }));
           this.nextCheckpointId = this.checkpoints.reduce((m, c) => Math.max(m, c.id), 0) + 1;
+        }
+        if (Array.isArray(raw.todos)) {
+          this.todos = (raw.todos as CoopTodoItem[]).slice(-50).map((t) => ({ ...t }));
+          this.nextTodoId = this.todos.reduce((m, t) => Math.max(m, t.id), 0) + 1;
         }
         if (typeof raw.syncPlay === "boolean") this.syncPlayEnabled = raw.syncPlay;
         if (typeof raw.totalOps === "number" && raw.totalOps > 0) this.totalEditOps = raw.totalOps;
@@ -1069,6 +1076,7 @@ export class Session {
       notes: this.notes,
       invites: client.user.id === this.leaderId ? this.inviteViews() : [],
       checkpoints: this.checkpointViews(),
+      todos: this.todos,
       syncPlay: this.syncPlayEnabled,
       catchup,
       totalOps: this.totalEditOps,
@@ -1085,7 +1093,7 @@ export class Session {
   }
 
   private emitCoopDelta(
-    op: "chat.add" | "history.add" | "poll.update" | "zone.update" | "note.add" | "note.del" | "claims.update" | "vsts.update" | "invites.update" | "checkpoint.update" | "syncplay.update",
+    op: "chat.add" | "history.add" | "poll.update" | "zone.update" | "note.add" | "note.del" | "claims.update" | "vsts.update" | "invites.update" | "checkpoint.update" | "syncplay.update" | "todo.update",
     data: unknown,
     deltaOnly = false,
   ): void {
@@ -1570,6 +1578,93 @@ export class Session {
             });
           }
         }
+        return;
+      }
+
+      case "zone.deny_access": {
+        const id = Math.floor(Number(data.id) || 0);
+        const targetId = cleanText(data.targetId, 64);
+        const z = this.zones.get(id);
+        if (!z || z.ownerId !== from.user.id) return;
+        const lbl = zoneLabel(z);
+        this.pushHistory(from.user.name, from.user.color ?? "", `recusou acesso a ${lbl}`);
+        for (const c of this.clients) {
+          if (targetId ? c.user.id === targetId : c.user.id !== from.user.id) {
+            send(c.ws, {
+              t: "coop_fx",
+              kind: "zone_denied",
+              zoneId: z.id,
+              fromId: from.user.id,
+              by: from.user.name,
+              color: from.user.color ?? "",
+              text: `${from.user.name} manteve ${lbl} travada`,
+            });
+          }
+        }
+        return;
+      }
+
+      case "vst.suggest_bounce": {
+        const plugin = cleanText(data.plugin, 64) || "plugin ausente";
+        const forUser = cleanText(data.forUser, 32);
+        const now = Date.now();
+        const msgText = forUser
+          ? `[Bounce] Sugestao: consolidar/bounce de "${plugin}" (ausente para ${forUser})`
+          : `[Bounce] Sugestao: consolidar/bounce de "${plugin}"`;
+        const chatMsg: CoopChatMessage = {
+          id: this.nextCoopId++,
+          fromId: from.user.id,
+          by: from.user.name,
+          color: from.user.color ?? "",
+          text: msgText,
+          time: fmtHHMM(now),
+          at: now,
+        };
+        this.chat.push(chatMsg);
+        if (this.chat.length > 100) this.chat.shift();
+        this.chatSeq++;
+        this.pushHistory(from.user.name, from.user.color ?? "", `sugeriu bounce de ${plugin}`);
+        this.emitCoopDelta("chat.add", chatMsg);
+        return;
+      }
+
+      case "todo.add": {
+        const text = cleanText(data.text, 120);
+        if (!text) return;
+        const item: CoopTodoItem = {
+          id: this.nextTodoId++,
+          text,
+          done: false,
+          by: from.user.name,
+          time: fmtHHMM(Date.now()),
+        };
+        this.todos.push(item);
+        if (this.todos.length > 50) this.todos.shift();
+        this.pushHistory(from.user.name, from.user.color ?? "", `adicionou tarefa "${text.slice(0, 40)}"`);
+        this.savePersisted();
+        this.emitCoopDelta("todo.update", this.todos);
+        return;
+      }
+
+      case "todo.toggle": {
+        const id = Math.floor(Number(data.id) || 0);
+        const item = this.todos.find((t) => t.id === id);
+        if (!item) return;
+        item.done = !item.done;
+        item.doneBy = item.done ? from.user.name : undefined;
+        this.pushHistory(from.user.name, from.user.color ?? "", `${item.done ? "concluiu" : "reabriu"} "${item.text.slice(0, 40)}"`);
+        this.savePersisted();
+        this.emitCoopDelta("todo.update", this.todos);
+        return;
+      }
+
+      case "todo.del": {
+        const id = Math.floor(Number(data.id) || 0);
+        const idx = this.todos.findIndex((t) => t.id === id);
+        if (idx < 0) return;
+        this.todos.splice(idx, 1);
+        this.savePersisted();
+        this.emitCoopDelta("todo.update", this.todos);
         return;
       }
 
