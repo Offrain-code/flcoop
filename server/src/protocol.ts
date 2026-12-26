@@ -7,6 +7,8 @@ export type Role = "leader" | "member";
 // say so in join.caps; a merge session refuses members that can't.
 export type NotesMode = "lock" | "merge";
 export const CAP_NOTES_MERGE = "notes.merge";
+export const CAP_COOP_DELTA = "coop.delta";
+export const CAP_FLP_BLOB = "flp.blob";
 
 export interface UserInfo {
   id: string;
@@ -44,10 +46,10 @@ export interface Op {
 export type ClientMsg =
   // host: take the first free public slot (01..08) with a new session password. `owner` = the
   // server's owner key (FLIM_OWNER_KEY) asks for the reserved slot 00 instead.
-  | { t: "host"; user: UserInfo; password: string; owner?: string; notes?: NotesMode; ver?: string }
-  | { t: "join"; user: UserInfo; session?: string; password?: string; invite?: string; caps?: string[]; resume?: string; ver?: string } // session = slot id ("03") or short invite code (S11)
-  | { t: "snapshot"; flp: string } // leader seeds/updates the project blob
-  | { t: "project_swap"; flp: string } // leader only; replaces the project
+  | { t: "host"; user: UserInfo; password: string; owner?: string; notes?: NotesMode; ver?: string; caps?: string[] }
+  | { t: "join"; user: UserInfo; session?: string; password?: string; invite?: string; caps?: string[]; resume?: string; ver?: string; lastSeq?: number; epoch?: number } // session = slot id ("03") or short invite code (S11)
+  | { t: "snapshot"; flp?: string; flpHash?: string; flpSize?: number; compressed?: boolean } // leader seeds/updates the project blob
+  | { t: "project_swap"; flp?: string; flpHash?: string; flpSize?: number; compressed?: boolean } // leader only; replaces the project
   | { t: "op"; op: Op }
   | { t: "lock_acquire"; key: UnitKey }
   | { t: "lock_release"; key: UnitKey }
@@ -131,16 +133,17 @@ export interface CoopInviteView {
 export type ServerMsg =
   // blob: this session's key for the sample store (header x-flim-key, see blobs.ts)
   // ends_in: ms until the session's time limit ends it (0 = no limit, slot 00)
-  | { t: "welcome"; session: string; role: Role; you: UserInfo; peers: PeerInfo[]; blob: string; ends_in: number; notes: NotesMode; resume?: string; host_ver?: string; ver_mismatch?: boolean }
-  | { t: "snapshot"; flp: string | null; epoch: number }
+  | { t: "welcome"; session: string; role: Role; you: UserInfo; peers: PeerInfo[]; blob: string; ends_in: number; notes: NotesMode; resume?: string; host_ver?: string; ver_mismatch?: boolean; seq?: number; epoch?: number; replayed?: boolean }
+  | { t: "snapshot"; flp: string | null; epoch: number; flpHash?: string; flpSize?: number; compressed?: boolean }
   | { t: "op"; seq: number; from: string; op: Op }
   | { t: "lock"; key: UnitKey; granted: boolean; owner: string | null }
   | { t: "lock_state"; locks: Array<{ key: UnitKey; owner: string }> }
   | { t: "lock_released"; key: UnitKey }
-  | { t: "project_swap"; flp: string; epoch: number } // members: show resync notice, reload
+  | { t: "project_swap"; flp?: string; epoch: number; flpHash?: string; flpSize?: number; compressed?: boolean } // members: show resync notice, reload
   | { t: "presence"; peers: PeerInfo[] }
   | { t: "role_change"; role: Role; resume?: string; by?: string } // S10 host handover
   | { t: "coop_state"; polls: CoopPollView[]; chat: CoopChatMessage[]; history: CoopHistoryItem[]; claims: CoopClaim[]; missingVsts: CoopMissingVstReport[]; notes: CoopStickyNote[]; invites: CoopInviteView[]; catchup: string; totalOps: number; startedAt: number }
+  | { t: "coop_delta"; op: "chat.add" | "history.add" | "poll.update" | "zone.update" | "note.add" | "note.del" | "claims.update" | "vsts.update" | "invites.update"; data: unknown; totalOps?: number }
   | { t: "coop_fx"; kind: "ping" | "cursor_chat"; fromId: string; by: string; color: string; w?: "pr" | "pl"; p?: number; x?: number; y?: number; text?: string }
   | { t: "coop_export"; format: "md"; filename: string; content: string }
   | { t: "pong"; ts: number }

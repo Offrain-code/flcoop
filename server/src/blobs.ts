@@ -45,6 +45,34 @@ export function blobDir(blobKey: string): string {
   return path.join(ROOT, crypto.createHash("sha256").update(blobKey).digest("hex").slice(0, 32));
 }
 
+// Store an in-memory buffer directly into a session's blob store (e.g. gzipped .flp snapshot).
+export async function storeBlobBuffer(blobKey: string, data: Buffer): Promise<{ hash: string; size: number } | null> {
+  const len = data.length;
+  if (len <= 0 || len > FILE_MAX) return null;
+  if (totalStoreBytes + inFlightBytes + len > STORE_MAX) return null;
+  const hash = crypto.createHash("sha256").update(data).digest("hex");
+  const dir = blobDir(blobKey);
+  const dest = path.join(dir, hash);
+  try {
+    await fs.promises.access(dest);
+    return { hash, size: len };
+  } catch { /* not stored yet */ }
+  inFlightBytes += len;
+  try {
+    await fs.promises.mkdir(dir, { recursive: true });
+    const tmp = path.join(dir, `.${hash}.${process.pid}.${Math.random().toString(36).slice(2)}`);
+    await fs.promises.writeFile(tmp, data);
+    await fs.promises.rename(tmp, dest);
+    addDirBytes(dir, len);
+    evict(dir).catch(() => {});
+    return { hash, size: len };
+  } catch {
+    return null;
+  } finally {
+    inFlightBytes = Math.max(0, inFlightBytes - len);
+  }
+}
+
 // Session ended: its files go with it.
 export function dropBlobs(blobKey: string): void {
   const dir = blobDir(blobKey);

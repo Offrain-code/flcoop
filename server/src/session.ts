@@ -1,7 +1,10 @@
 import crypto from "crypto";
+import zlib from "zlib";
 import { WebSocket } from "ws";
+import { storeBlobBuffer } from "./blobs";
 import { addWsEgress } from "./egress";
 import {
+  CAP_COOP_DELTA, CAP_FLP_BLOB,
   CoopChatMessage, CoopClaim, CoopHistoryItem, CoopInviteView, CoopMissingVstReport, CoopPollView, CoopStickyNote,
   LOCK_TTL_MS, NotesMode, Op, PeerInfo, Role, ServerMsg, UnitKey, UserInfo,
 } from "./protocol";
@@ -73,12 +76,30 @@ export interface Client {
   role: Role;
   alive: boolean; // for ping/pong liveness
   ip: string;
+  joinedAt: number;
+  caps?: Set<string>;
 }
 
 interface Lock {
   owner: string; // user id
   at: number;
 }
+
+interface FlpBlobRef {
+  hash: string;
+  size: number;
+  compressed: boolean;
+}
+
+interface RingOp {
+  seq: number;
+  from: string;
+  op: Op;
+}
+
+const OP_RING_SIZE = 1000;
+const CUR_BACKPRESSURE_BYTES = Number(process.env.FLIM_CUR_BACKPRESSURE ?? 256 * 1024);
+const HEX64 = /^[0-9a-f]{64}$/;
 
 function sendRaw(ws: WebSocket, data: string, bytes: number): void {
   if (ws.readyState !== WebSocket.OPEN) return;
@@ -120,7 +141,10 @@ export class Session {
   private clients = new Set<Client>();
   private locks = new Map<UnitKey, Lock>();
   private seq = 0;
+  private opRing: RingOp[] = [];
+  private ringFloorSeq = 0;
   private flp: string | null = null;
+  private flpBlob: FlpBlobRef | null = null;
   private epoch = 0;
   private onEmpty: () => void;
   private leaderGraceTimer: NodeJS.Timeout | null = null;
@@ -230,6 +254,8 @@ export class Session {
     this.clients.clear();
     this.locks.clear();
     this.flp = null;
+    this.flpBlob = null;
+    this.opRing.length = 0;
     this.finish();
   }
 
@@ -253,11 +279,15 @@ export class Session {
     }));
   }
 
-  private broadcast(msg: ServerMsg, except?: Client): void {
+  private broadcast(msg: ServerMsg, except?: Client, dropIfBackpressured = false): void {
     if (this.clients.size === 0 || (except && this.clients.size === 1)) return;
     const data = JSON.stringify(msg);
     const bytes = Buffer.byteLength(data);
-    for (const c of this.clients) if (c !== except) sendRaw(c.ws, data, bytes);
+    for (const c of this.clients) {
+      if (c === except) continue;
+      if (dropIfBackpressured && c.ws.bufferedAmount > CUR_BACKPRESSURE_BYTES) continue;
+      sendRaw(c.ws, data, bytes);
+    }
   }
 
   private clientOf(ws: WebSocket): Client | undefined {
@@ -269,12 +299,16 @@ export class Session {
     this.coopRev += 1;
   }
 
-  private pushHistory(by: string, color: string, text: string): void {
+  private pushHistory(by: string, color: string, text: string, emitDelta = false): CoopHistoryItem {
     const now = Date.now();
     this.historySeq += 1;
-    this.history.push({ id: this.nextCoopId++, by, color, text, time: fmtHHMM(now), at: now });
+    const item: InternalHistory = { id: this.nextCoopId++, by, color, text, time: fmtHHMM(now), at: now };
+    this.history.push(item);
     if (this.history.length > 80) this.history.shift();
     this.markCoopDirty();
+    const view: CoopHistoryItem = { id: item.id, by: item.by, color: item.color, text: item.text, time: item.time, at: item.at };
+    if (emitDelta) this.emitCoopDelta("history.add", view);
+    return view;
   }
 
   private recordEditHistory(user: UserInfo, kind: string): void {
@@ -289,6 +323,7 @@ export class Session {
 
     const now = Date.now();
     const last = this.history[this.history.length - 1];
+    let item: InternalHistory;
     if (last && last.userId === user.id && last.opGroup === grp && now - last.at < 20_000) {
       last.opCount = (last.opCount ?? 1) + 1;
       last.by = user.name;
@@ -296,9 +331,10 @@ export class Session {
       last.text = `${verb} (x${last.opCount})`;
       last.at = now;
       last.time = fmtHHMM(now);
+      item = last;
     } else {
       this.historySeq += 1;
-      this.history.push({
+      item = {
         id: this.nextCoopId++,
         by: user.name,
         color: user.color ?? "",
@@ -308,27 +344,89 @@ export class Session {
         userId: user.id,
         opGroup: grp,
         opCount: 1,
-      });
+      };
+      this.history.push(item);
       if (this.history.length > 80) this.history.shift();
     }
     this.markCoopDirty();
     if (now - this.lastOpHistoryBroadcast >= 2500) {
       this.lastOpHistoryBroadcast = now;
-      this.broadcastCoopState(false);
+      this.lastBroadcastCoopRev = this.coopRev;
+      const view: CoopHistoryItem = { id: item.id, by: item.by, color: item.color, text: item.text, time: item.time, at: item.at };
+      this.emitCoopDelta("history.add", view);
     }
   }
 
-  add(client: Client, resumeToken?: string, clientVer = "", viaInvite = false): void {
+  private sendSnapshotTo(client: Client, isSwap: boolean): void {
+    const wantsBlob = Boolean(client.caps?.has(CAP_FLP_BLOB));
+    if (isSwap) {
+      if (wantsBlob && this.flpBlob) {
+        send(client.ws, {
+          t: "project_swap",
+          epoch: this.epoch,
+          flpHash: this.flpBlob.hash,
+          flpSize: this.flpBlob.size,
+          compressed: this.flpBlob.compressed,
+        });
+      } else {
+        send(client.ws, {
+          t: "project_swap",
+          ...(this.flp !== null ? { flp: this.flp } : {}),
+          ...(this.flpBlob ? { flpHash: this.flpBlob.hash, flpSize: this.flpBlob.size, compressed: this.flpBlob.compressed } : {}),
+          epoch: this.epoch,
+        });
+      }
+      return;
+    }
+    if (wantsBlob && this.flpBlob) {
+      send(client.ws, {
+        t: "snapshot",
+        flp: null,
+        epoch: this.epoch,
+        flpHash: this.flpBlob.hash,
+        flpSize: this.flpBlob.size,
+        compressed: this.flpBlob.compressed,
+      });
+    } else {
+      send(client.ws, {
+        t: "snapshot",
+        flp: this.flp,
+        ...(this.flpBlob ? { flpHash: this.flpBlob.hash, flpSize: this.flpBlob.size, compressed: this.flpBlob.compressed } : {}),
+        epoch: this.epoch,
+      });
+    }
+  }
+
+  private cacheInlineFlpAsBlob(flp: string, epochAtStart: number, onReady?: () => void): void {
+    if (!flp) { onReady?.(); return; }
+    const raw = Buffer.from(flp, "base64");
+    const payload = raw.length > 0 ? raw : Buffer.from(flp, "utf8");
+    zlib.gzip(payload, (err, gz) => {
+      if (err || this.ended || this.epoch !== epochAtStart) { onReady?.(); return; }
+      storeBlobBuffer(this.blobKey, gz).then((stored) => {
+        if (stored && !this.ended && this.epoch === epochAtStart) {
+          this.flpBlob = { hash: stored.hash, size: stored.size, compressed: true };
+        }
+        onReady?.();
+      }).catch(() => { onReady?.(); });
+    });
+  }
+
+  add(client: Client, resumeToken?: string, clientVer = "", viaInvite = false, lastSeq?: number, clientEpoch?: number): void {
     // Leader returning within grace period must present the secret resume token.
+    let viaResume = false;
     if (this.isLeaderInGrace(client.user.id) && this.leaderResumeOk(resumeToken)) {
       clearTimeout(this.leaderGraceTimer!);
       this.leaderGraceTimer = null;
       client.role = "leader";
+      viaResume = true;
+    } else if (resumeToken && this.memberResumeOk(client.user.id, resumeToken)) {
+      viaResume = true;
     }
     this.clients.add(client);
     const catchup = this.buildCatchup(client.user.id);
     const joinText = client.role === "leader" ? "abriu a sessao" : (viaInvite ? "entrou por convite curto" : "entrou na sessao");
-    this.pushHistory(client.user.name, client.user.color ?? "", joinText);
+    const histItem = this.pushHistory(client.user.name, client.user.color ?? "", joinText);
     const mismatch = Boolean(this.hostVersion && clientVer && this.hostVersion !== clientVer);
     let resumeForClient = this.leaderResumeToken;
     if (client.role !== "leader") {
@@ -339,45 +437,117 @@ export class Session {
       }
       resumeForClient = tok;
     }
+    const canReplay = viaResume &&
+      typeof lastSeq === "number" && Number.isInteger(lastSeq) &&
+      lastSeq >= this.ringFloorSeq && lastSeq <= this.seq &&
+      (clientEpoch === undefined || clientEpoch === this.epoch);
+
     send(client.ws, {
       t: "welcome", session: this.code, role: client.role, you: client.user, peers: this.peers(), blob: this.blobKey,
       ends_in: this.endsAt === null ? 0 : Math.max(1, this.endsAt - Date.now()), notes: this.notesMode,
       resume: resumeForClient,
+      seq: this.seq,
+      epoch: this.epoch,
+      ...(canReplay ? { replayed: true } : {}),
       ...(this.hostVersion ? { host_ver: this.hostVersion } : {}),
       ...(mismatch ? { ver_mismatch: true } : {}),
     });
-    send(client.ws, { t: "snapshot", flp: this.flp, epoch: this.epoch });
+    if (!canReplay) {
+      this.sendSnapshotTo(client, false);
+    }
     send(client.ws, { t: "lock_state", locks: [...this.locks].map(([key, l]) => ({ key, owner: l.owner })) });
+    if (canReplay) {
+      for (const entry of this.opRing) {
+        if (entry.seq > lastSeq!) {
+          send(client.ws, { t: "op", seq: entry.seq, from: entry.from, op: entry.op });
+        }
+      }
+    }
     this.sendCoopState(client, catchup);
     this.broadcast({ t: "presence", peers: this.peers() }, client);
-    for (const c of this.clients) if (c !== client) this.sendCoopState(c);
+    for (const c of this.clients) {
+      if (c === client) continue;
+      if (c.caps?.has(CAP_COOP_DELTA)) {
+        send(c.ws, { t: "coop_delta", op: "history.add", data: histItem, totalOps: this.totalEditOps });
+      } else {
+        this.sendCoopState(c);
+      }
+    }
     this.lastBroadcastCoopRev = this.coopRev;
   }
 
-  // Leader seeds the initial project blob (host upload).
-  setSnapshot(from: Client, flp: string): void {
+  // Leader seeds the initial project blob (host upload: inline base64 or /blob/<sha256> ref).
+  setSnapshot(from: Client, payload: { flp?: string; flpHash?: string; flpSize?: number; compressed?: boolean }): void {
     if (from.user.id !== this.leaderId) {
       send(from.ws, { t: "error", code: "not_leader", msg: "Only the party leader can set the project." });
       return;
     }
-    this.flp = flp;
-    this.broadcast({ t: "snapshot", flp: this.flp, epoch: this.epoch }, from);
+    if (typeof payload.flpHash === "string" && HEX64.test(payload.flpHash) && typeof payload.flpSize === "number" && payload.flpSize > 0) {
+      this.flp = typeof payload.flp === "string" ? payload.flp : null;
+      this.flpBlob = { hash: payload.flpHash, size: Math.round(payload.flpSize), compressed: Boolean(payload.compressed) };
+      for (const c of this.clients) if (c !== from) this.sendSnapshotTo(c, false);
+      return;
+    }
+    if (typeof payload.flp !== "string") {
+      send(from.ws, { t: "error", code: "bad_request", msg: "Snapshot requires flp or valid flpHash." });
+      return;
+    }
+    this.flp = payload.flp;
+    this.flpBlob = null;
+    const epochAtStart = this.epoch;
+    const blobPeers: Client[] = [];
+    for (const c of this.clients) {
+      if (c === from) continue;
+      if (c.caps?.has(CAP_FLP_BLOB)) blobPeers.push(c);
+      else this.sendSnapshotTo(c, false);
+    }
+    this.cacheInlineFlpAsBlob(payload.flp, epochAtStart, () => {
+      for (const c of blobPeers) {
+        if (this.clients.has(c)) this.sendSnapshotTo(c, false);
+      }
+    });
   }
 
-  // Leader swaps the whole project; members must resync. Clears all locks.
-  projectSwap(from: Client, flp: string): void {
+  // Leader swaps the whole project; members must resync. Clears all locks and op ring.
+  projectSwap(from: Client, payload: { flp?: string; flpHash?: string; flpSize?: number; compressed?: boolean }): void {
     if (from.user.id !== this.leaderId) {
       send(from.ws, { t: "error", code: "not_leader", msg: "Can't change FLP as non party leader" });
       return;
     }
-    this.flp = flp;
+    const hasHash = typeof payload.flpHash === "string" && HEX64.test(payload.flpHash) && typeof payload.flpSize === "number" && payload.flpSize > 0;
+    if (!hasHash && typeof payload.flp !== "string") {
+      send(from.ws, { t: "error", code: "bad_request", msg: "project_swap requires flp or valid flpHash." });
+      return;
+    }
     this.epoch += 1;
     this.locks.clear();
+    this.opRing.length = 0;
+    this.ringFloorSeq = this.seq;
     this.notes.length = 0;
     this.claims.clear();
     this.missingVsts.clear();
     this.pushHistory(from.user.name, from.user.color ?? "", "trocou o projeto (.flp)");
-    this.broadcast({ t: "project_swap", flp, epoch: this.epoch }, from);
+
+    if (hasHash) {
+      this.flp = typeof payload.flp === "string" ? payload.flp : null;
+      this.flpBlob = { hash: payload.flpHash!, size: Math.round(payload.flpSize!), compressed: Boolean(payload.compressed) };
+      for (const c of this.clients) if (c !== from) this.sendSnapshotTo(c, true);
+    } else {
+      this.flp = payload.flp!;
+      this.flpBlob = null;
+      const epochAtStart = this.epoch;
+      const blobPeers: Client[] = [];
+      for (const c of this.clients) {
+        if (c === from) continue;
+        if (c.caps?.has(CAP_FLP_BLOB)) blobPeers.push(c);
+        else this.sendSnapshotTo(c, true);
+      }
+      this.cacheInlineFlpAsBlob(payload.flp!, epochAtStart, () => {
+        for (const c of blobPeers) {
+          if (this.clients.has(c)) this.sendSnapshotTo(c, true);
+        }
+      });
+    }
     this.broadcastCoopState();
   }
 
@@ -391,10 +561,16 @@ export class Session {
       }
     }
     this.seq += 1;
-    if (op.kind !== "cur" && op.kind !== "focus" && op.kind !== "state.req" && op.kind !== "state.full") {
+    const ephemeral = op.kind === "cur" || op.kind === "focus" || op.kind === "state.req" || op.kind === "state.full";
+    if (!ephemeral) {
+      this.opRing.push({ seq: this.seq, from: from.user.id, op });
+      if (this.opRing.length > OP_RING_SIZE) {
+        const evicted = this.opRing.shift()!;
+        this.ringFloorSeq = evicted.seq;
+      }
       this.recordEditHistory(from.user, op.kind);
     }
-    this.broadcast({ t: "op", seq: this.seq, from: from.user.id, op }, from);
+    this.broadcast({ t: "op", seq: this.seq, from: from.user.id, op }, from, op.kind === "cur");
   }
 
   acquire(from: Client, key: UnitKey): void {
@@ -426,24 +602,39 @@ export class Session {
         this.broadcast({ t: "lock_released", key });
       }
     }
-    let coopChanged = false;
+    let pollsChanged = false;
+    let invitesChanged = false;
     for (const p of this.polls) {
       if (!p.closed && p.closesAt > 0 && now >= p.closesAt) {
         this.finalizePoll(p);
-        coopChanged = true;
+        pollsChanged = true;
       }
     }
     for (const [code, inv] of this.invites) {
       if (now >= inv.expiresAt) {
         this.invites.delete(code);
-        coopChanged = true;
+        invitesChanged = true;
       }
     }
-    if (coopChanged) {
-      this.broadcastCoopState(true);
-    } else if (this.coopRev !== this.lastBroadcastCoopRev && now - this.lastOpHistoryBroadcast >= 2500) {
+    if (pollsChanged) {
+      this.emitCoopPollsUpdate();
+      if (this.history.length > 0) {
+        const last = this.history[this.history.length - 1];
+        this.emitCoopDelta("history.add", { id: last.id, by: last.by, color: last.color, text: last.text, time: last.time, at: last.at }, true);
+      }
+    }
+    if (invitesChanged) {
+      for (const c of this.clients) {
+        if (c.user.id === this.leaderId) this.emitCoopInvitesUpdate(c);
+      }
+    }
+    if (!pollsChanged && !invitesChanged && this.coopRev !== this.lastBroadcastCoopRev && now - this.lastOpHistoryBroadcast >= 2500) {
       this.lastOpHistoryBroadcast = now;
-      this.broadcastCoopState(false);
+      this.lastBroadcastCoopRev = this.coopRev;
+      if (this.history.length > 0) {
+        const last = this.history[this.history.length - 1];
+        this.emitCoopDelta("history.add", { id: last.id, by: last.by, color: last.color, text: last.text, time: last.time, at: last.at });
+      }
     }
   }
 
@@ -475,22 +666,35 @@ export class Session {
     this.missingVsts.delete(client.user.id);
     this.releaseClaimsOf(client.user.id);
 
-    // leader leaving: immediate close if graceful (bye) or no grace period; otherwise hold room for leaderGraceMs.
+    // leader leaving: immediate close if graceful (bye) or no grace period; otherwise hold room for leaderGraceMs
+    // and auto-promote the longest-connected peer if the host does not return.
     if (client.user.id === this.leaderId) {
       if (!graceful && this.leaderGraceMs > 0 && this.clients.size > 0) {
-        this.pushHistory(client.user.name, client.user.color ?? "", "perdeu conexao (aguardando reconexao)");
+        this.pushHistory(client.user.name, client.user.color ?? "", "perdeu conexao (aguardando reconexao)", true);
         this.broadcast({ t: "presence", peers: this.peers() });
-        this.broadcastCoopState();
         if (this.leaderGraceTimer) clearTimeout(this.leaderGraceTimer);
         this.leaderGraceTimer = setTimeout(() => {
           this.leaderGraceTimer = null;
-          for (const c of this.clients) {
-            send(c.ws, { t: "leader_left" });
-            c.ws.close(4000, "leader_left");
+          if (this.clients.size > 0) {
+            let nextLeader: Client | undefined;
+            for (const c of this.clients) {
+              if (!nextLeader || c.joinedAt < nextLeader.joinedAt) nextLeader = c;
+            }
+            if (nextLeader) {
+              nextLeader.role = "leader";
+              this.leaderId = nextLeader.user.id;
+              this.leaderResumeToken = crypto.randomBytes(32).toString("hex");
+              send(nextLeader.ws, { t: "role_change", role: "leader", resume: this.leaderResumeToken, by: "system" });
+              this.pushHistory("Sistema", "", `${nextLeader.user.name} assumiu o host automaticamente`, true);
+              this.broadcast({ t: "presence", peers: this.peers() });
+              return;
+            }
           }
           this.clients.clear();
           this.locks.clear();
           this.flp = null;
+          this.flpBlob = null;
+          this.opRing.length = 0;
           this.finish();
         }, this.leaderGraceMs);
         return;
@@ -501,14 +705,15 @@ export class Session {
       }
       this.clients.clear();
     } else {
-      this.pushHistory(client.user.name, client.user.color ?? "", "saiu da sessao");
+      this.pushHistory(client.user.name, client.user.color ?? "", "saiu da sessao", true);
       this.broadcast({ t: "presence", peers: this.peers() });
-      this.broadcastCoopState();
     }
 
     if (this.clients.size === 0) {
       this.locks.clear();
       this.flp = null;
+      this.flpBlob = null;
+      this.opRing.length = 0;
       this.finish();
     }
   }
@@ -624,6 +829,42 @@ export class Session {
     for (const c of this.clients) this.sendCoopState(c);
   }
 
+  private emitCoopDelta(
+    op: "chat.add" | "history.add" | "poll.update" | "zone.update" | "note.add" | "note.del" | "claims.update" | "vsts.update" | "invites.update",
+    data: unknown,
+    deltaOnly = false,
+  ): void {
+    this.markCoopDirty();
+    this.lastBroadcastCoopRev = this.coopRev;
+    for (const c of this.clients) {
+      if (c.caps?.has(CAP_COOP_DELTA)) {
+        send(c.ws, { t: "coop_delta", op, data, totalOps: this.totalEditOps });
+      } else if (!deltaOnly) {
+        this.sendCoopState(c);
+      }
+    }
+  }
+
+  private emitCoopPollsUpdate(): void {
+    this.markCoopDirty();
+    this.lastBroadcastCoopRev = this.coopRev;
+    for (const c of this.clients) {
+      if (c.caps?.has(CAP_COOP_DELTA)) {
+        send(c.ws, { t: "coop_delta", op: "poll.update", data: this.pollViewsFor(c.user.id), totalOps: this.totalEditOps });
+      } else {
+        this.sendCoopState(c);
+      }
+    }
+  }
+
+  private emitCoopInvitesUpdate(leader: Client): void {
+    if (leader.caps?.has(CAP_COOP_DELTA)) {
+      send(leader.ws, { t: "coop_delta", op: "invites.update", data: this.inviteViews(), totalOps: this.totalEditOps });
+    } else {
+      this.sendCoopState(leader);
+    }
+  }
+
   private buildMdExport(): string {
     const durMin = Math.max(1, Math.round((Date.now() - this.startedAt) / 60_000));
     const lines: string[] = [
@@ -707,7 +948,7 @@ export class Session {
         if (!text) return;
         const now = Date.now();
         this.chatSeq += 1;
-        this.chat.push({
+        const msg: CoopChatMessage = {
           id: this.nextCoopId++,
           fromId: from.user.id,
           by: from.user.name,
@@ -715,9 +956,10 @@ export class Session {
           text,
           time: fmtHHMM(now),
           at: now,
-        });
+        };
+        this.chat.push(msg);
         if (this.chat.length > 100) this.chat.shift();
-        this.broadcastCoopState();
+        this.emitCoopDelta("chat.add", msg);
         return;
       }
 
@@ -744,8 +986,9 @@ export class Session {
           votes: new Map(),
         });
         if (this.polls.length > 8) this.polls.shift();
-        this.pushHistory(from.user.name, from.user.color ?? "", `criou votacao "${question}"`);
-        this.broadcastCoopState();
+        const hist = this.pushHistory(from.user.name, from.user.color ?? "", `criou votacao "${question}"`);
+        this.emitCoopPollsUpdate();
+        this.emitCoopDelta("history.add", hist, true);
         return;
       }
 
@@ -755,7 +998,7 @@ export class Session {
         const poll = this.polls.find((p) => p.id === pollId);
         if (!poll || poll.closed || !Number.isInteger(optIdx) || optIdx < 0 || optIdx >= poll.options.length) return;
         poll.votes.set(from.user.id, optIdx);
-        this.broadcastCoopState();
+        this.emitCoopPollsUpdate();
         return;
       }
 
@@ -765,7 +1008,11 @@ export class Session {
         if (!poll || poll.closed) return;
         if (from.user.id !== this.leaderId && from.user.id !== poll.byId) return;
         this.finalizePoll(poll);
-        this.broadcastCoopState();
+        this.emitCoopPollsUpdate();
+        if (this.history.length > 0) {
+          const last = this.history[this.history.length - 1];
+          this.emitCoopDelta("history.add", { id: last.id, by: last.by, color: last.color, text: last.text, time: last.time, at: last.at }, true);
+        }
         return;
       }
 
@@ -813,7 +1060,7 @@ export class Session {
         const now = Date.now();
         const rx = Math.round(x);
         const rp = Math.round(p);
-        this.notes.push({
+        const note: CoopStickyNote = {
           id: this.nextCoopId++,
           fromId: from.user.id,
           by: from.user.name,
@@ -824,11 +1071,13 @@ export class Session {
           y: Math.round(y),
           text,
           time: fmtHHMM(now),
-        });
+        };
+        this.notes.push(note);
         if (this.notes.length > 32) this.notes.shift();
         const loc = w === "pl" ? `Playlist c.${Math.max(1, Math.floor(rx / 384) + 1)}` : `Pattern ${rp}`;
-        this.pushHistory(from.user.name, from.user.color ?? "", `fixou nota em ${loc}: "${text}"`);
-        this.broadcastCoopState();
+        const hist = this.pushHistory(from.user.name, from.user.color ?? "", `fixou nota em ${loc}: "${text}"`);
+        this.emitCoopDelta("note.add", note);
+        this.emitCoopDelta("history.add", hist, true);
         return;
       }
 
@@ -839,7 +1088,7 @@ export class Session {
         const n = this.notes[idx];
         if (from.user.id !== n.fromId && from.user.id !== this.leaderId) return;
         this.notes.splice(idx, 1);
-        this.broadcastCoopState();
+        this.emitCoopDelta("note.del", { id: noteId });
         return;
       }
 
@@ -915,14 +1164,14 @@ export class Session {
         let code = genInviteCode();
         while (this.invites.has(code)) code = genInviteCode();
         this.invites.set(code, { code, oneTime, expiresAt: now + ttlSec * 1000 });
-        this.sendCoopState(from);
+        this.emitCoopInvitesUpdate(from);
         return;
       }
 
       case "invite.revoke": {
         if (from.user.id !== this.leaderId) return;
         const code = normalizeInviteCode(data.code);
-        if (code && this.invites.delete(code)) this.sendCoopState(from);
+        if (code && this.invites.delete(code)) this.emitCoopInvitesUpdate(from);
         return;
       }
 
@@ -964,7 +1213,7 @@ export class Session {
             existing.queue.push({ id: from.user.id, name: from.user.name, color: from.user.color ?? "" });
           }
         }
-        this.broadcastCoopState();
+        this.emitCoopDelta("claims.update", [...this.claims.values()]);
         return;
       }
 
@@ -978,7 +1227,7 @@ export class Session {
           const preview = plugins.slice(0, 4).join(", ") + (plugins.length > 4 ? ` (+${plugins.length - 4})` : "");
           this.pushHistory(from.user.name, from.user.color ?? "", `sem plugins: ${preview}`);
         }
-        this.broadcastCoopState();
+        this.emitCoopDelta("vsts.update", [...this.missingVsts.values()]);
         return;
       }
 

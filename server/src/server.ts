@@ -34,7 +34,7 @@ if (!PUBLIC && !OWNER_KEY) console.warn("FLIM_PASSWORD is not set: anyone who kn
 const IDLE_MS = PUBLIC ? Number(process.env.FLIM_IDLE_MS ?? 5 * 60_000) : 0; // no message from anyone -> closed
 const SESSION_MS = PUBLIC ? Number(process.env.FLIM_SESSION_MS ?? 15 * 60_000) : 0;
 const COOLDOWN_MS = PUBLIC ? Number(process.env.FLIM_COOLDOWN_MS ?? 5 * 60_000) : 0;
-const LEADER_GRACE_MS = Number(process.env.FLIM_LEADER_GRACE_MS ?? (PUBLIC ? 0 : 20_000));
+const LEADER_GRACE_MS = Number(process.env.FLIM_LEADER_GRACE_MS ?? (PUBLIC ? 0 : 45_000));
 const STRICT_VERSION = process.env.FLIM_STRICT_VERSION === "1";
 const JOIN_TIMEOUT_MS = 20_000; // a connection must host/join this soon
 const MAX_MEMBERS = 8; // people per session (host included)
@@ -44,10 +44,13 @@ const PW_MAX = 128;
 // until the window has passed.
 const FAIL_MAX = 8;
 const FAIL_WINDOW_MS = 10 * 60_000;
-// Messages per connection: a token bucket (RATE_PER_S, burst RATE_BURST). Beyond it the
-// connection is closed, so one session can't slow the others down.
+// Messages per connection: 2-tier token buckets.
+// Main bucket (RATE_PER_S, RATE_BURST): exceeding closes the connection (4008).
+// Cursor bucket (CUR_RATE_PER_S, CUR_RATE_BURST): exceeding silently drops `cur` ops without closing.
 const RATE_PER_S = 400;
 const RATE_BURST = 4000;
+const CUR_RATE_PER_S = 60;
+const CUR_RATE_BURST = 120;
 
 const OWNER_HMAC_KEY = crypto.randomBytes(32);
 const hmacOwner = (v: string) => crypto.createHmac("sha256", OWNER_HMAC_KEY).update(v, "utf8").digest();
@@ -178,6 +181,8 @@ interface Conn {
   session?: Session;
   tokens: number;
   tokensAt: number;
+  curTokens: number;
+  curTokensAt: number;
   refused?: boolean; // hanging up: nothing more is read from it
   joining?: boolean; // async auth in flight
 }
@@ -201,6 +206,15 @@ function rateOk(conn: Conn): boolean {
   conn.tokensAt = now;
   if (conn.tokens < 1) return false;
   conn.tokens -= 1;
+  return true;
+}
+
+function curRateOk(conn: Conn): boolean {
+  const now = Date.now();
+  conn.curTokens = Math.min(CUR_RATE_BURST, conn.curTokens + ((now - conn.curTokensAt) / 1000) * CUR_RATE_PER_S);
+  conn.curTokensAt = now;
+  if (conn.curTokens < 1) return false;
+  conn.curTokens -= 1;
   return true;
 }
 
@@ -256,7 +270,8 @@ async function handlePreSession(ws: WebSocket, conn: Conn, msg: ClientMsg): Prom
       if (sessions.has(slot)) {
         return refuse(ws, slot === OWNER_SLOT ? "in_use" : "full", "A session is already running on this slot.");
       }
-      const client: Client = { ws, user, role: "leader", alive: true, ip: conn.ip };
+      const caps = new Set(Array.isArray(msg.caps) ? msg.caps.filter((c): c is string => typeof c === "string") : []);
+      const client: Client = { ws, user, role: "leader", alive: true, ip: conn.ip, joinedAt: Date.now(), caps };
       conn.client = client;
       const notes: NotesMode = msg.notes === "merge" ? "merge" : "lock";
       const hostVer = typeof msg.ver === "string" ? msg.ver.slice(0, 32) : "";
@@ -320,11 +335,14 @@ async function handlePreSession(ws: WebSocket, conn: Conn, msg: ClientMsg): Prom
       addFail(conn.ip);
       return refuse(ws, "bad_invite", "Convite invalido ou expirado.", 500);
     }
-    const client: Client = { ws, user, role: "member", alive: true, ip: conn.ip };
+    const caps = new Set(Array.isArray(msg.caps) ? msg.caps.filter((c): c is string => typeof c === "string") : []);
+    const client: Client = { ws, user, role: "member", alive: true, ip: conn.ip, joinedAt: Date.now(), caps };
     conn.client = client;
     conn.session = session;
     session.touch();
-    session.add(client, typeof msg.resume === "string" ? msg.resume : undefined, clientVer, viaInvite);
+    const lastSeq = typeof msg.lastSeq === "number" ? msg.lastSeq : undefined;
+    const clientEpoch = typeof msg.epoch === "number" ? msg.epoch : undefined;
+    session.add(client, typeof msg.resume === "string" ? msg.resume : undefined, clientVer, viaInvite, lastSeq, clientEpoch);
     console.log(`[${slot}] ${user.name} joined${viaInvite ? " (invite)" : ""}; peers=${session.size}`);
   } finally {
     conn.joining = false;
@@ -335,10 +353,10 @@ function handleInSession(ws: WebSocket, client: Client, session: Session, msg: C
   if (msg.t !== "bye") session.touch();
   switch (msg.t) {
     case "snapshot":
-      session.setSnapshot(client, msg.flp);
+      session.setSnapshot(client, msg);
       break;
     case "project_swap":
-      session.projectSwap(client, msg.flp);
+      session.projectSwap(client, msg);
       break;
     case "op":
       if (!msg.op || typeof msg.op !== "object") return fail(ws, "bad_request", "Malformed op.");
@@ -371,7 +389,8 @@ function handleInSession(ws: WebSocket, client: Client, session: Session, msg: C
 
 wss.on("connection", (ws, req) => {
   req.socket.setNoDelay(true);
-  const conn: Conn = { ip: clientIp(req), tokens: RATE_BURST, tokensAt: Date.now() };
+  const now = Date.now();
+  const conn: Conn = { ip: clientIp(req), tokens: RATE_BURST, tokensAt: now, curTokens: CUR_RATE_BURST, curTokensAt: now };
   setWsIp(ws, conn.ip);
   conns.set(ws, conn);
   const n = (connsPerIp.get(conn.ip) ?? 0) + 1;
@@ -388,18 +407,26 @@ wss.on("connection", (ws, req) => {
 
   ws.on("message", (raw) => {
     if (conn.refused) return;
-    if (!rateOk(conn)) {
-      console.log(`[rate] ${conn.client?.user.name ?? conn.ip} sent too fast: closed`);
-      ws.close(4008, "rate");
-      return;
-    }
     let msg: ClientMsg;
     try {
       msg = JSON.parse(raw.toString());
     } catch {
+      if (!rateOk(conn)) {
+        console.log(`[rate] ${conn.client?.user.name ?? conn.ip} sent too fast: closed`);
+        ws.close(4008, "rate");
+        return;
+      }
       return fail(ws, "bad_json", "Malformed message.");
     }
     if (!msg || typeof msg !== "object") return fail(ws, "bad_json", "Malformed message.");
+    const isCur = msg.t === "op" && msg.op && typeof msg.op === "object" && msg.op.kind === "cur";
+    if (isCur) {
+      if (!curRateOk(conn)) return; // silently drop excess cursor updates without disconnecting
+    } else if (!rateOk(conn)) {
+      console.log(`[rate] ${conn.client?.user.name ?? conn.ip} sent too fast: closed`);
+      ws.close(4008, "rate");
+      return;
+    }
     try {
       if (!conn.session || !conn.client) {
         handlePreSession(ws, conn, msg).catch((e) => {
