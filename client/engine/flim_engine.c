@@ -2928,6 +2928,23 @@ static char g_resumeToken[80];     // leader/member secret token to resume sessi
 static volatile uint32_t g_lastSeq = 0, g_epoch = 0;
 static volatile LONG  g_syncState = 0;   // 0=Sincronizado, 1=Ajustando, 2=Divergencia
 static char           g_syncDetail[64] = "";
+
+static void sync_state_set(LONG st, const char *detail) {
+    EnterCriticalSection(&g_netTextLock);
+    g_syncState = st;
+    if (detail && detail[0]) strncpy_s(g_syncDetail, sizeof(g_syncDetail), detail, _TRUNCATE);
+    else g_syncDetail[0] = 0;
+    LeaveCriticalSection(&g_netTextLock);
+}
+
+static int sync_state_get(char *outDetail, size_t cap) {
+    int st;
+    EnterCriticalSection(&g_netTextLock);
+    st = (int)g_syncState;
+    if (outDetail && cap > 0) strncpy_s(outDetail, cap, g_syncDetail, _TRUNCATE);
+    LeaveCriticalSection(&g_netTextLock);
+    return st;
+}
 static volatile LONG  g_focusedUnit = -1, g_focusedA = 0, g_focusedB = 0;
 static volatile DWORD g_lastLocalEditAt = 0;
 static volatile LONG  g_restartingTunnel = 0;
@@ -3088,9 +3105,7 @@ static void bar_render_imgui(HWND h) {
     int lhostSrvAlive = 0, lhostTunAlive = 0;
     int lhostActive = flim_lhost_health(&lhostSrvAlive, &lhostTunAlive);
     char syncDetCopy[64] = "";
-    EnterCriticalSection(&g_netTextLock);
-    strncpy_s(syncDetCopy, sizeof(syncDetCopy), g_syncDetail, _TRUNCATE);
-    LeaveCriticalSection(&g_netTextLock);
+    int syncStateCopy = sync_state_get(syncDetCopy, sizeof(syncDetCopy));
 
     FlimImGuiCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
@@ -3114,7 +3129,7 @@ static void bar_render_imgui(HWND h) {
     ctx.hkClaim = &g_hkClaim;
     ctx.hkNote = &g_hkNote;
     ctx.showGridNotes = &g_showGridNotes;
-    ctx.syncState = (int)g_syncState;
+    ctx.syncState = syncStateCopy;
     ctx.syncDetail = syncDetCopy;
     ctx.xferActive = (int)g_xferActive;
     ctx.xferWhat = g_xferWhat;
@@ -3768,10 +3783,7 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             fx_open_sticky_note();
         } else if (act == FLIM_ACT_RESYNC_NOW) {
             if (g_netState == NET_ON && !g_projBusy) {
-                EnterCriticalSection(&g_netTextLock);
-                strcpy_s(g_syncDetail, sizeof(g_syncDetail), "projeto");
-                LeaveCriticalSection(&g_netTextLock);
-                InterlockedExchange(&g_syncState, 1);
+                sync_state_set(1, "projeto");
                 if (g_isLeader) enqueue_unit(T_PROJSNAP, 0, 0, 0, 0, NULL);
                 else ws_send("{\"t\":\"op\",\"op\":{\"kind\":\"state.req\"}}");
                 fl_hint("Ressincronizando sessao...");
@@ -7902,10 +7914,7 @@ static void handle_msg_inner(const char *m) {
     } else if (strstr(m, "\"t\":\"op\"") && strstr(m, "\"kind\":\"state.full\"")) {
         if (!g_isLeader) {
             apply_full_state(m);
-            EnterCriticalSection(&g_netTextLock);
-            g_syncDetail[0] = 0;
-            LeaveCriticalSection(&g_netTextLock);
-            InterlockedExchange(&g_syncState, 0);
+            sync_state_set(0, NULL);
             if (g_netBar) PostMessageW(g_netBar, WM_FLIM_STATUS, 0, 0);
         }
     } else if (strstr(m, "\"t\":\"op\"") && strstr(m, "\"kind\":\"state.digest\"")) {
@@ -7918,20 +7927,14 @@ static void handle_msg_inner(const char *m) {
                     compute_domain_digests(&lCh, &lMix, &lPl);
                     int badCh = (rCh != lCh), badMix = (rMix != lMix);
                     if (!badCh && !badMix) {
-                        if (g_syncState != 0) {
-                            EnterCriticalSection(&g_netTextLock);
-                            g_syncDetail[0] = 0;
-                            LeaveCriticalSection(&g_netTextLock);
-                            InterlockedExchange(&g_syncState, 0);
+                        if (sync_state_get(NULL, 0) != 0) {
+                            sync_state_set(0, NULL);
                             if (g_netBar) PostMessageW(g_netBar, WM_FLIM_STATUS, 0, 0);
                         }
                     } else if (now - lastRepairReq >= 15000) {
                         char rep[128];
                         lastRepairReq = now;
-                        EnterCriticalSection(&g_netTextLock);
-                        strcpy_s(g_syncDetail, sizeof(g_syncDetail), badCh ? "canais" : "mixer/params");
-                        LeaveCriticalSection(&g_netTextLock);
-                        InterlockedExchange(&g_syncState, badCh ? 2 : 1);
+                        sync_state_set(badCh ? 2 : 1, badCh ? "canais" : "mixer/params");
                         sprintf_s(rep, sizeof(rep), "{\"t\":\"op\",\"op\":{\"kind\":\"state.repair\",\"ch\":%d,\"mix\":%d,\"pl\":0}}", badCh, badMix);
                         ws_send(rep);
                         if (g_netBar) PostMessageW(g_netBar, WM_FLIM_STATUS, 0, 0);
@@ -7997,7 +8000,7 @@ static void handle_msg_inner(const char *m) {
             if (jget_u32(m, "seq", &wSeq)) g_lastSeq = wSeq;
             if (jget_u32(m, "epoch", &wEp)) g_epoch = wEp;
         }
-        InterlockedExchange(&g_syncState, 0);
+        sync_state_set(0, NULL);
         net_show_connected(m);
         if (!g_isLeader && !strstr(m, "\"replayed\":true")) ws_send("{\"t\":\"op\",\"op\":{\"kind\":\"state.req\"}}");
     } else if (strstr(m, "\"t\":\"op\"")) {
