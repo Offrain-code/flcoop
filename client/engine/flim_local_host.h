@@ -8,11 +8,13 @@
 #include <shlobj.h>
 #include <wintrust.h>
 #include <softpub.h>
+#include <wincrypt.h>
 #include <stdio.h>
 #include <string.h>
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "wintrust.lib")
+#pragma comment(lib, "crypt32.lib")
 
 static HANDLE g_lhostJob = NULL;
 static HANDLE g_lhostDrainTh = NULL;
@@ -121,6 +123,15 @@ static int flim_lhost_find_server(HMODULE mod, wchar_t *outDir, int cap) {
     return 0;
 }
 
+static int flim_wcs_contains_ci(const wchar_t *haystack, const wchar_t *needle) {
+    if (!haystack || !needle || !*needle) return 0;
+    size_t nlen = wcslen(needle);
+    for (const wchar_t *p = haystack; *p; p++) {
+        if (_wcsnicmp(p, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
+
 static int flim_verify_authenticode(const wchar_t *path) {
     WINTRUST_FILE_INFO fileInfo;
     ZeroMemory(&fileInfo, sizeof(fileInfo));
@@ -141,7 +152,45 @@ static int flim_verify_authenticode(const wchar_t *path) {
     LONG status = WinVerifyTrust(NULL, &policy, &wtd);
     wtd.dwStateAction = WTD_STATEACTION_CLOSE;
     WinVerifyTrust(NULL, &policy, &wtd);
-    return status == ERROR_SUCCESS;
+    if (status != ERROR_SUCCESS) return 0;
+
+    // Verify that the Authenticode signer subject belongs to Cloudflare.
+    DWORD encoding = 0, contentType = 0, formatType = 0;
+    HCERTSTORE hStore = NULL;
+    HCRYPTMSG hMsg = NULL;
+    int signerOk = 0;
+    if (CryptQueryObject(CERT_QUERY_OBJECT_FILE, path,
+                         CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+                         CERT_QUERY_FORMAT_FLAG_BINARY, 0,
+                         &encoding, &contentType, &formatType,
+                         &hStore, &hMsg, NULL)) {
+        DWORD signerInfoSz = 0;
+        if (CryptMsgGetParam(hMsg, CMSG_SIGNER_INFO_PARAM, 0, NULL, &signerInfoSz) && signerInfoSz > 0) {
+            PCMSG_SIGNER_INFO signerInfo = (PCMSG_SIGNER_INFO)malloc(signerInfoSz);
+            if (signerInfo) {
+                if (CryptMsgGetParam(hMsg, CMSG_SIGNER_INFO_PARAM, 0, signerInfo, &signerInfoSz)) {
+                    CERT_INFO ci;
+                    ZeroMemory(&ci, sizeof(ci));
+                    ci.Issuer = signerInfo->Issuer;
+                    ci.SerialNumber = signerInfo->SerialNumber;
+                    PCCERT_CONTEXT pCert = CertFindCertificateInStore(
+                        hStore, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                        0, CERT_FIND_SUBJECT_CERT, &ci, NULL);
+                    if (pCert) {
+                        wchar_t signerName[256] = L"";
+                        if (CertGetNameStringW(pCert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, signerName, 256) > 1) {
+                            signerOk = flim_wcs_contains_ci(signerName, L"Cloudflare");
+                        }
+                        CertFreeCertificateContext(pCert);
+                    }
+                }
+                free(signerInfo);
+            }
+        }
+        if (hStore) CertCloseStore(hStore, 0);
+        if (hMsg) CryptMsgClose(hMsg);
+    }
+    return signerOk;
 }
 
 // Download official cloudflared-windows-amd64.exe over HTTPS into %APPDATA%\flcoop\cloudflared.exe.
