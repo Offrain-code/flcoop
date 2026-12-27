@@ -3820,20 +3820,16 @@ static INT_PTR CALLBACK hosted_proc(HWND dlg, UINT m, WPARAM wp, LPARAM lp) {
     return FALSE;
 }
 
-// Main thread (the bar's click).
+// Main thread (the bar's click): open unified Phase 5 dark popup.
 static void bar_clicked(HWND h) {
-    int st = g_netState;
-    HWND owner = g_mainForm ? g_mainForm : h;
-    if (st == NET_ON || st == NET_CONNECTING) {
-        if (MessageBoxW(owner, L"Disconnect from the flim session?\n\n"
-                        L"Your FL project stays as it is; nothing is synced until you connect again.",
-                        L"flcoop", MB_YESNO | MB_ICONQUESTION) == IDYES)
-            net_disconnect();
-        return;
-    }
-    if (DialogBoxParamW(g_hinst, MAKEINTRESOURCEW(IDD_CONNECT), owner, connect_proc, 0) == IDOK) {
-        net_connect(g_dlgUrl, g_dlgPw, 0, NULL);
-        SecureZeroMemory(g_dlgPw, sizeof(g_dlgPw));
+    if (g_netState == NET_ON || g_netState == NET_CONNECTING)
+        flim_imgui_open_popup(FLIM_POP_DISCONNECT, "Desconectar", "", "", 0);
+    else
+        flim_imgui_open_popup(FLIM_POP_CONNECT, "Conectar / Criar Sala", "", "", 0);
+    bar_layout();
+    if (h) {
+        SetForegroundWindow(h);
+        InvalidateRect(h, NULL, FALSE);
     }
 }
 
@@ -3854,33 +3850,21 @@ static DWORD WINAPI lhost_boot_thread(LPVOID p) {
     return 0;
 }
 
-// Main thread (Host's click; ownerMode = Ctrl was held).
+// Main thread (Host's click; ownerMode = Ctrl was held): open unified Phase 5 dark popup.
 static void host_clicked(HWND h, int ownerMode) {
-    HWND owner = g_mainForm ? g_mainForm : h;
     unsigned cs = cooldown_secs();
     if (!bar_host_shown()) return;
     if (cs && !ownerMode) {
-        wchar_t msg[200];
-        swprintf_s(msg, 200, L"COOLDOWN: you can host a session again in %u:%02u.\n\n"
-                   L"After a session's time runs out, everyone in it waits 5 minutes, so others get a turn.",
-                   cs / 60, cs % 60);
-        MessageBoxW(owner, msg, L"flcoop", MB_OK | MB_ICONINFORMATION);
-        return;
+        char msg[200];
+        sprintf_s(msg, sizeof(msg), "Cooldown ativo: voce pode hostear novamente em %u:%02u.", cs / 60, cs % 60);
+        flim_imgui_open_popup(FLIM_POP_ALERT, "Cooldown", msg, "", 0);
+    } else {
+        flim_imgui_open_popup(FLIM_POP_HOST, "Conectar / Criar Sala", "", "", ownerMode);
     }
-    if (DialogBoxParamW(g_hinst, MAKEINTRESOURCEW(IDD_HOST), owner, host_proc, ownerMode) == IDOK) {
-        if (g_dlgLocalHost) {
-            char *pwCopy = (char *)malloc(256);
-            if (pwCopy) {
-                strcpy_s(pwCopy, 256, g_dlgPw);
-                HANDLE th = CreateThread(NULL, 0, lhost_boot_thread, pwCopy, 0, NULL);
-                if (th) CloseHandle(th);
-                else { SecureZeroMemory(pwCopy, 256); free(pwCopy); }
-            }
-        } else {
-            net_connect(g_dlgUrl, g_dlgPw, 1, g_dlgOwner);
-        }
-        SecureZeroMemory(g_dlgPw, sizeof(g_dlgPw));
-        SecureZeroMemory(g_dlgOwner, sizeof(g_dlgOwner));
+    bar_layout();
+    if (h) {
+        SetForegroundWindow(h);
+        InvalidateRect(h, NULL, FALSE);
     }
 }
 
@@ -3977,32 +3961,9 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_FLIM_UI_ACTION: {
         int act = (int)wp;
         if (act == FLIM_ACT_CONNECT) {
-            if (g_imguiReady) {
-                if (g_netState == NET_ON || g_netState == NET_CONNECTING)
-                    flim_imgui_open_popup(FLIM_POP_DISCONNECT, "Desconectar", "", "", 0);
-                else
-                    flim_imgui_open_popup(FLIM_POP_CONNECT, "Conectar / Criar Sala", "", "", 0);
-                bar_layout();
-                SetForegroundWindow(h);
-            } else {
-                g_modalOpen = 1; bar_clicked(h); g_modalOpen = 0;
-            }
+            bar_clicked(h);
         } else if (act == FLIM_ACT_HOST || act == FLIM_ACT_HOST_CTRL) {
-            int ownerMode = (act == FLIM_ACT_HOST_CTRL) ? 1 : 0;
-            if (g_imguiReady) {
-                unsigned cs = cooldown_secs();
-                if (cs && !ownerMode) {
-                    char msg[200];
-                    sprintf_s(msg, sizeof(msg), "Cooldown ativo: voce pode hostear novamente em %u:%02u.", cs / 60, cs % 60);
-                    flim_imgui_open_popup(FLIM_POP_ALERT, "Cooldown", msg, "", 0);
-                } else {
-                    flim_imgui_open_popup(FLIM_POP_HOST, "Conectar / Criar Sala", "", "", ownerMode);
-                }
-                bar_layout();
-                SetForegroundWindow(h);
-            } else {
-                g_modalOpen = 1; host_clicked(h, ownerMode); g_modalOpen = 0;
-            }
+            host_clicked(h, (act == FLIM_ACT_HOST_CTRL) ? 1 : 0);
         } else if (act == FLIM_ACT_OPEN_MENU) {
             if (g_imguiReady) {
                 flim_imgui_open_popup(FLIM_POP_CTX_MENU, "flcoop", "", "", 0);
@@ -4063,16 +4024,11 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_FLIM_HOSTED: {
-        static int showing = 0;
-        if (showing || !g_hostedText[0]) return 0;
-        if (g_imguiReady) {
-            flim_imgui_open_popup(FLIM_POP_HOSTED, "Sala Criada", g_hostedText, "", 0);
-            bar_layout();
-            return 0;
-        }
-        showing = 1; g_modalOpen = 1;
-        DialogBoxParamW(g_hinst, MAKEINTRESOURCEW(IDD_HOSTED), g_mainForm ? g_mainForm : h, hosted_proc, 0);
-        g_modalOpen = 0; showing = 0;
+        if (!g_hostedText[0]) return 0;
+        flim_imgui_open_popup(FLIM_POP_HOSTED, "Sala Criada", g_hostedText, "", 0);
+        bar_layout();
+        SetForegroundWindow(h);
+        InvalidateRect(h, NULL, FALSE);
         return 0;
     }
     case WM_FLIM_ALERT: {

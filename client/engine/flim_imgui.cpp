@@ -1830,7 +1830,7 @@ static void render_tab_status(const FlimImGuiCtx *ctx, const OvState &st, const 
                 const auto &pr = peers[pi];
                 ImVec4 col = parse_hex_color(pr.color, ImVec4(0.82f, 0.84f, 0.88f, 1.0f));
                 bool isMe = (ctx->myId && pr.id == ctx->myId);
-                ImGui::PushID((int)pi + 200);
+                ImGui::PushID(pr.id.empty() ? "##peer_empty" : pr.id.c_str());
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 8.0f));
                 ImGui::BeginChild("##peer_row", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Border | ImGuiChildFlags_AlwaysUseWindowPadding);
 
