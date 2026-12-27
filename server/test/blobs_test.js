@@ -152,6 +152,33 @@ function hostSession(name) {
   ok(afterRelease.status === 201, "inFlightBytes released after aborted PUT allows subsequent 160KB upload");
   ws2.send(JSON.stringify({ t: "bye" }));
 
+  // 5. Phase 1A: storeBlobBuffer reserves inFlightBytes before any await (no TOCTOU window)
+  const directDir = path.join(os.tmpdir(), `flcoop-blobs-direct-${process.pid}`);
+  process.env.FLIM_BLOB_DIR = directDir;
+  process.env.FLIM_BLOB_STORE_MAX = String(256 * 1024);
+  process.env.FLIM_BLOB_SESSION_MAX = String(256 * 1024);
+  const { storeBlobBuffer, dropBlobs } = require("../dist/blobs");
+  const directKey = "b".repeat(64);
+  const buf1 = crypto.randomBytes(160 * 1024);
+  const buf2 = crypto.randomBytes(160 * 1024);
+  const [r1, r2] = await Promise.all([storeBlobBuffer(directKey, buf1), storeBlobBuffer(directKey, buf2)]);
+  const succeeded = [r1, r2].filter(Boolean);
+  ok(succeeded.length === 1, "concurrent storeBlobBuffer calls exceeding STORE_MAX admit only one (no TOCTOU)");
+
+  // Cache hit must also release inFlightBytes cleanly in finally
+  dropBlobs(directKey);
+  await sleep(50);
+  const smallBuf = crypto.randomBytes(96 * 1024);
+  const s1 = await storeBlobBuffer(directKey, smallBuf);
+  const hit = await storeBlobBuffer(directKey, smallBuf);
+  ok(Boolean(s1 && hit && hit.hash === s1.hash), "storeBlobBuffer cache hit returns metadata");
+  const extraBuf = crypto.randomBytes(128 * 1024);
+  const extraRes = await storeBlobBuffer(directKey, extraBuf);
+  ok(Boolean(extraRes && extraRes.size === extraBuf.length), "inFlightBytes released on cache hit allows subsequent 128KB store");
+  dropBlobs(directKey);
+  await sleep(50);
+  try { fs.rmSync(directDir, { recursive: true, force: true }); } catch {}
+
   srv.kill();
   process.exit(failed ? 1 : 0);
 })();

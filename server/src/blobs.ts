@@ -50,26 +50,34 @@ export async function storeBlobBuffer(blobKey: string, data: Buffer): Promise<{ 
   const len = data.length;
   if (len <= 0 || len > FILE_MAX) return null;
   if (totalStoreBytes + inFlightBytes + len > STORE_MAX) return null;
+  inFlightBytes += len;
+  let reserved = len;
+  const releaseInFlight = () => {
+    if (reserved > 0) {
+      inFlightBytes = Math.max(0, inFlightBytes - reserved);
+      reserved = 0;
+    }
+  };
   const hash = crypto.createHash("sha256").update(data).digest("hex");
   const dir = blobDir(blobKey);
   const dest = path.join(dir, hash);
   try {
-    await fs.promises.access(dest);
-    return { hash, size: len };
-  } catch { /* not stored yet */ }
-  inFlightBytes += len;
-  try {
+    try {
+      await fs.promises.access(dest);
+      return { hash, size: len };
+    } catch { /* not stored yet */ }
     await fs.promises.mkdir(dir, { recursive: true });
     const tmp = path.join(dir, `.${hash}.${process.pid}.${Math.random().toString(36).slice(2)}`);
     await fs.promises.writeFile(tmp, data);
     await fs.promises.rename(tmp, dest);
+    releaseInFlight();
     addDirBytes(dir, len);
     evict(dir).catch(() => {});
     return { hash, size: len };
   } catch {
     return null;
   } finally {
-    inFlightBytes = Math.max(0, inFlightBytes - len);
+    releaseInFlight();
   }
 }
 
