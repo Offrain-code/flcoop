@@ -10,6 +10,7 @@
 #include "../common/flim_res.h"
 #include "../common/flim_dark.h"
 #include "flim_updater.h"
+#include "flim_midi_setup.h"
 #pragma comment(lib, "version.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "uuid.lib")
@@ -161,7 +162,7 @@ static int config_ok(void) {
 }
 
 static int launch(const wchar_t *flDir) {
-    wchar_t fl[MAX_PATH * 2], dll[MAX_PATH], why[256], ver[64], dirCopy[MAX_PATH * 2];
+    wchar_t fl[MAX_PATH * 2], dll[MAX_PATH * 2], why[256], ver[64], dirCopy[MAX_PATH * 2];
 
     wcscpy_s(dirCopy, MAX_PATH * 2, flDir);
     check_fl_dir(dirCopy, why, 256, ver, 64);
@@ -182,12 +183,19 @@ static int launch(const wchar_t *flDir) {
     swprintf_s(fl, MAX_PATH * 2, L"%s\\FL64.exe", flDir);
 
     // engine DLL sits next to flcoop.exe
-    GetModuleFileNameW(NULL, dll, MAX_PATH);
+    GetModuleFileNameW(NULL, dll, MAX_PATH * 2);
     wchar_t *slash = wcsrchr(dll, L'\\');
-    if (slash) wcscpy_s(slash + 1, MAX_PATH - (size_t)(slash + 1 - dll), L"flcoop_engine.dll");
+    if (slash) wcscpy_s(slash + 1, MAX_PATH * 2 - (size_t)(slash + 1 - dll), L"flcoop_engine.dll");
     if (GetFileAttributesW(dll) == INVALID_FILE_ATTRIBUTES) {
         fail_box(NULL, L"flcoop_engine.dll was not found next to flcoop.exe:\n%s", dll);
         return 1;
+    }
+
+    // Ensure official FL Studio Python MIDI bridge script + registry binding are ready before FL boots.
+    {
+        int flMajor = _wtoi(ver);
+        if (flMajor <= 0) flMajor = FLIM_FL_MAJOR;
+        flcoop_midi_bridge_setup(flMajor);
     }
 
     STARTUPINFOW si; PROCESS_INFORMATION pi;

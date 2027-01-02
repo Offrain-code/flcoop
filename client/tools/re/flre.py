@@ -4,7 +4,7 @@ import numpy as np
 import pefile
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 
-DLL = r'C:\Program Files (x86)\Image-Line\FL Studio 2025\FLEngine_x64.dll'
+DLL = os.environ.get('FLCOOP_FL_DLL', r'C:\Program Files (x86)\Image-Line\FL Studio 2025\FLEngine_x64.dll')
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASE = 0x400000
 

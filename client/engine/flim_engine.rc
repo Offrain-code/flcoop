@@ -3,58 +3,6 @@
 #include "../common/flim_res.h"
 #include "../common/flim_version.h"
 
-IDD_CONNECT DIALOGEX 0, 0, 260, 136
-STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
-CAPTION "[flim] conectar"
-FONT 9, "Consolas", 400, 0, 0x1
-BEGIN
-    LTEXT           "Link da sessão (ex: https://server/01):", -1, 10, 10, 240, 10
-    EDITTEXT        IDC_URL, 10, 22, 240, 14, ES_AUTOHSCROLL
-    LTEXT           "Senha da sessão:", -1, 10, 42, 240, 10
-    EDITTEXT        IDC_PASSWORD, 10, 54, 160, 14, ES_AUTOHSCROLL | ES_PASSWORD
-    AUTOCHECKBOX    "Lembrar", IDC_REMEMBER, 178, 56, 72, 10
-    LTEXT           "Seu nome:", -1, 10, 76, 240, 10
-    EDITTEXT        IDC_CNAME, 10, 88, 120, 14, ES_AUTOHSCROLL
-    DEFPUSHBUTTON   "Conectar", IDOK, 144, 114, 56, 16
-    PUSHBUTTON      "Cancelar", IDCANCEL, 204, 114, 46, 16
-END
-
-// Owner key row (IDC_HOWNERLBL / IDC_HOWNER) is shown only on Ctrl+click: session 00 on flim.fly.dev, or a
-// self-hosted server's password (FLIM_PASSWORD).
-IDD_HOST DIALOGEX 0, 0, 260, 206
-STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
-CAPTION "[flim] hostear sessão"
-FONT 9, "Consolas", 400, 0, 0x1
-BEGIN
-    AUTOCHECKBOX    "Host local neste PC (túnel automático)", IDC_HLOCAL, 10, 8, 240, 12
-    LTEXT           "Servidor (nuvem / Tailscale / IP):", -1, 10, 24, 240, 10
-    EDITTEXT        IDC_HSERVER, 10, 36, 240, 14, ES_AUTOHSCROLL
-    LTEXT           "Senha da sessão (envie para quem convidar):", -1, 10, 56, 240, 10
-    EDITTEXT        IDC_HPASSWORD, 10, 68, 160, 14, ES_AUTOHSCROLL
-    LTEXT           "Seu nome:", -1, 10, 88, 240, 10
-    EDITTEXT        IDC_CNAME, 10, 100, 120, 14, ES_AUTOHSCROLL
-    LTEXT           "Modo de notas (edição simultânea):", -1, 10, 120, 240, 10
-    COMBOBOX        IDC_HNOTEMODE, 10, 132, 160, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    CTEXT           "(i)", IDC_HNOTEINFO, 174, 133, 14, 12, SS_NOTIFY
-    LTEXT           "Chave do servidor (owner key / FLIM_PASSWORD):", IDC_HOWNERLBL, 10, 154, 240, 10, NOT WS_VISIBLE
-    EDITTEXT        IDC_HOWNER, 10, 166, 160, 14, ES_AUTOHSCROLL | ES_PASSWORD | NOT WS_VISIBLE
-    DEFPUSHBUTTON   "Hostear", IDOK, 144, 184, 56, 16
-    PUSHBUTTON      "Cancelar", IDCANCEL, 204, 184, 46, 16
-END
-
-// IDC_HNOTE: the time limit note (empty for an untimed session).
-IDD_HOSTED DIALOGEX 0, 0, 260, 146
-STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
-CAPTION "[flim] sala aberta"
-FONT 9, "Consolas", 400, 0, 0x1
-BEGIN
-    LTEXT           "Envie o link e a senha para quem for entrar na sessão:", -1, 10, 8, 240, 20
-    EDITTEXT        IDC_HINFO, 10, 32, 240, 56, ES_MULTILINE | ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP
-    LTEXT           "", IDC_HNOTE, 10, 94, 240, 24
-    PUSHBUTTON      "Copiar", IDC_HCOPY, 144, 124, 56, 16
-    DEFPUSHBUTTON   "OK", IDOK, 204, 124, 46, 16
-END
-
 // Startup splash: replaces FL's Artwork\Skins\Default\Title.png in this process only.
 IDR_SPLASH RCDATA "splash.png"
 
@@ -68,8 +16,8 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "ProductName",     "flim"
-            VALUE "FileDescription", "flim engine"
+            VALUE "ProductName",     "flcoop"
+            VALUE "FileDescription", "flcoop engine"
             VALUE "FileVersion",     FLIM_VERSION
             VALUE "ProductVersion",  FLIM_VERSION
         END
@@ -79,6 +27,3 @@ BEGIN
         VALUE "Translation", 0x409, 1200
     END
 END
-
-// Toolbar badge: the bean next to "flim v.YY.MM.DD".
-IDI_BEAN ICON "../launcher/flim.ico"

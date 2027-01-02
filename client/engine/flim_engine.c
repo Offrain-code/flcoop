@@ -43,196 +43,29 @@
 #include "../common/flim_res.h"
 #include "../common/flim_dark.h"
 #include "flim_local_host.h"
+#include "flim_midi_bridge.h"
+#include "flim_fl_builds.h"
+#include "flim_net_ws.h"
 #include "flim_overlay.h"
 #include "flim_imgui.h"
 #include "../common/flim_version.h"
 #include "../common/flim_notes_crdt.h"
 #include <bcrypt.h>
 #include <commctrl.h>
-#include <commdlg.h>
+#include <objidl.h>
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "comctl32.lib")
-#pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "version.lib")
+#pragma comment(lib, "ole32.lib")
 
-#define FL_MODULE    L"FLEngine_x64.dll"
-#define IMG_BASE     0x400000      // Ghidra image base; runtime addr = module + (VA - IMG_BASE)
-
-// ---------------- FL builds ----------------
-// Everything flim uses inside FLEngine_x64.dll: function / global addresses (Ghidra VAs, image base
-// IMG_BASE) and the object offsets that differ between builds. One row per supported FL build; the
-// engine picks the row whose version matches the loaded FLEngine_x64.dll (no row = flim stays off).
-// 25.2.3.5171 is the reference, found by hand. Other rows are mapped from it with dev/sigscan.py
-// (function signatures, call sites, function order, globals by their references, offset drift) and
-// then tested in FL.
-typedef struct {
-    const wchar_t *build;
-    int msgbox;            // FL's message box: 1 = wrapper MSGBOX (text, flags, cb) -> MSGBOX_CORE (text, flags, 3, cb);
-                           // 2 = no wrapper: MSGBOX is the core itself (text, flags, cb)
-    uint64_t REC, MUTE, MIXARR, MIXCNT, MAINFORM, SAVEPRESET, LOADPRESET, HASPLUGIN, GETPLUGIN, INTFCLEAR, ADDCHAN, DELCHAN, RESOLVER, CHANLIST, MOVECHAN, MOVEOBJ, MOVEARG, CHANFILT, PATARR, NOTEARR, NOTEDEL, NOTELOCK, GRIDREFRESH, FLPROJ, MAINOBJ, SETPROJ, SAVEPROJ, BUSYBEGIN, BUSYEND, PROJNAME, ARRS, ARRCUR, PLFORM, PLREFRESH, HINT, MIXNAME, MIXCOLOR, UIUPDATE, MIXOBJ, SETROUTE, ROUTEUPD, PATNAME, PATCOLOR, PATREFRESH, PLTRACK, MARKADD, MARKTYPE, DYNSETLEN, MARKREFRESH, MARKSORT, PATLENUPD, PATMARKS, SONGLOCK, MODIFIED, TSNUM, TSDEN, TSSET, TSCTLS, MSGBOX, MSGBOX_CORE, PRFORM, CURPAT;
-    uint32_t CH_SELECTED, CH_GRID, FORM_BUSY, PAT_STRIDE, PLFORM_PATS, PL_MARKSEL, ED_TICKSPERPX, ED_HSCROLL, PR_GRID, PL_GRID, GRID_VSCROLL;
-} FlBuild;
-
-static const FlBuild k_flBuilds[] = {
-    {   // FL Studio 2025 (25.2.3.5171): the reference
-        .build = L"25.2.3.5171", .msgbox = 1,
-        .REC           = 0xf4e910,
-        .MUTE          = 0x1176be0,
-        .MIXARR        = 0x1496718,
-        .MIXCNT        = 0x14980b8,
-        .MAINFORM      = 0x1497368,
-        .SAVEPRESET    = 0xe71f20,
-        .LOADPRESET    = 0xe72110,
-        .HASPLUGIN     = 0x12204f0,
-        .GETPLUGIN     = 0x1222030,
-        .INTFCLEAR     = 0x41a770,
-        .ADDCHAN       = 0xf1ceb0,
-        .DELCHAN       = 0xf1d6c0,
-        .RESOLVER      = 0xf1e370,
-        .CHANLIST      = 0x1498140,
-        .MOVECHAN      = 0xf4a780,
-        .MOVEOBJ       = 0x1497460,
-        .MOVEARG       = 0x1499868,
-        .CHANFILT      = 0x14961d0,
-        .PATARR        = 0x1498920,
-        .NOTEARR       = 0x11cb490,
-        .NOTEDEL       = 0xf665d0,
-        .NOTELOCK      = 0x1497f30,
-        .GRIDREFRESH   = 0x11d04f0,
-        .FLPROJ        = 0x149a508,
-        .MAINOBJ       = 0x1496fb8,
-        .SETPROJ       = 0x10cb1e0,
-        .SAVEPROJ      = 0x10cdf80,
-        .BUSYBEGIN     = 0x10c1e70,
-        .BUSYEND       = 0x10c1ec0,
-        .PROJNAME      = 0x156f2a0,
-        .ARRS          = 0x18209d8,
-        .ARRCUR        = 0x148d1dc,
-        .PLFORM        = 0x14993e8,
-        .PLREFRESH     = 0xd40250,
-        .HINT          = 0x10e49f0,
-        .MIXNAME       = 0x11b9ce0,
-        .MIXCOLOR      = 0x11bcd60,
-        .UIUPDATE      = 0xb69db0,
-        .MIXOBJ        = 0x1498208,
-        .SETROUTE      = 0x119e180,
-        .ROUTEUPD      = 0x119d6d0,
-        .PATNAME       = 0x11cad70,
-        .PATCOLOR      = 0x11cb260,
-        .PATREFRESH    = 0xd9a9e0,
-        .PLTRACK       = 0x11dec90,
-        .MARKADD       = 0xf69960,
-        .MARKTYPE      = 0xf5bf38,
-        .DYNSETLEN     = 0x417fc0,
-        .MARKREFRESH   = 0xd4bc60,
-        .MARKSORT      = 0xf692d0,
-        .PATLENUPD     = 0x11cb550,
-        .PATMARKS      = 0x11ca910,
-        .SONGLOCK      = 0x1499b38,
-        .MODIFIED      = 0x10c7570,
-        .TSNUM         = 0x14997d0,
-        .TSDEN         = 0x1497bd0,
-        .TSSET         = 0x1255160,
-        .TSCTLS        = 0x12552d0,
-        .MSGBOX        = 0xa885e0,
-        .MSGBOX_CORE   = 0xa88560,
-        .PRFORM        = 0x1498380,
-        .CURPAT        = 0x1499de0,
-        .CH_SELECTED   = 0x35c,
-        .CH_GRID       = 0x7bc,
-        .FORM_BUSY     = 0x3344,
-        .PAT_STRIDE    = 0xc0,
-        .PLFORM_PATS   = 0xd00,
-        .PL_MARKSEL    = 0xd58,
-        .ED_TICKSPERPX = 0xaec,
-        .ED_HSCROLL    = 0xafc,
-        .PR_GRID       = 0xc40,
-        .PL_GRID       = 0xcf8,
-        .GRID_VSCROLL  = 0x3fc,
-    },
-    {   // FL Studio 2025 (25.1.6.4997): dev/sigscan.py from 5171, checked by hand where noted
-        .build = L"25.1.6.4997", .msgbox = 2,
-        .REC           = 0xf53b50,
-        .MUTE          = 0x117e3c0,
-        .MIXARR        = 0x149b8c0,
-        .MIXCNT        = 0x149d258,
-        .MAINFORM      = 0x149c510,
-        .SAVEPRESET    = 0xe723a0,
-        .LOADPRESET    = 0xe72590,
-        .HASPLUGIN     = 0x122aef0,
-        .GETPLUGIN     = 0x122ca30,
-        .INTFCLEAR     = 0x41a770,
-        .ADDCHAN       = 0xf1fd70,
-        .DELCHAN       = 0xf20580,
-        .RESOLVER      = 0xf21270,
-        .CHANLIST      = 0x149d2e0,
-        .MOVECHAN      = 0xf4fa00,
-        .MOVEOBJ       = 0x149c610,
-        .MOVEARG       = 0x149e9f0,
-        .CHANFILT      = 0x149b368,
-        .PATARR        = 0x149dab8,
-        .NOTEARR       = 0x11d66a0,
-        .NOTEDEL       = 0xf690d0,
-        .NOTELOCK      = 0x149d0d0,
-        .GRIDREFRESH   = 0x11db2a0,
-        .FLPROJ        = 0x149f690,
-        .MAINOBJ       = 0x149c158,
-        .SETPROJ       = 0x10c88f0,
-        .SAVEPROJ      = 0x10d00e0,
-        .BUSYBEGIN     = 0x10bf5f0,
-        .BUSYEND       = 0x10bf640,
-        .PROJNAME      = 0x1574240,
-        .ARRS          = 0x181ec10,
-        .ARRCUR        = 0x14924e4,
-        .PLFORM        = 0x149e580,
-        .PLREFRESH     = 0xddca90,
-        .HINT          = 0x10ec200,
-        .MIXNAME       = 0x11c5090,
-        .MIXCOLOR      = 0x11c80d0,
-        .UIUPDATE      = 0xbe9880,
-        .MIXOBJ        = 0x149d3a8,
-        .SETROUTE      = 0x11aa090,
-        .ROUTEUPD      = 0x11a95e0,
-        .PATNAME       = 0x11d5fa0,
-        .PATCOLOR      = 0x11d6490,
-        .PATREFRESH    = 0xe3bd20,
-        .PLTRACK       = 0x11e98e0,
-        .MARKADD       = 0xf6c3e0,
-        .MARKTYPE      = 0xf610c8,
-        .DYNSETLEN     = 0x417fc0,
-        .MARKREFRESH   = 0xde84b0,
-        .MARKSORT      = 0xf6bd50,
-        .PATLENUPD     = 0x11d6750,
-        .PATMARKS      = 0x11d5b50,
-        .SONGLOCK      = 0x149ecd0,
-        .MODIFIED      = 0x10c4c80,
-        .TSNUM         = 0x149e960,
-        .TSDEN         = 0x149cd70,
-        .TSSET         = 0x1260b70,
-        .TSCTLS        = 0x1260ce0,
-        .MSGBOX        = 0xa88000,
-        .MSGBOX_CORE   = 0x0,
-        .PRFORM        = 0x149d520,
-        .CURPAT        = 0x149ef68,
-        .CH_SELECTED   = 0x344,
-        .CH_GRID       = 0x78c,
-        .FORM_BUSY     = 0x3004,
-        .PAT_STRIDE    = 0xa4,
-        .PLFORM_PATS   = 0xcf8,
-        .PL_MARKSEL    = 0xd50,
-        .ED_TICKSPERPX = 0xae4,
-        .ED_HSCROLL    = 0xaf4,
-        .PR_GRID       = 0xc38,
-        .PL_GRID       = 0xcf0,
-        .GRID_VSCROLL  = 0x400,
-    },
-};
 static FlBuild g_fl;       // the row in use (engineMain)
+static volatile LONG g_bridgeOnlyMode = 0; // resilient fallback when FL build is newer than k_flBuilds
+static volatile LONG g_flMajorVer = FLIM_FL_MAJOR;
 #define REC_RVA      (g_fl.REC - IMG_BASE)   // ProcessRECEvent(eventId, value, flags)
 #define MUTE_RVA (g_fl.MUTE - IMG_BASE) // setTrackEnabled(track, enabled: 1/0, -1 toggle)
 #define MIXARR_VA (g_fl.MIXARR)     // global: pointer to mixer track array (stride 0x1474)
@@ -284,10 +117,11 @@ static void retry_pending(void);
 static void send_full_state(void);
 static void send_notes_full(void);
 static void notes_rebaseline(void);
+static void notes_only_rebaseline(void);
 static void proj_begin(const char *why);
 static int fl_loading(void);
 static void clips_rebaseline(void);
-static int  unit_before_send(const char *key, int isPat, int idx, const unsigned char *d, unsigned n);
+static int  jget_u32(const char *m, const char *k, uint32_t *out);
 static void unit_agreed(int isPat, int idx, const unsigned char *d, unsigned n);
 static void unit_revert(const char *key);
 static void units_capture_all(void);
@@ -296,9 +130,12 @@ static int  closing_now(void);
 static int b64val(char c);
 static int  plug_lock_send(int unit, int a, int b, char *key, int cap);
 static void plug_agreed_set(int unit, int a, int b, const unsigned char *d, size_t n);
+static int  plug_agreed_copy(int unit, int a, int b, unsigned char **out, size_t *outLen);
 static void plug_agreed_reset(int channels, int fx);
 static void plug_revert_state(int unit, int a, int b);
 static void plug_undo(const char *key, int apply);
+typedef int (*flpev_t)(void *ctx, int id, const unsigned char *p, size_t n, size_t at, size_t end);
+static int flp_walk(const unsigned char *d, size_t n, flpev_t cb, void *ctx);
 static void meta_rebaseline(void);
 static wchar_t *dstr_keep(const wchar_t *s);
 static int int_after(const char *p, const char *end, const char *key, int *out);
@@ -337,6 +174,13 @@ typedef struct {
     uint32_t undo;          //   value to restore if the lock is denied
     DWORD lastSent;         // tick of our last param.set for it (poll thread)
     int  sendPending;       // changed again within PARAM_SEND_MS: the newest value is still to go out
+    DWORD suppressUntil;    // suppress poll reads briefly after async MIDI bridge apply
+    int  bridgeResync;      // re-sync s->last silently once suppressUntil expires (anti-echo)
+    DWORD lastApplyAt;      // tick of last remote T_PARAM apply (for bounce/rejection detection)
+    uint32_t lastAppliedVal;// value last written by remote T_PARAM apply
+    DWORD oscWinStart;      // bounce detection window start
+    int  oscCount;          // bounces detected within window
+    int  volatileParam;     // 1 = quarantined read-only/volatile VST param (never send or apply)
 } Slot;
 
 static Slot   g_slots[MAX_SLOTS];
@@ -464,8 +308,9 @@ static gridrefresh_t g_gridRefresh;
 enum { T_PARAM, T_SNAP, T_LOAD, T_ADDCH, T_DELCH, T_STRUCT, T_FULL, T_ORDER, T_FXCLEAR, T_FXSYNC,
        T_NOTESNAP, T_NOTES, T_NOTESYNC, T_PROJLOAD, T_PROJDONE, T_PROJSNAP,
        T_CLIPSNAP, T_CLIPS, T_UNITREVERT, T_HINT, T_METASNAP, T_META, T_PATOP };
+enum { M_MIX, M_ROUTE, M_CHAN, M_PAT, M_PLT, M_MARK, M_TSIG, M_PMARK, M_NTYPES };
 enum { U_CH, U_FX };
-enum { SNAP_BASELINE, SNAP_IF_DIFF, SNAP_FORCE, SNAP_ADD, SNAP_COLLECT };
+enum { SNAP_BASELINE, SNAP_IF_DIFF, SNAP_FORCE, SNAP_ADD, SNAP_COLLECT, SNAP_FOCUSED_FAST };
 #define QCAP 16384
 typedef struct {
     int type;
@@ -528,6 +373,7 @@ static int fl_ready(void) {
 // Current value of any synced id (REC param or pseudo id). REC_NONE if absent.
 // SEH-guarded so a bad moment inside FL (e.g. mid project load) can't take FL down.
 static uint32_t read_value(uint32_t id) {
+    if (g_bridgeOnlyMode || !g_rec) return REC_NONE;
     __try {
         if (IS_MUTE_ID(id)) {
             int t = (int)(id & 0xFFFFF);
@@ -541,8 +387,58 @@ static uint32_t read_value(uint32_t id) {
     }
 }
 
+// Route Mixer (Mute/Vol/Pan/Stereo), Channel Rack (Vol/Pan/Mute/Route) and Plugin params
+// through the official Python MIDI bridge when active.
+static int bridge_apply_param(uint32_t id, uint32_t v) {
+    if (!flim_midi_bridge_is_ready()) return 0;
+    if (IS_MUTE_ID(id)) {
+        return flim_midi_bridge_apply_mixer('m', (int)(id & 0xFFFFF), v ? 1 : 0);
+    }
+    if (id == REC_GLOBAL_FIRST + 5) {
+        return flim_midi_bridge_apply_tempo((int32_t)v);
+    }
+    if (id >= 0x70000000u) {
+        uint32_t rel = id - 0x70000000u;
+        uint32_t sub = rel & 0x3FFFFFu;
+        int track = (int)(rel >> 22);
+        if (sub == 0x1fc0) return flim_midi_bridge_apply_mixer('v', track, (int32_t)v);
+        if (sub == 0x1fc1) return flim_midi_bridge_apply_mixer('p', track, (int32_t)v);
+        if (sub == 0x1fc2) return flim_midi_bridge_apply_mixer('s', track, (int32_t)v);
+        if ((id & 0xFFFFu) >= REC_PLUG_FIRST) {
+            if (!g_bridgeOnlyMode && g_rec) return 0; // native g_rec preserves raw IEEE-754 float bits (e.g. VST3)
+            int slot = (int)((rel >> 16) & 0x3Fu);
+            int pidx = (int)((id & 0xFFFFu) - REC_PLUG_FIRST);
+            return flim_midi_bridge_apply_plugin(id, track, slot, pidx, (int32_t)v);
+        }
+        return 0;
+    }
+    if (id < REC_GLOBAL_FIRST) {
+        int ch = (int)(id >> 16);
+        uint32_t sub = id & 0xFFFFu;
+        if (sub == 0) return flim_midi_bridge_apply_channel('v', ch, (int32_t)v);
+        if (sub == 1) return flim_midi_bridge_apply_channel('p', ch, (int32_t)v);
+        if (sub == 7) return flim_midi_bridge_apply_channel('m', ch, v ? 1 : 0);
+        if (sub == 8) return flim_midi_bridge_apply_channel('r', ch, (int32_t)v);
+        if (sub >= REC_PLUG_FIRST) {
+            if (!g_bridgeOnlyMode && g_rec) return 0; // native g_rec preserves raw IEEE-754 float bits (e.g. VST3)
+            int pidx = (int)(sub - REC_PLUG_FIRST);
+            return flim_midi_bridge_apply_plugin(id, ch, -1, pidx, (int32_t)v);
+        }
+    }
+    return 0;
+}
+
 // Must run on FL's main thread.
 static uint32_t write_value(uint32_t id, uint32_t v) {
+    if (bridge_apply_param(id, v)) {
+        Slot *s = slot_by_id(id);
+        if (s) {
+            s->suppressUntil = GetTickCount() + 300;
+            s->bridgeResync = 1;
+        }
+        return v;
+    }
+    if (g_bridgeOnlyMode || !g_rec) return REC_NONE;
     __try {
         if (IS_MUTE_ID(id)) {
             g_setEnabled((int)(id & 0xFFFFF), v ? 1 : 0);
@@ -586,6 +482,7 @@ static int add_slot(uint32_t id) {
 // Discover channels, plugins and mixer slots; extend param ranges that grew.
 // Cheap enough to run every few seconds (only probes past known ranges).
 static void rescan(void) {
+    if (g_bridgeOnlyMode) return;
     LONG before = g_nslot;
     int c, k, t, sl;
     for (k = 0; k < (int)(sizeof(GLOBAL_IDS) / sizeof(GLOBAL_IDS[0])); k++) add_slot(GLOBAL_IDS[k]);
@@ -632,179 +529,44 @@ static void ws_send_now(const char *msg) {
     if (e) logmsg("send failed (%lu)", e);
 }
 
-// Server address as typed in the Connect dialog:
-//   wss://host[:port][/path], ws://..., https:// / http:// (same as wss / ws), or host[:port].
-// A bare host means wss on 443; localhost, 127.x or an explicit non-443 port mean plain ws.
-typedef struct { int secure; wchar_t host[256]; INTERNET_PORT port; wchar_t path[512]; char shown[300]; } NetUrl;
+static int q_is_struct_barrier(int type) {
+    return type == T_ADDCH || type == T_DELCH || type == T_ORDER ||
+           type == T_FXCLEAR || type == T_FXSYNC || type == T_PROJLOAD ||
+           type == T_PROJDONE || type == T_FULL || type == T_PATOP;
+}
 
-static int parse_url(const char *in, NetUrl *u) {
-    char buf[800], pathA[512] = "/", *p, *h, *slash, *colon;
-    int scheme = -1;                                    // 1 = TLS, 0 = plain, -1 = not given
-    size_t n;
-    memset(u, 0, sizeof(*u));
-    while (*in == ' ' || *in == '\t') in++;
-    strncpy_s(buf, sizeof(buf), in, _TRUNCATE);
-    n = strlen(buf);
-    while (n && (unsigned char)buf[n - 1] <= ' ') buf[--n] = 0;
-    p = buf;
-    if (_strnicmp(p, "wss://", 6) == 0) { scheme = 1; p += 6; }
-    else if (_strnicmp(p, "https://", 8) == 0) { scheme = 1; p += 8; }
-    else if (_strnicmp(p, "ws://", 5) == 0) { scheme = 0; p += 5; }
-    else if (_strnicmp(p, "http://", 7) == 0) { scheme = 0; p += 7; }
-    else if (strstr(p, "://")) return 0;
-    h = p;
-    slash = strchr(h, '/');
-    if (slash) { strncpy_s(pathA, sizeof(pathA), slash, _TRUNCATE); *slash = 0; }
-    colon = strrchr(h, ':');
-    if (colon) {
-        char *e; long port = strtol(colon + 1, &e, 10);
-        if (*e || port <= 0 || port > 65535) return 0;
-        u->port = (INTERNET_PORT)port; *colon = 0;
+static void q_free_item(const QItem *it) {
+    if (!it) return;
+    if (it->type == T_LOAD || it->type == T_ADDCH) {
+        if (it->path) { DeleteFileA(it->path); free(it->path); }
+    } else if (it->type == T_UNITREVERT || it->type == T_PROJLOAD || it->type == T_HINT ||
+               it->type == T_META || it->type == T_PATOP) {
+        free(it->path);
+    } else if (it->type == T_ORDER || it->type == T_FXSYNC || it->type == T_NOTES ||
+               it->type == T_NOTESYNC || it->type == T_CLIPS) {
+        free(it->order);
     }
-    if (!*h) return 0;
-    for (p = h; *p; p++) if (!(isalnum((unsigned char)*p) || *p == '.' || *p == '-' || *p == '_')) return 0;
-    if (scheme < 0) {
-        int local = _stricmp(h, "localhost") == 0 || strncmp(h, "127.", 4) == 0;
-        scheme = ((u->port && u->port != 443) || local) ? 0 : 1;
-        if (local && !u->port) u->port = 8080;
-    }
-    u->secure = scheme;
-    if (!u->port) u->port = scheme ? 443 : 80;
-    MultiByteToWideChar(CP_UTF8, 0, h, -1, u->host, 256);
-    MultiByteToWideChar(CP_UTF8, 0, pathA, -1, u->path, 512);
-    strcpy_s(u->shown, sizeof(u->shown), h);              // status text: host[:port][/path]
-    if (u->port != (scheme ? 443 : 80)) sprintf_s(u->shown + strlen(u->shown), sizeof(u->shown) - strlen(u->shown), ":%u", u->port);
-    if (pathA[1]) strncat_s(u->shown, sizeof(u->shown), pathA, _TRUNCATE);
-    return 1;
-}
-
-// The server itself: the socket always opens at "/" (the session goes into the host / join message).
-static void url_root(NetUrl *u) {
-    char *slash = strchr(u->shown, '/');
-    if (slash) *slash = 0;
-    wcscpy_s(u->path, 512, L"/");
-}
-
-// A session link: server address + "/NN" (slot) OR "/i/<CODE>" (short invite S11)
-// OR a bare short invite code like "A7K-9M2" (uses last saved server address).
-static int parse_invite_code(const wchar_t *p, char out[16]) {
-    int o = 0;
-    while (*p && o < 12) {
-        wchar_t c = *p++;
-        if (c == L'-' || c == L' ') continue;
-        if (c == L'/' && !*p) break;
-        if (c >= L'a' && c <= L'z') c = (wchar_t)(c - L'a' + L'A');
-        if ((c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9')) out[o++] = (char)c;
-        else return 0;
-    }
-    out[o] = 0;
-    return (o >= 4 && o <= 12) ? 1 : 0;
-}
-
-static int parse_link(const char *in, NetUrl *u, char sess[4], char invite[16]) {
-    const wchar_t *p;
-    int n = 0;
-    sess[0] = 0;
-    if (invite) invite[0] = 0;
-    // Bare short code (e.g. "A7K-9M2" or "A7K9M2") -> resolve server from saved join_link / host_url
-    if (invite && in && !strchr(in, '/') && !strchr(in, ':') && !strchr(in, '.')) {
-        wchar_t wcode[32] = L"";
-        MultiByteToWideChar(CP_UTF8, 0, in, -1, wcode, 32);
-        if (parse_invite_code(wcode, invite)) {
-            wchar_t savedW[512] = L"";
-            char savedA[512] = "";
-            flimcfg_get(L"join_link", savedW, 512);
-            if (!savedW[0]) flimcfg_get(L"host_url", savedW, 512);
-            if (savedW[0]) {
-                WideCharToMultiByte(CP_UTF8, 0, savedW, -1, savedA, sizeof(savedA), NULL, NULL);
-                if (parse_url(savedA, u)) { url_root(u); return 1; }
-            }
-            invite[0] = 0;
-        }
-    }
-    if (!parse_url(in, u)) return 0;
-    p = u->path[0] == L'/' ? u->path + 1 : u->path;
-    if (invite && (p[0] == L'i' || p[0] == L'I') && p[1] == L'/') {
-        if (parse_invite_code(p + 2, invite)) { url_root(u); return 1; }
-        return 0;
-    }
-    while (p[n] >= L'0' && p[n] <= L'9') n++;
-    if (n < 1 || n > 2 || (p[n] && !(p[n] == L'/' && !p[n + 1]))) return 0;
-    sprintf_s(sess, 4, "%02d", _wtoi(p));
-    url_root(u);
-    return 1;
-}
-
-// The link people paste into Connect.
-static void session_link(const NetUrl *u, const char *sess, char *out, int cap) {
-    sprintf_s(out, cap, "%s://%s/%s", u->secure ? "https" : "ws", u->shown, sess);
-}
-
-typedef struct { HINTERNET ses, con, ws; } NetConn;
-
-static void net_close_handles(NetConn *c) {
-    if (c->ws) WinHttpCloseHandle(c->ws);
-    if (c->con) WinHttpCloseHandle(c->con);
-    if (c->ses) WinHttpCloseHandle(c->ses);
-    memset(c, 0, sizeof(*c));
-}
-
-static void net_error_text(DWORD e, const NetUrl *u, char *out, int cap) {
-    switch (e) {
-    case ERROR_WINHTTP_NAME_NOT_RESOLVED: strcpy_s(out, cap, "server not found (check the URL)"); break;
-    case ERROR_WINHTTP_CANNOT_CONNECT:    strcpy_s(out, cap, "nothing answers at that address"); break;
-    case ERROR_WINHTTP_TIMEOUT:           strcpy_s(out, cap, "timed out"); break;
-    case ERROR_WINHTTP_SECURE_FAILURE:
-        strcpy_s(out, cap, u->secure ? "secure connection failed (a local server needs ws://)" : "secure connection failed");
-        break;
-    case ERROR_WINHTTP_INVALID_SERVER_RESPONSE:
-        strcpy_s(out, cap, u->secure ? "bad server response" : "bad server response (try wss://)");
-        break;
-    default: sprintf_s(out, cap, "network error %lu", e);
-    }
-}
-
-// Open a WebSocket to the server (blocking). Returns 1 with c->ws set, or 0 + err.
-static int ws_open(const NetUrl *u, NetConn *c, char *err, int errcap) {
-    HINTERNET req = NULL;
-    DWORD status = 0, sl = sizeof(status);
-    memset(c, 0, sizeof(*c));
-    c->ses = WinHttpOpen(L"flim/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!c->ses)   // before Windows 8.1
-        c->ses = WinHttpOpen(L"flim/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!c->ses) goto fail;
-    WinHttpSetTimeouts(c->ses, 0, 15000, 30000, 30000);          // resolve, connect, send, handshake reply
-    c->con = WinHttpConnect(c->ses, u->host, u->port, 0);
-    if (!c->con) goto fail;
-    req = WinHttpOpenRequest(c->con, L"GET", u->path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                             u->secure ? WINHTTP_FLAG_SECURE : 0);
-    if (!req) goto fail;
-    if (!WinHttpSetOption(req, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, NULL, 0)) goto fail;
-    if (!WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, NULL, 0, 0, 0)) goto fail;
-    if (!WinHttpReceiveResponse(req, NULL)) goto fail;
-    WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
-                        &status, &sl, WINHTTP_NO_HEADER_INDEX);
-    if (status != 101) { sprintf_s(err, errcap, "not a flim server (HTTP %lu)", status); goto out; }
-    c->ws = WinHttpWebSocketCompleteUpgrade(req, 0);
-    if (!c->ws) goto fail;
-    WinHttpCloseHandle(req);      // idle connections are fine: the server pings every 15 s
-    return 1;
-fail:
-    net_error_text(GetLastError(), u, err, errcap);
-out:
-    if (req) WinHttpCloseHandle(req);
-    net_close_handles(c);
-    return 0;
 }
 
 // ---------------- main-thread task queue ----------------
+static void enqueue_front(const QItem *it) {
+    EnterCriticalSection(&g_qLock);
+    int nh = (g_qh - 1 + QCAP) % QCAP;
+    if (nh != g_qt) { g_qh = nh; g_q[g_qh] = *it; }
+    else { logmsg("queue full (front), dropped task type %d", it->type); q_free_item(it); }
+    LeaveCriticalSection(&g_qLock);
+    if (g_mainWnd) PostMessageW(g_mainWnd, WM_NULL, 0, 0);
+}
+
 static void enqueue(const QItem *it) {
     EnterCriticalSection(&g_qLock);
     if (it->type == T_LOAD) {
-        // a newer state for a unit that still has a load queued replaces it (latest wins)
-        int i;
-        for (i = g_qh; i != g_qt; i = (i + 1) % QCAP) {
+        // Scan backward and stop at any structural barrier so T_LOAD never jumps across FXCLEAR/DELCH/ORDER/PROJLOAD.
+        int i = g_qt;
+        while (i != g_qh) {
+            i = (i - 1 + QCAP) % QCAP;
             QItem *q = &g_q[i];
+            if (q_is_struct_barrier(q->type)) break;
             if (q->type == T_LOAD && q->unit == it->unit && q->a == it->a && q->b == it->b) {
                 DeleteFileA(q->path); free(q->path);
                 q->path = it->path; q->mode = it->mode;
@@ -826,7 +588,7 @@ static void enqueue(const QItem *it) {
     }
     int nt = (g_qt + 1) % QCAP;
     if (nt != g_qh) { g_q[g_qt] = *it; g_qt = nt; }
-    else logmsg("queue full, dropped task type %d", it->type);
+    else { logmsg("queue full, dropped task type %d", it->type); q_free_item(it); }
     LeaveCriticalSection(&g_qLock);
     if (g_mainWnd) PostMessageW(g_mainWnd, WM_NULL, 0, 0); // wake the main thread
 }
@@ -840,6 +602,8 @@ static void enqueue_apply_glow(uint32_t id, uint32_t v, int glow) {
 static void enqueue_apply(uint32_t id, uint32_t v) { enqueue_apply_glow(id, v, 0); }
 
 static void unit_load_pending(int unit, int a, int b);
+static void unit_reset_volatile_params(int unit, int a, int b);
+static void drop_queued_unit_params(int unit, int a, int b);
 
 static void enqueue_unit(int type, int unit, int a, int b, int mode, char *path) {
     QItem it; memset(&it, 0, sizeof(it));
@@ -864,16 +628,22 @@ typedef struct {
     DWORD absorbUntil;       // identity changes until then come from our own apply
     DWORD baselineAt;        // take a silent baseline at this tick
     DWORD baseAt;            // when the current hash baseline was taken
+    DWORD lastSaveMs;        // duration of last unit_save() in ms (adaptive backoff for heavy VSTs)
+    DWORD lastSweepAt;       // last tick this unit was snapped/swept (prevents periodic freeze loops)
+    DWORD dropRemoteUntil;   // discard incoming remote T_PARAM for this unit while replacing plugin
+    uint64_t wrapIdHash;     // cached Fruity Wrapper VST/CLAP identity hash (0 = unknown / non-wrapper)
+    uint64_t plugStateHash;  // cached audio-only plugin state hash (chunk 0x35 for Wrapper, ev213 for native)
 } Unit;
 
 #define BURST_PARAMS     8       // params of one unit changing in one poll tick = preset load
-#define SETTLE_ACT_MS    1000    // quiet time after param activity before re-hashing
+#define SETTLE_BURST_MS  150     // fast settle for preset switches (u->burst)
+#define SETTLE_ACT_MS    1000    // quiet time after native channel param activity before re-hashing
 #define SETTLE_IDENT_MS  1500    // let a new/replaced plugin finish loading before saving it
 #define SUPPRESS_MS      600     // after applying remote state: late async param updates from the plugin
 #define ABSORB_MS        2000    // identity changes this soon after our own apply are ours
-#define REBASE_MS        1500    // silent re-baseline of a unit this long after a remote apply
+#define REBASE_MS        1000    // silent in-memory re-baseline of a unit after a remote apply
 #define INPUT_RECENT_MS  5000    // "someone is using FL": gate for sweeps and state sends
-#define SWEEP_MS         700     // one round-robin state check per this interval
+#define SWEEP_MS         1200    // round-robin check interval (edge-triggered per interaction)
 #define STRUCT_MS        500     // channel list / plugin identity scan interval
 
 static Unit g_chU[MAX_CH];
@@ -883,6 +653,11 @@ static int   g_nChKnown = -1;
 static volatile LONG g_structGen = 0;     // bumped when channel indices shift
 static volatile DWORD g_lastInput = 0;     // last local mouse/keyboard input (main thread queue)
 static volatile DWORD g_lastPlugInput = 0; // last input outside Playlist / Piano roll (gates VST/FX sweep)
+static volatile DWORD g_lastPlugUp = 0;    // last mouse-up / key-up / wheel in plugin UI (120ms fast preset check)
+static volatile HWND  g_lastPlugHwnd = NULL;
+static HWND           g_mainForm;
+static volatile HWND  g_focusHwnd;
+static volatile LONG  g_focusedUnit, g_focusedA, g_focusedB;
 static volatile DWORD g_lastPlInput = 0;   // last input inside Playlist (gates fast automation-clip check)
 static char  g_tmpDir[MAX_PATH];
 static char  g_fxDeletePreset[MAX_PATH];  // <FL>\Data\System\(delete) effect.fst: what FL's own Delete loads into a slot
@@ -910,6 +685,7 @@ static void unit_rebase_soon(int unit, int a, int b) {
 static void unit_load_pending(int unit, int a, int b) {
     Unit *u = unit_ptr(unit, a, b);
     if (u) u->suppressUntil = GetTickCount() + LOAD_PENDING_MS;
+    drop_queued_unit_params(unit, a, b);
 }
 
 // Unit a REC id belongs to (for activity tracking); returns 0 if none.
@@ -981,27 +757,449 @@ static int chan_list_filtered(void ***items) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { *items = NULL; return 0; }
 }
 
-static uint64_t fnv64(const unsigned char *p, size_t n) {
-    uint64_t h = 1469598103934665603ull;
+static uint64_t fnv64_update(uint64_t h, const unsigned char *p, size_t n) {
     size_t i;
     for (i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; }
+    return h;
+}
+
+static uint64_t fnv64(const unsigned char *p, size_t n) {
+    uint64_t h = fnv64_update(1469598103934665603ull, p, n);
     return h ? h : 1;
 }
 
-// Hash of a saved .fst, skipping the 14-byte "FLhd" header: it embeds the
-// project's channel count, which would make every unit look changed on add/delete.
+// ---- TFruityPlug in-memory state helpers (main thread only) ----
+// Verified on FL Studio 25.2.3 (FLEngine_x64.dll + Fruity Wrapper_x64.dll Generators & Effects):
+//   g_getPlugin(obj, &intf) -> intf->vtable[4](intf) (+0x20) -> TFruityPlug*
+//   TFruityPlug->Info (+0x10)->LongName (+0x04 unaligned packed) = FL plugin name ("Fruity Wrapper", "FLEX", ...)
+//   TFruityPlug->EditorHandle (+0x18) = HWND of the plugin editor window
+//   TFruityPlug->vtable[3] (+0x18) = SaveRestoreState(IStream *stm, int save):
+//     save == 1: save ev213 state to in-memory IStream (no disk, no "Saving..." dialog)
+//     save == 0: load ev213 state in-place for native FL plugins (full reload on Wrapper)
+//     save == 2: Fruity Wrapper fast-path in-place! Calls fPlugin->SaveRestoreState(TStream, FALSE)
+//                directly on sub-chunk 0x35 without destroying/recreating the VST2/VST3/CLAP instance.
+
+typedef void *(*intf_getplug_t)(void *intf);
+typedef void  (*plug_saverestore_t)(void *plug, IStream *stm, int saveMode);
+
+static int plug_acquire(void *obj, void **outIntf, void **outPlug) {
+    void *intf = NULL, *plug = NULL;
+    *outIntf = NULL; *outPlug = NULL;
+    if (!obj || !g_hasPlugin || !g_getPlugin) return 0;
+    __try {
+        if (!g_hasPlugin(obj)) return 0;
+        g_getPlugin(obj, &intf);
+        if (!intf) return 0;
+        void **vt = *(void ***)intf;
+        if (!vt || !vt[4]) { g_intfClear(&intf); return 0; }
+        plug = ((intf_getplug_t)vt[4])(intf);
+        if (!plug || !*(void ***)plug) { g_intfClear(&intf); return 0; }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (intf) { __try { g_intfClear(&intf); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
+        return 0;
+    }
+    *outIntf = intf;
+    *outPlug = plug;
+    return 1;
+}
+
+static void plug_release(void **intf) {
+    if (!intf || !*intf) return;
+    __try { g_intfClear(intf); } __except (EXCEPTION_EXECUTE_HANDLER) { *intf = NULL; }
+}
+
+static int plug_get_name(void *plug, char *out, int cap) {
+    out[0] = 0;
+    if (!plug || cap < 2) return 0;
+    // TFruityPlugInfo on x64: int SDKVersion (+0) + 4B pad + char* LongName (+8) + char* ShortName (+16).
+    // Fall back to packed (+4 / +12) just in case.
+    static const size_t kNameOfs[4] = { 8, 16, 4, 12 };
+    void *info = NULL;
+    __try { info = *(void **)((char *)plug + 0x10); } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+    if (!info) return 0;
+    for (int k = 0; k < 4; k++) {
+        const char *name = NULL;
+        int i = 0;
+        __try {
+            memcpy(&name, (char *)info + kNameOfs[k], sizeof(void *));
+            if ((uintptr_t)name > 0x10000u) {
+                while (i < cap - 1 && name[i] >= 0x20 && name[i] < 0x7f) { out[i] = name[i]; i++; }
+                if (i >= 2 && name[i] == 0) { out[i] = 0; return 1; }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        out[0] = 0;
+    }
+    return 0;
+}
+
+static HWND plug_editor_hwnd(void *plug) {
+    HWND ed = NULL;
+    if (!plug) return NULL;
+    __try {
+        ed = *(HWND *)((char *)plug + 0x18);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { ed = NULL; }
+    return (ed && IsWindow(ed)) ? ed : NULL;
+}
+
+static int plug_save_mem(void *plug, unsigned char **outBuf, size_t *outLen) {
+    IStream *stm = NULL;
+    HGLOBAL hg = NULL;
+    STATSTG st;
+    int ok = 0;
+    *outBuf = NULL; *outLen = 0;
+    if (!plug) return 0;
+    if (FAILED(CreateStreamOnHGlobal(NULL, TRUE, &stm)) || !stm) return 0;
+    __try {
+        void **vt = *(void ***)plug;
+        if (vt && vt[3]) {
+            ((plug_saverestore_t)vt[3])(plug, stm, 1);
+            ok = 1;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        logmsg("PLUG mem-save faulted");
+        ok = 0;
+    }
+    if (ok) {
+        memset(&st, 0, sizeof(st));
+        if (SUCCEEDED(stm->lpVtbl->Stat(stm, &st, STATFLAG_NONAME)) &&
+            st.cbSize.QuadPart > 0 && st.cbSize.QuadPart < (64ull * 1024ull * 1024ull) &&
+            SUCCEEDED(GetHGlobalFromStream(stm, &hg)) && hg) {
+            size_t sz = (size_t)st.cbSize.QuadPart;
+            void *src = GlobalLock(hg);
+            if (src) {
+                unsigned char *buf = (unsigned char *)malloc(sz);
+                if (buf) {
+                    memcpy(buf, src, sz);
+                    *outBuf = buf;
+                    *outLen = sz;
+                } else ok = 0;
+                GlobalUnlock(hg);
+            } else ok = 0;
+        } else ok = 0;
+    }
+    stm->lpVtbl->Release(stm);
+    return ok && *outBuf && *outLen > 0;
+}
+
+static int plug_load_mem(void *plug, const unsigned char *buf, size_t len, int saveMode) {
+    IStream *stm = NULL;
+    LARGE_INTEGER zero;
+    ULONG written = 0;
+    int ok = 0;
+    if (!plug || !buf || len == 0 || len > (64u * 1024u * 1024u)) return 0;
+    if (FAILED(CreateStreamOnHGlobal(NULL, TRUE, &stm)) || !stm) return 0;
+    if (FAILED(stm->lpVtbl->Write(stm, buf, (ULONG)len, &written)) || written != (ULONG)len) {
+        stm->lpVtbl->Release(stm);
+        return 0;
+    }
+    zero.QuadPart = 0;
+    if (FAILED(stm->lpVtbl->Seek(stm, zero, STREAM_SEEK_SET, NULL))) {
+        stm->lpVtbl->Release(stm);
+        return 0;
+    }
+    __try {
+        void **vt = *(void ***)plug;
+        if (vt && vt[3]) {
+            ((plug_saverestore_t)vt[3])(plug, stm, saveMode);
+            ok = 1;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        logmsg("PLUG mem-load faulted (mode=%d, len=%zu)", saveMode, len);
+        ok = 0;
+    }
+    stm->lpVtbl->Release(stm);
+    return ok;
+}
+
+// Parse Fruity Wrapper ev213 (version 5..12 TLV: [u32 ver] followed by [u32 id][u64 len][payload]).
+// - outIdHash: FNV64 of plugin identity chunks (0x32, 0x33, 0x34, 0x36, 0x39, 0x3A; ignores 0x37 path)
+// - outAudioHash: FNV64 of identity + audio/processing chunks (0x02, 0x1E, 0x1F, 0x20, 0x35; ignores 0x01 UI & 0x37 path)
+// - outChunk35: exact VST/CLAP state payload consumed by SaveRestoreState(stm, 2)
+static int wrapper_parse_ev213(const unsigned char *ev, size_t len,
+                               uint64_t *outIdHash, uint64_t *outAudioHash,
+                               const unsigned char **outChunk35, size_t *outChunk35Len) {
+    uint32_t ver;
+    size_t pos = 4;
+    uint64_t hid = 1469598103934665603ull, haud = 1469598103934665603ull;
+    int hasId = 0, chunks = 0;
+    if (outIdHash) *outIdHash = 0;
+    if (outAudioHash) *outAudioHash = 0;
+    if (outChunk35) *outChunk35 = NULL;
+    if (outChunk35Len) *outChunk35Len = 0;
+    if (!ev || len < 16) return 0;
+    memcpy(&ver, ev, 4);
+    if (ver < 5 || ver > 12) return 0;
+    while (pos + 12 <= len) {
+        uint32_t cid;
+        uint64_t clen;
+        memcpy(&cid, ev + pos, 4);
+        memcpy(&clen, ev + pos + 4, 8);
+        pos += 12;
+        if (clen > (uint64_t)(len - pos)) return 0;
+        const unsigned char *cp = ev + pos;
+        size_t cn = (size_t)clen;
+        chunks++;
+        if (cid == 0x32 || cid == 0x33 || cid == 0x34 || cid == 0x36 || cid == 0x39 || cid == 0x3A) {
+            hid = fnv64_update(hid, (const unsigned char *)&cid, 4);
+            hid = fnv64_update(hid, cp, cn);
+            haud = fnv64_update(haud, (const unsigned char *)&cid, 4);
+            haud = fnv64_update(haud, cp, cn);
+            hasId = 1;
+        } else if (cid == 0x35) {
+            if (outChunk35) *outChunk35 = cp;
+            if (outChunk35Len) *outChunk35Len = cn;
+            haud = fnv64_update(haud, (const unsigned char *)&cid, 4);
+            haud = fnv64_update(haud, cp, cn);
+        } else if (cid == 0x02 || cid == 0x1E || cid == 0x1F || cid == 0x20) {
+            haud = fnv64_update(haud, (const unsigned char *)&cid, 4);
+            haud = fnv64_update(haud, cp, cn);
+        }
+        // Intentionally skip 0x01 (Wrapper editor/window UI flags) and 0x37 (machine-specific DLL path)
+        pos += cn;
+    }
+    if (chunks == 0) return 0;
+    if (outIdHash) *outIdHash = hasId ? (hid ? hid : 1) : 0;
+    if (outAudioHash) *outAudioHash = haud ? haud : 1;
+    return 1;
+}
+
+typedef struct {
+    char ev201[96];
+    const unsigned char *ev213;
+    size_t ev213Len;
+} FstPlugInfo;
+
+static void decode_ev201_ascii(const unsigned char *p, size_t n, char *out, int cap) {
+    int o = 0;
+    size_t i;
+    if (!p || !n || cap < 2) { if (cap > 0) out[0] = 0; return; }
+    if (n >= 4 && (n & 1) == 0 && p[1] == 0) {
+        for (i = 0; i + 1 < n && o < cap - 1; i += 2) {
+            uint16_t ch;
+            memcpy(&ch, p + i, 2);
+            if (!ch) break;
+            if (ch >= 0x20 && ch < 0x7f) out[o++] = (char)ch;
+        }
+    } else {
+        for (i = 0; i < n && o < cap - 1; i++) {
+            if (!p[i]) break;
+            if (p[i] >= 0x20 && p[i] < 0x7f) out[o++] = (char)p[i];
+        }
+    }
+    out[o] = 0;
+}
+
+static int fst_plug_cb(void *ctx, int id, const unsigned char *p, size_t n, size_t at, size_t end) {
+    FstPlugInfo *f = (FstPlugInfo *)ctx;
+    (void)at; (void)end;
+    if (id == 201 && !f->ev201[0]) decode_ev201_ascii(p, n, f->ev201, sizeof(f->ev201));
+    else if (id == 213 && !f->ev213) { f->ev213 = p; f->ev213Len = n; }
+    return 1;
+}
+
+static int fst_extract_plugin(const unsigned char *d, size_t n, FstPlugInfo *out) {
+    memset(out, 0, sizeof(*out));
+    return flp_walk(d, n, fst_plug_cb, out);
+}
+
+typedef struct {
+    unsigned char *o;
+    size_t n, cap;
+    const unsigned char *d;
+    const unsigned char *newEv213;
+    size_t newEv213Len;
+    int replaced;
+} FstPatchCtx;
+
+static int fst_patch_put(FstPatchCtx *c, const void *p, size_t n) {
+    if (c->n + n > c->cap) {
+        size_t nc = (c->n + n) * 2 + 1024;
+        unsigned char *no = (unsigned char *)realloc(c->o, nc);
+        if (!no) return 0;
+        c->o = no; c->cap = nc;
+    }
+    memcpy(c->o + c->n, p, n);
+    c->n += n;
+    return 1;
+}
+
+static int fst_patch_cb(void *ctx, int id, const unsigned char *p, size_t n, size_t at, size_t end) {
+    FstPatchCtx *c = (FstPatchCtx *)ctx;
+    (void)p; (void)n;
+    if (id == 213 && !c->replaced) {
+        unsigned char b = 213;
+        size_t v = c->newEv213Len;
+        if (!fst_patch_put(c, &b, 1)) return 0;
+        do {
+            b = (unsigned char)(v & 0x7f);
+            v >>= 7;
+            if (v) b |= 0x80;
+            if (!fst_patch_put(c, &b, 1)) return 0;
+        } while (v);
+        if (!fst_patch_put(c, c->newEv213, c->newEv213Len)) return 0;
+        c->replaced = 1;
+        return 1;
+    }
+    return fst_patch_put(c, c->d + at, end - at);
+}
+
+// Build a valid .fst in RAM by replacing ev213 inside a cached baseline .fst (<0.2ms, zero disk I/O).
+static int fst_replace_ev213(const unsigned char *baseFst, size_t baseLen,
+                             const unsigned char *newEv213, size_t newEv213Len,
+                             unsigned char **outFst, size_t *outLen) {
+    FstPatchCtx c;
+    size_t start;
+    *outFst = NULL; *outLen = 0;
+    if (!baseFst || baseLen < 22 || memcmp(baseFst, "FLhd", 4) != 0 || !newEv213 || !newEv213Len) return 0;
+    start = 8 + (size_t)(*(const uint32_t *)(baseFst + 4)) + 8;
+    if (start > baseLen || memcmp(baseFst + start - 8, "FLdt", 4) != 0) return 0;
+    memset(&c, 0, sizeof(c));
+    c.d = baseFst;
+    c.newEv213 = newEv213;
+    c.newEv213Len = newEv213Len;
+    if (!fst_patch_put(&c, baseFst, start) || !flp_walk(baseFst, baseLen, fst_patch_cb, &c) || !c.replaced) {
+        free(c.o);
+        return 0;
+    }
+    *(uint32_t *)(c.o + start - 4) = (uint32_t)(c.n - start);
+    *outFst = c.o;
+    *outLen = c.n;
+    return 1;
+}
+
+static void unit_cache_plug_hashes_from_fst(Unit *u, const unsigned char *d, size_t n) {
+    FstPlugInfo fi;
+    if (!u || !d || !n) return;
+    if (!fst_extract_plugin(d, n, &fi) || !fi.ev213 || !fi.ev213Len) {
+        u->wrapIdHash = 0; u->plugStateHash = 0;
+        return;
+    }
+    if (_stricmp(fi.ev201, "Fruity Wrapper") == 0) {
+        uint64_t wid = 0;
+        const unsigned char *c35 = NULL;
+        size_t c35n = 0;
+        if (wrapper_parse_ev213(fi.ev213, fi.ev213Len, &wid, NULL, &c35, &c35n)) {
+            u->wrapIdHash = wid;
+            u->plugStateHash = (c35 && c35n) ? fnv64(c35, c35n) : 0;
+            return;
+        }
+    }
+    u->wrapIdHash = 0;
+    u->plugStateHash = fnv64(fi.ev213, fi.ev213Len);
+}
+
+// Hash of a saved .fst ignoring non-audio UI metadata:
+// - skips FLhd header (contains project channel count)
+// - skips ev212 (channel/plugin window position & open/close flags) and ev199 (FL version)
+// - for Fruity Wrapper ev213, skips sub-chunk 0x01 (editor UI flags) and 0x37 (machine DLL path)
+typedef struct { uint64_t h; int isWrapper; } StateHashCtx;
+static int state_hash_cb(void *ctx, int id, const unsigned char *p, size_t n, size_t at, size_t end) {
+    StateHashCtx *c = (StateHashCtx *)ctx;
+    (void)at; (void)end;
+    if (id == 212 || id == 199 || id == 145) return 1;
+    if (id == 201) {
+        char nm[64];
+        decode_ev201_ascii(p, n, nm, sizeof(nm));
+        c->isWrapper = (_stricmp(nm, "Fruity Wrapper") == 0);
+    }
+    if (id == 213 && c->isWrapper) {
+        uint64_t haud = 0;
+        if (wrapper_parse_ev213(p, n, NULL, &haud, NULL, NULL) && haud) {
+            uint32_t tag = 213;
+            c->h = fnv64_update(c->h, (const unsigned char *)&tag, 4);
+            c->h = fnv64_update(c->h, (const unsigned char *)&haud, 8);
+            return 1;
+        }
+    }
+    {
+        uint32_t tag = (uint32_t)id;
+        uint32_t ln = (uint32_t)n;
+        c->h = fnv64_update(c->h, (const unsigned char *)&tag, 4);
+        c->h = fnv64_update(c->h, (const unsigned char *)&ln, 4);
+        c->h = fnv64_update(c->h, p, n);
+    }
+    return 1;
+}
+
 static uint64_t state_hash(const unsigned char *d, size_t n) {
+    StateHashCtx c;
+    c.h = 1469598103934665603ull;
+    c.isWrapper = 0;
+    if (d && n >= 22 && memcmp(d, "FLhd", 4) == 0 && flp_walk(d, n, state_hash_cb, &c))
+        return c.h ? c.h : 1;
     if (n > 14 && memcmp(d, "FLhd", 4) == 0) return fnv64(d + 14, n - 14);
     return fnv64(d, n);
 }
 
+// Main thread: resolve which active plugin unit owns HWND h (checking TFruityPlug->EditorHandle +0x18).
+static int find_unit_by_hwnd(HWND h, int *outUnit, int *outA, int *outB) {
+    void **items = NULL;
+    int nch, nm, i, t, s;
+    if (!h || !IsWindow(h)) return 0;
+    nch = chan_list(&items);
+    for (i = 0; items && i < nch; i++) {
+        void *intf = NULL, *plug = NULL;
+        if (!g_chU[i].inst) continue;
+        if (!plug_acquire(items[i], &intf, &plug)) continue;
+        HWND ed = plug_editor_hwnd(plug);
+        plug_release(&intf);
+        if (ed) {
+            HWND par = GetParent(ed);
+            if (h == ed || IsChild(ed, h) ||
+                (par && par != g_mainForm && (h == par || IsChild(par, h)))) {
+                *outUnit = U_CH; *outA = i; *outB = 0;
+                return 1;
+            }
+        }
+    }
+    nm = mix_count();
+    for (t = 0; t < nm; t++) {
+        for (s = 0; s < MAX_FX_SLOTS; s++) {
+            void *intf = NULL, *plug = NULL;
+            if (!g_fxU[t][s].inst) continue;
+            if (!plug_acquire(fx_obj(t, s), &intf, &plug)) continue;
+            HWND ed = plug_editor_hwnd(plug);
+            plug_release(&intf);
+            if (ed) {
+                HWND par = GetParent(ed);
+                if (h == ed || IsChild(ed, h) ||
+                    (par && par != g_mainForm && (h == par || IsChild(par, h)))) {
+                    *outUnit = U_FX; *outA = t; *outB = s;
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int hwnd_is_non_plugin_fl_window(HWND h) {
+    char cls[64];
+    while (h) {
+        if (h == g_mainForm) return 1;
+        cls[0] = 0;
+        GetClassNameA(h, cls, sizeof(cls));
+        if (strcmp(cls, "TStepSeqForm") == 0 || strcmp(cls, "TFXForm") == 0 ||
+            strcmp(cls, "TBrowserForm") == 0 || strcmp(cls, "TFruityLoopsMainForm") == 0)
+            return 1;
+        if (strcmp(cls, "TPluginForm") == 0) return 0;
+        h = GetParent(h);
+    }
+    return 0;
+}
+
 static unsigned char *read_file(const char *path, size_t *n) {
     FILE *f = NULL;
+    if (n) *n = 0;
     if (fopen_s(&f, path, "rb") != 0 || !f) return NULL;
-    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-    unsigned char *buf = (unsigned char *)malloc(sz > 0 ? sz : 1);
-    *n = fread(buf, 1, sz > 0 ? sz : 0, f);
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    unsigned char *buf = (unsigned char *)malloc(sz > 0 ? (size_t)sz : 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t got = sz > 0 ? fread(buf, 1, (size_t)sz, f) : 0;
     fclose(f);
+    if (n) *n = got;
     return buf;
 }
 
@@ -1060,64 +1258,153 @@ static void send_unit(const char *kind, int unit, int a, int b, const unsigned c
 }
 
 static void do_snap(const QItem *it) {
-    Unit *u = unit_ptr(it->unit, it->a, it->b);
+    int unit = it->unit, a = it->a, b = it->b, mode = it->mode;
+    Unit *u;
     size_t n = 0;
-    if (!u) return;
-    unsigned char *d = unit_save(it->unit, it->a, it->b, &n);
+    unsigned char *d = NULL;
+    DWORD now = GetTickCount();
+
+    if (mode == SNAP_FOCUSED_FAST) {
+        HWND fh = g_lastPlugHwnd ? g_lastPlugHwnd : g_focusHwnd;
+        if (find_unit_by_hwnd(fh, &unit, &a, &b)) {
+            InterlockedExchange(&g_focusedUnit, unit);
+            InterlockedExchange(&g_focusedA, a);
+            InterlockedExchange(&g_focusedB, b);
+        } else {
+            if (fh && hwnd_is_non_plugin_fl_window(fh)) return;
+            unit = (int)g_focusedUnit; a = (int)g_focusedA; b = (int)g_focusedB;
+            if (unit != U_CH && unit != U_FX) return;
+        }
+        u = unit_ptr(unit, a, b);
+        if (!u || (unit == U_FX && !u->inst)) return;
+        if (u->lastAct || u->identAt || u->addAt || u->addPend || u->baselineAt ||
+            (u->suppressUntil && (LONG)(now - u->suppressUntil) < 0)) return;
+        mode = u->hash ? SNAP_IF_DIFF : SNAP_BASELINE;
+    } else {
+        u = unit_ptr(unit, a, b);
+        if (!u) return;
+    }
+
+    // Fast in-memory plugin state path (zero disk I/O, zero "Saving..." dialog):
+    // Used for SNAP_IF_DIFF and SNAP_BASELINE when this unit already has a live TFruityPlug.
+    if ((mode == SNAP_IF_DIFF || mode == SNAP_BASELINE) && u->inst) {
+        void *obj = unit_obj(unit, a, b);
+        void *intf = NULL, *plug = NULL;
+        if (obj && plug_acquire(obj, &intf, &plug)) {
+            char pname[64] = "";
+            unsigned char *ev213 = NULL;
+            size_t ev213Len = 0;
+            DWORD tSave0 = GetTickCount();
+            int gotName = plug_get_name(plug, pname, sizeof(pname));
+            int isWrap = gotName && (_stricmp(pname, "Fruity Wrapper") == 0);
+            int saved = plug_save_mem(plug, &ev213, &ev213Len);
+            DWORD saveEnd = GetTickCount();
+            plug_release(&intf);
+            u->lastSaveMs = saveEnd - tSave0;
+            u->lastSweepAt = saveEnd;
+            if (saved && ev213 && ev213Len) {
+                uint64_t newWrapId = 0, newStateHash = 0;
+                int parsed = 1;
+                if (isWrap) {
+                    const unsigned char *c35 = NULL;
+                    size_t c35n = 0;
+                    if (wrapper_parse_ev213(ev213, ev213Len, &newWrapId, NULL, &c35, &c35n) && c35 && c35n) {
+                        newStateHash = fnv64(c35, c35n);
+                    } else parsed = 0;
+                } else {
+                    newStateHash = fnv64(ev213, ev213Len);
+                }
+                if (parsed && newStateHash) {
+                    if (mode == SNAP_IF_DIFF && u->plugStateHash && newStateHash == u->plugStateHash &&
+                        (!isWrap || !u->wrapIdHash || newWrapId == u->wrapIdHash)) {
+                        // Nothing changed in the plugin audio state — zero disk I/O, zero network.
+                        free(ev213);
+                        return;
+                    }
+                    // Patch the cached agreed .fst in RAM instead of calling g_savePreset!
+                    unsigned char *baseFst = NULL, *patched = NULL;
+                    size_t baseLen = 0, patchedLen = 0;
+                    if (plug_agreed_copy(unit, a, b, &baseFst, &baseLen)) {
+                        if (fst_replace_ev213(baseFst, baseLen, ev213, ev213Len, &patched, &patchedLen)) {
+                            d = patched;
+                            n = patchedLen;
+                        }
+                        free(baseFst);
+                    }
+                    free(ev213);
+                } else {
+                    free(ev213);
+                }
+            } else {
+                free(ev213);
+            }
+        }
+    }
+
     if (!d) {
-        if (it->mode == SNAP_ADD && u->addPend) {
-            logmsg("PLUG chan.add save failed for ch %d; clearing addPend", it->a);
+        DWORD tSave0 = GetTickCount();
+        d = unit_save(unit, a, b, &n);
+        DWORD saveEnd = GetTickCount();
+        u->lastSaveMs = saveEnd - tSave0;
+        u->lastSweepAt = saveEnd;
+    }
+    if (!d) {
+        if (mode == SNAP_ADD && u->addPend) {
+            logmsg("PLUG chan.add save failed for ch %d; clearing addPend", a);
             u->addPend = 0;
         }
         return;
     }
     uint64_t h = state_hash(d, n);
-    DWORD now = GetTickCount();
+    now = GetTickCount();
     // Provenance: a state goes out only if the local user acted in a relevant window since
     // this unit's baseline. Clicking in the Playlist/Piano roll no longer triggers unrelated
     // VST/FX plugin reloads (which spammed popups on analyzers/LFO plugins). Native FL
     // non-plugin channels (Automation Clips, Samplers) get checked after Playlist edits.
-    int autoInPl = (it->unit == U_CH && !u->inst && g_lastPlInput && (LONG)(g_lastPlInput - u->baseAt) > 0);
+    int autoInPl = (unit == U_CH && !u->inst && g_lastPlInput && (LONG)(g_lastPlInput - u->baseAt) > 0);
     int userSince = autoInPl || (g_lastPlugInput && (LONG)(g_lastPlugInput - u->baseAt) > 0);
     int send = 0;
     char key[32];
-    switch (it->mode) {
+    switch (mode) {
     case SNAP_IF_DIFF:
         if (u->hash && h != u->hash) {
-            plug_diff_log(it->unit, it->a, it->b, d, n);
-            if (u->baselineAt) logmsg("PLUG remote change absorbed unit=%s %d/%d", it->unit == U_CH ? "ch" : "fx", it->a, it->b);
+            plug_diff_log(unit, a, b, d, n);
+            if (u->baselineAt) logmsg("PLUG remote change absorbed unit=%s %d/%d", unit == U_CH ? "ch" : "fx", a, b);
             else if (userSince) send = 1;
-            else logmsg("PLUG drift absorbed unit=%s %d/%d (no local input)", it->unit == U_CH ? "ch" : "fx", it->a, it->b);
+            else logmsg("PLUG drift absorbed unit=%s %d/%d (no local input)", unit == U_CH ? "ch" : "fx", a, b);
         }
         break;
     case SNAP_FORCE:   send = 1; break;   // identity changed: always
     case SNAP_ADD: {
         void **items; int nch = chan_list(&items), j, pend = 0, targetAt = 0;
-        if (!items || it->a < 0 || it->a >= nch) { u->addPend = 0; free(d); return; }
+        if (!items || a < 0 || a >= nch) { u->addPend = 0; free(d); return; }
         for (j = 0; j < nch; j++) {
             if (g_chU[j].addPend) pend++;
-            else if (j < it->a) targetAt++;
+            else if (j < a) targetAt++;
         }
         int peerCh = nch - pend;
         if (peerCh < 0) peerCh = 0;
         if (targetAt > peerCh) targetAt = peerCh;
         u->addPend = 0;
-        u->inst = plugin_inst(items[it->a]);
+        u->inst = plugin_inst(items[a]);
         send_unit_at("chan.add", U_CH, peerCh, 0, targetAt == peerCh ? -1 : targetAt, d, n, NULL);
+        // Ensure exact channel name (e.g. Make unique "#2") & color reach peers after chan.add.
+        enqueue_unit(T_METASNAP, M_CHAN, a, 0, 1, NULL);
         break;
     }
     default: break;
     }
     if (send) {
-        if (!plug_lock_send(it->unit, it->a, it->b, key, sizeof(key))) {
+        if (!plug_lock_send(unit, a, b, key, sizeof(key))) {
             // someone else is editing this plugin: put back the state everyone agreed on
             free(d);
-            plug_revert_state(it->unit, it->a, it->b);
+            plug_revert_state(unit, a, b);
             return;
         }
-        send_unit("plug.state", it->unit, it->a, it->b, d, n, key);
+        send_unit("plug.state", unit, a, b, d, n, key);
     }
-    plug_agreed_set(it->unit, it->a, it->b, d, n);
+    plug_agreed_set(unit, a, b, d, n);
+    unit_cache_plug_hashes_from_fst(u, d, n);
     u->hash = h;
     u->baseAt = now;
     free(d);
@@ -1131,21 +1418,120 @@ static void do_load(const QItem *it) {
     unsigned char *in = read_file(it->path, &n);
     uint64_t hin = in ? state_hash(in, n) : 0;
     if (in) plug_agreed_set(it->unit, it->a, it->b, in, n);   // what a plugin-lock revert restores
-    free(in);
     if (it->mode == 1) {                         // join: skip units that are already identical
         size_t m = 0;
         unsigned char *own = unit_save(it->unit, it->a, it->b, &m);
         uint64_t hown = own ? state_hash(own, m) : 0;
         free(own);
-        if (hown && hown == hin) { u->hash = hown; u->suppressUntil = GetTickCount(); return; }
+        if (hown && hown == hin) {
+            u->hash = hown;
+            unit_cache_plug_hashes_from_fst(u, in, n);
+            u->suppressUntil = GetTickCount();
+            free(in);
+            return;
+        }
     }
     u->identAt = 0; u->lastAct = 0; u->burst = 0;
-    wchar_t *w = dstr_new(it->path);
+
+    // Fast-Path In-Place preset load (live updates only, same plugin already open):
+    // - Fruity Wrapper (VST2/VST3/CLAP): SaveRestoreState(stm(chunk35), Save=2) -> zero teardown/reopen!
+    // - Native FL plugins (FLEX, Sakura, Sytrus, ...): SaveRestoreState(stm(ev213), Save=0) in RAM!
+    int fastLoaded = 0;
     int r = -1;
-    __try { r = g_loadPreset(w, unit_mask(it->unit), obj, 0); }
-    __except (EXCEPTION_EXECUTE_HANDLER) { logmsg("LOAD faulted unit=%d %d/%d", it->unit, it->a, it->b); }
-    dstr_free(w);
+    const char *fastSkip = NULL;
+    if (it->mode == 0 && in && n >= 22) {
+        FstPlugInfo fi;
+        void *intf = NULL, *plug = NULL;
+        if (!fst_extract_plugin(in, n, &fi) || !fi.ev213 || fi.ev213Len == 0) {
+            fastSkip = "no_fst_plug";
+        } else if (!plug_acquire(obj, &intf, &plug)) {
+            fastSkip = "no_plug_intf";
+        } else {
+            char curName[64] = "";
+            int gotName = plug_get_name(plug, curName, sizeof(curName));
+            uint64_t inWrapId = 0;
+            const unsigned char *c35 = NULL;
+            size_t c35n = 0;
+            int isWrap = (_stricmp(fi.ev201, "Fruity Wrapper") == 0) ||
+                         (!fi.ev201[0] && wrapper_parse_ev213(fi.ev213, fi.ev213Len, &inWrapId, NULL, &c35, &c35n) && inWrapId && c35 && c35n > 0);
+            if (isWrap) {
+                if (!inWrapId && (!wrapper_parse_ev213(fi.ev213, fi.ev213Len, &inWrapId, NULL, &c35, &c35n) || !inWrapId || !c35 || c35n == 0)) {
+                    fastSkip = "bad_in_wrapper_tlv";
+                } else {
+                    uint64_t curWrapId = (u->inst == intf) ? u->wrapIdHash : 0;
+                    uint64_t curStateHash = (u->inst == intf) ? u->plugStateHash : 0;
+                    if (!curWrapId) {
+                        unsigned char *curEv = NULL;
+                        size_t curEvLen = 0;
+                        if (plug_save_mem(plug, &curEv, &curEvLen)) {
+                            const unsigned char *curC35 = NULL;
+                            size_t curC35n = 0;
+                            wrapper_parse_ev213(curEv, curEvLen, &curWrapId, NULL, &curC35, &curC35n);
+                            if (curC35 && curC35n) curStateHash = fnv64(curC35, curC35n);
+                            free(curEv);
+                        }
+                    }
+                    if (!curWrapId || curWrapId != inWrapId) {
+                        fastSkip = "wrapper_id_diff";
+                    } else {
+                        uint64_t inC35Hash = fnv64(c35, c35n);
+                        DWORD t0 = GetTickCount();
+                        if (plug_load_mem(plug, c35, c35n, 2)) {
+                            DWORD dt = GetTickCount() - t0;
+                            fastLoaded = 1; r = 0;
+                            u->wrapIdHash = inWrapId;
+                            u->plugStateHash = inC35Hash;
+                            u->hash = hin;
+                            logmsg("PLUG fast-load (Wrapper Save=2) unit=%s %d/%d [%s] (%zu bytes, %lu ms)",
+                                   it->unit == U_CH ? "ch" : "fx", it->a, it->b, curName[0] ? curName : "VST", c35n, dt);
+                        } else {
+                            fastSkip = "mem_load_failed";
+                        }
+                    }
+                }
+            } else if (fi.ev201[0] && gotName && _stricmp(fi.ev201, curName) == 0) {
+                uint64_t inStateHash = fnv64(fi.ev213, fi.ev213Len);
+                DWORD t0 = GetTickCount();
+                if (plug_load_mem(plug, fi.ev213, fi.ev213Len, 0)) {
+                    DWORD dt = GetTickCount() - t0;
+                    fastLoaded = 1; r = 0;
+                    u->wrapIdHash = 0;
+                    u->plugStateHash = inStateHash;
+                    u->hash = hin;
+                    logmsg("PLUG fast-load (Native Save=0) unit=%s %d/%d [%s] (%zu bytes, %lu ms)",
+                           it->unit == U_CH ? "ch" : "fx", it->a, it->b, curName, fi.ev213Len, dt);
+                } else {
+                    fastSkip = "native_load_failed";
+                }
+            } else {
+                fastSkip = gotName ? "native_name_diff" : "no_cur_name";
+            }
+            if (!fastLoaded && fastSkip) {
+                logmsg("PLUG fast-load skip unit=%s %d/%d reason=%s (ev201=%s cur=%s)",
+                       it->unit == U_CH ? "ch" : "fx", it->a, it->b, fastSkip, fi.ev201, curName);
+                fastSkip = NULL;
+            }
+            plug_release(&intf);
+        }
+        if (!fastLoaded && fastSkip) {
+            logmsg("PLUG fast-load skip unit=%s %d/%d reason=%s",
+                   it->unit == U_CH ? "ch" : "fx", it->a, it->b, fastSkip);
+        }
+    }
+
+    if (!fastLoaded) {
+        wchar_t *w = dstr_new(it->path);
+        __try { r = g_loadPreset(w, unit_mask(it->unit), obj, 0); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { logmsg("LOAD faulted unit=%d %d/%d", it->unit, it->a, it->b); }
+        dstr_free(w);
+        if (in && n) unit_cache_plug_hashes_from_fst(u, in, n);
+        else { u->wrapIdHash = 0; u->plugStateHash = 0; }
+    }
+    free(in);
+
     u->inst = plugin_inst(obj);                 // ours: the structure scan must not report it back
+    unit_reset_volatile_params(it->unit, it->a, it->b);
+    drop_queued_unit_params(it->unit, it->a, it->b);
     // The load moved this unit's params; take them as the new truth right away
     // (instead of ignoring local edits for seconds), plus a short window for
     // plugins that update params asynchronously after a state load.
@@ -1163,11 +1549,13 @@ static void do_load(const QItem *it) {
         DWORD now = GetTickCount();
         u->suppressUntil = now + SUPPRESS_MS;
         u->absorbUntil = now + ABSORB_MS;
-        u->baseAt = now;
+        u->baseAt = now + REBASE_MS;
         u->baselineAt = now + REBASE_MS;
+        u->lastSweepAt = now + 1200;
         (void)k;
     }
-    logmsg("PLUG applied unit=%s %d/%d ret=%d", it->unit == U_CH ? "ch" : "fx", it->a, it->b, r);
+    if (!fastLoaded)
+        logmsg("PLUG applied unit=%s %d/%d ret=%d", it->unit == U_CH ? "ch" : "fx", it->a, it->b, r);
 }
 
 static void units_shift_after_delete(int idx, int n) {
@@ -1190,13 +1578,41 @@ static void known_from_list(void) {
 
 static int index_of(void **list, int n, void *o);
 
+static volatile DWORD g_lastStructOpAt = 0;
+
+static int struct_sync_busy(DWORD now) {
+    int i;
+    if (g_lastStructOpAt && now - g_lastStructOpAt < 5000) return 1;
+    for (i = 0; i < MAX_CH; i++) {
+        if (g_chU[i].addPend) return 1;
+    }
+    EnterCriticalSection(&g_qLock);
+    for (i = g_qh; i != g_qt; i = (i + 1) % QCAP) {
+        if (g_q[i].type == T_ADDCH || g_q[i].type == T_DELCH || g_q[i].type == T_LOAD) {
+            LeaveCriticalSection(&g_qLock);
+            return 1;
+        }
+    }
+    LeaveCriticalSection(&g_qLock);
+    return 0;
+}
+
 static void do_addch(const QItem *it) {
+    g_lastStructOpAt = GetTickCount();
     void **items; int n = chan_list(&items), i;
     int target = it->b;   // -1 or >= n = append at end; 0..n-1 = insert at position (Make unique / Clone / Insert)
-    if (n != it->a) { logmsg("chan.add: expected index %d but have %d channels; skipped", it->a, n); return; }
+    if (n != it->a || n >= MAX_CH) {
+        logmsg("chan.add: expected index %d but have %d channels (max %d); skipped", it->a, n, MAX_CH);
+        if (it->path) { DeleteFileA(it->path); free(it->path); }
+        return;
+    }
     void *obj = NULL;
     __try { obj = g_addChannel(-1, 0, 1); } __except (EXCEPTION_EXECUTE_HANDLER) { obj = NULL; }
-    if (!obj) { logmsg("chan.add: AddChannel failed"); return; }
+    if (!obj) {
+        logmsg("chan.add: AddChannel failed");
+        if (it->path) { DeleteFileA(it->path); free(it->path); }
+        return;
+    }
     if (target >= 0 && target < n) {
         void **filt = NULL;
         int nf = 0, j, moved = 0, nm;
@@ -1245,17 +1661,28 @@ static void do_addch(const QItem *it) {
         notes_rebaseline();
         InterlockedIncrement(&g_structGen);
         logmsg("CHAN inserted index %d (remote, requested %d, moved %d)", actual, target, moved);
-        enqueue_unit(T_LOAD, U_CH, actual, 0, 0, it->path);
+        {
+            QItem lq; memset(&lq, 0, sizeof(lq));
+            unit_load_pending(U_CH, actual, 0);
+            lq.type = T_LOAD; lq.unit = U_CH; lq.a = actual; lq.b = 0; lq.mode = 0; lq.path = it->path;
+            enqueue_front(&lq);
+        }
         return;
     }
     known_from_list();
     memset(&g_chU[it->a], 0, sizeof(Unit));
     g_chU[it->a].absorbUntil = GetTickCount() + SUPPRESS_MS + SETTLE_IDENT_MS;
     logmsg("CHAN added index %d (remote)", it->a);
-    enqueue_unit(T_LOAD, U_CH, it->a, 0, 0, it->path);    // load its plugin on a later tick
+    {
+        QItem lq; memset(&lq, 0, sizeof(lq));
+        unit_load_pending(U_CH, it->a, 0);
+        lq.type = T_LOAD; lq.unit = U_CH; lq.a = it->a; lq.b = 0; lq.mode = 0; lq.path = it->path;
+        enqueue_front(&lq);    // run before any subsequent queued clip/order/meta op
+    }
 }
 
 static void do_delch(const QItem *it) {
+    g_lastStructOpAt = GetTickCount();
     void **items; int n = chan_list(&items);
     if (it->a < 0 || it->a >= n) { logmsg("chan.del: index %d out of range (%d)", it->a, n); return; }
     __try { g_delChannel((unsigned)it->a, 0, DELCHAN_FLAGS); } __except (EXCEPTION_EXECUTE_HANDLER) { logmsg("chan.del faulted"); }
@@ -1508,7 +1935,8 @@ static void do_struct(void) {
             plug_agreed_reset(1, 0);
         }
         known_from_list();
-        notes_rebaseline();          // the peer replays the same structural change
+        // Do NOT wipe clips baseline on chan.del/insert (preserves Ctrl+Z after Make unique restoring clips to original channel!)
+        if (nAdded == 0) notes_only_rebaseline();
         InterlockedIncrement(&g_structGen);
     }
     // plugin identity (add/replace) per channel and mixer slot, with anti-cascade guard
@@ -1524,8 +1952,10 @@ static void do_struct(void) {
             for (i = 0; i < n; i++) {
                 Unit *u = &g_chU[i];
                 u->inst = plugin_inst(items[i]);
-                u->hash = 0; u->identAt = 0; u->lastAct = 0; u->burst = 0;
+                u->hash = 0; u->wrapIdHash = 0; u->plugStateHash = 0; u->identAt = 0; u->lastAct = 0; u->burst = 0;
                 g_chanPlugN[i] = 0;
+                unit_reset_volatile_params(U_CH, i, 0);
+                drop_queued_unit_params(U_CH, i, 0);
             }
             plug_agreed_reset(1, 0);
         } else {
@@ -1534,17 +1964,23 @@ static void do_struct(void) {
                 Unit *u = &g_chU[i];
                 if (inst != u->inst) {
                     u->inst = inst;
+                    u->wrapIdHash = 0; u->plugStateHash = 0;
+                    unit_reset_volatile_params(U_CH, i, 0);
+                    drop_queued_unit_params(U_CH, i, 0);
                     if (now < u->absorbUntil || u->addAt || u->addPend) continue;
-                    if (inst) { u->identAt = now; logmsg("PLUG identity changed: ch %d", i); }
+                    if (inst) { u->identAt = now; u->dropRemoteUntil = now + 3000; logmsg("PLUG identity changed: ch %d", i); }
                 }
             }
         }
     }
-    int nm = mix_count(), gone = 0;
-    for (t = 0; t < nm; t++)
+    int nm = mix_count(), gone = 0, goneTracks = 0;
+    for (t = 0; t < nm; t++) {
+        int trkGone = 0;
         for (s = 0; s < MAX_FX_SLOTS; s++)
-            if (g_fxU[t][s].inst && !plugin_inst(fx_obj(t, s)) && now >= g_fxU[t][s].absorbUntil) gone++;
-    if (gone >= PROJ_FX_MASS) { proj_begin("many effects removed at once"); return; }
+            if (g_fxU[t][s].inst && !plugin_inst(fx_obj(t, s)) && now >= g_fxU[t][s].absorbUntil) { gone++; trkGone++; }
+        if (trkGone) goneTracks++;
+    }
+    if (gone >= PROJ_FX_MASS && (fl_loading() || goneTracks >= 2)) { proj_begin("many effects removed at once"); return; }
     for (t = 0; t < nm; t++)
         for (s = 0; s < MAX_FX_SLOTS; s++) {
             Unit *u = &g_fxU[t][s];
@@ -1552,13 +1988,16 @@ static void do_struct(void) {
             if (inst == u->inst) continue;
             void *was = u->inst;
             u->inst = inst;
+            u->wrapIdHash = 0; u->plugStateHash = 0;
+            unit_reset_volatile_params(U_FX, t, s);
+            drop_queued_unit_params(U_FX, t, s);
             if (now < u->absorbUntil) continue;
-            if (inst) { u->identAt = now; logmsg("PLUG identity changed: fx %d/%d", t, s); }
+            if (inst) { u->identAt = now; u->dropRemoteUntil = now + 3000; logmsg("PLUG identity changed: fx %d/%d", t, s); }
             else if (was) {
                 char m[112];
                 sprintf_s(m, sizeof(m), "{\"t\":\"op\",\"op\":{\"kind\":\"fx.clear\",\"trk\":%d,\"slot\":%d}}", t, s);
                 ws_send(m);
-                u->identAt = 0; u->lastAct = 0; u->hash = 0;
+                u->identAt = 0; u->lastAct = 0; u->hash = 0; u->wrapIdHash = 0; u->plugStateHash = 0;
                 plug_agreed_set(U_FX, t, s, NULL, 0);
                 logmsg("PLUG removed from fx %d/%d (sent fx.clear)", t, s);
             }
@@ -1578,7 +2017,11 @@ static void do_full(void) {
         unsigned char *d = unit_save(unit, a, b, &dn);
         if (!d) continue;
         Unit *u = unit_ptr(unit, a, b);
-        if (u) u->hash = state_hash(d, dn);
+        if (u) {
+            u->hash = state_hash(d, dn);
+            unit_cache_plug_hashes_from_fst(u, d, dn);
+            plug_agreed_set(unit, a, b, d, dn);
+        }
         char *f = unit_json_fields(unit, a, b, d, dn);
         free(d);
         size_t fl = strlen(f);
@@ -1608,8 +2051,8 @@ static DWORD    g_patChangedAt[MAX_PAT];  // when g_patSeen last moved (0 = sett
 static volatile DWORD g_patSuppress[MAX_PAT];
 static volatile LONG g_notesReady = 0;    // baseline taken
 
-#define NOTES_SCAN_MS   32
-#define NOTES_SETTLE_MS 100     // a drag rewrites notes every frame: send once it stops
+#define NOTES_SCAN_MS   20
+#define NOTES_SETTLE_MS 65      // a drag rewrites notes every frame: send once it stops
 #define NOTES_BULK      8       // this many patterns changing at once = project load, not an edit
 
 // Hash of note records with the selection bit masked out: selecting is not an edit.
@@ -1666,6 +2109,11 @@ static unsigned char *notes_copy(int p, unsigned *n) {
 }
 
 // Take the current note state of every pattern as already known (no sends).
+static void notes_only_rebaseline(void) {
+    int p;
+    for (p = 1; p < MAX_PAT; p++) { g_patSeen[p] = g_patHash[p] = notes_hash(p); g_patChangedAt[p] = 0; }
+}
+
 static void notes_rebaseline(void) {
     notes_merge_reseed_all();
     int p;
@@ -1887,7 +2335,7 @@ static int      g_clipArr = -1;                  // arrangement the baseline bel
 // edit made in that moment still goes out (grp_local_change, fixup = 1).
 // Local clip edits settle longer than notes so that fixup travels with the edit (one send, not two).
 #define CLIP_REBASE_MS  1200
-#define CLIPS_SETTLE_MS 550
+#define CLIPS_SETTLE_MS 75
 static volatile DWORD g_clipRebaseUntil = 0;
 
 static int clip_cmp(const void *a, const void *b) { return memcmp(a, b, CLIP_SIZE); }
@@ -2063,9 +2511,24 @@ static void do_clips(const QItem *it) {
 
 static int chan_list_changed(void);
 
+static volatile LONG g_outChanAddPend = 0;
+static volatile LONG g_inChanAddPend = 0;
+static volatile DWORD g_metaSuppressUntil = 0;
+
+static int queue_has_meta(void) {
+    int i;
+    EnterCriticalSection(&g_qLock);
+    for (i = g_qh; i != g_qt; i = (i + 1) % QCAP) {
+        if (g_q[i].type == T_META) { LeaveCriticalSection(&g_qLock); return 1; }
+    }
+    LeaveCriticalSection(&g_qLock);
+    return 0;
+}
+
 // A locally added channel whose chan.add has not been sent yet (poll or main thread).
 static int chan_add_pending(void) {
     int i;
+    if (g_outChanAddPend > 0) return 1;
     if (chan_list_changed()) return 1;
     for (i = 0; i < g_nChKnown && i < MAX_CH; i++)
         if (g_chU[i].addAt || g_chU[i].addPend) return 1;
@@ -2177,6 +2640,9 @@ static void on_clips_set(const char *m) {
 #define PL_TRK_ICON   0x30         // int32 track header icon index (0 = none, 0x5d = lock)
 #define PL_TRK_LOCKCONT 0x3d       // uint8 Lock to content (0/1); NOTE: +0x3c is track mute/solo LED, intentionally NOT synced
 #define PL_TRK_GROUPED 0x3e        // uint8 Group with above track (0/1)
+#define PL_TRK_MODE   0xd8         // int32 track mode (0 = normal, 1 = Audio track, 3 = Instrument track)
+#define PL_TRK_MIX    0xdc         // int32 linked mixer track (-1 = none)
+#define PL_TRK_CHAN   0xe0         // int32 linked channel (-1 = none)
 #define PL_TRK_MAX    500
 #define PLTRACK_VA (g_fl.PLTRACK)    // SetPlaylistTrack(arrangement, track, name, color)
 // playlist markers (per arrangement) and the project time signature
@@ -2203,8 +2669,8 @@ static void on_clips_set(const char *m) {
 #define TSCTLS_VA (g_fl.TSCTLS)    // TimeSigToControls(main form): controls from the two globals
 #define META_ARR_MAX  8
 #define META_MAX      (META_ARR_MAX * 512)
-#define META_SCAN_MS  60
-#define META_SETTLE_MS 140         // some dialogs rename per keystroke: send once it stops
+#define META_SCAN_MS  40
+#define META_SETTLE_MS 90          // some dialogs rename per keystroke: send once it stops
 #define META_BULK     24           // this many entities changing at once = project load / pattern insert
 #define META_CONFLICT_MS 1500      // leader: a remote change this soon after our own send of the same thing loses
 
@@ -2224,7 +2690,7 @@ typedef void (*dynsetlen_t)(void *arr, void *typeinfo, int64_t dims, int64_t len
 typedef void (*setmod_t)(int on);
 typedef void (*patlenupd_t)(int pat, int flag);
 
-enum { M_MIX, M_ROUTE, M_CHAN, M_PAT, M_PLT, M_MARK, M_TSIG, M_PMARK, M_NTYPES };
+// M_MIX..M_NTYPES enum declared near top of file
 static const char *const M_TAG[M_NTYPES] = { "mx", "rt", "ch", "pt", "pl", "mk", "ts", "pm" };
 static uint64_t g_mHash[M_NTYPES][META_MAX];   // last state sent or applied
 static uint64_t g_mSeen[M_NTYPES][META_MAX];   // last state the scanner saw
@@ -2360,6 +2826,9 @@ static uint64_t meta_hash(int type, int i) {
             h = fnv_add(h, r + PL_TRK_ICON, 4);
             h = fnv_add(h, r + PL_TRK_LOCKCONT, 1);
             h = fnv_add(h, r + PL_TRK_GROUPED, 1);
+            h = fnv_add(h, r + PL_TRK_MODE, 4);
+            h = fnv_add(h, r + PL_TRK_MIX, 4);
+            h = fnv_add(h, r + PL_TRK_CHAN, 4);
             h = fnv_ustr(h, *(wchar_t **)(r + PL_TRK_NAME));
             break; }
         }
@@ -2374,15 +2843,18 @@ static void meta_rebaseline(void) {
 }
 
 // After applying a remote change: FL's setters touch other entities too (a mixer rename
-// renames its linked playlist tracks). Take those as known, except where a local edit is pending.
-static void meta_absorb(void) {
+// renames its linked playlist tracks, and inserting a playlist track shifts linked mx/ch).
+// When force is set (remote meta.set), absorb all changed hashes to prevent echo ping-pong.
+static void meta_absorb_ex(int force) {
     int t, i;
     for (t = 0; t < M_NTYPES; t++)
         for (i = 0; i < meta_cap(t); i++) {
-            if (g_mAt[t][i] || g_mSeen[t][i] != g_mHash[t][i]) continue;
+            if (!force && (g_mAt[t][i] || g_mSeen[t][i] != g_mHash[t][i])) continue;
             g_mSeen[t][i] = g_mHash[t][i] = meta_hash(t, i);
+            if (force) g_mAt[t][i] = 0;
         }
 }
+static void meta_absorb_ex(int skipRec);
 
 // {"t":"op","op":{"kind":"meta.set","e":"<tag>","i":N, ...fields}}; name = base64 UTF-16LE.
 // Main thread. NULL if the entity is gone.
@@ -2415,10 +2887,13 @@ static char *meta_json(int t, int i) {
             r = pl_track(i);
             if (!r) { free(m); return NULL; }
             color = *(uint32_t *)(r + PL_TRK_COLOR); name = *(wchar_t **)(r + PL_TRK_NAME);
-            o += sprintf_s(m + o, cap - o, ",\"ic\":%d,\"lk\":%d,\"gr\":%d",
+            o += sprintf_s(m + o, cap - o, ",\"ic\":%d,\"lk\":%d,\"gr\":%d,\"md\":%d,\"lm\":%d,\"lc\":%d",
                 *(int32_t *)(r + PL_TRK_ICON),
                 (int)*(uint8_t *)(r + PL_TRK_LOCKCONT),
-                (int)*(uint8_t *)(r + PL_TRK_GROUPED));
+                (int)*(uint8_t *)(r + PL_TRK_GROUPED),
+                *(int32_t *)(r + PL_TRK_MODE),
+                *(int32_t *)(r + PL_TRK_MIX),
+                *(int32_t *)(r + PL_TRK_CHAN));
             break;
         case M_ROUTE: {
             int d, k = 0, nm = mix_count();
@@ -2468,14 +2943,37 @@ static char *meta_json(int t, int i) {
 static void do_metasnap(const QItem *it) {
     int t = it->unit, i = it->a;
     uint64_t h = meta_hash(t, i);
-    if (!h || h == g_mHash[t][i]) return;
+    if (!h || (it->mode == 0 && h == g_mHash[t][i])) return;
     char *m = meta_json(t, i);
     if (!m) return;
     ws_send(m);
     free(m);
     g_mHash[t][i] = h;
     g_mSentAt[t][i] = GetTickCount();
-    logmsg("META sent %s %d", M_TAG[t], i);
+    if (t == M_PLT) {
+        char nb[96] = "";
+        uint32_t c = 0;
+        int ic = 0, lk = 0, gr = 0, md = 0, lm = -1, lc = -1;
+        __try {
+            char *r = pl_track(i);
+            if (r) {
+                const wchar_t *nm = *(wchar_t **)(r + PL_TRK_NAME);
+                int nl = ustr_len(nm);
+                if (nl > 0) WideCharToMultiByte(CP_UTF8, 0, nm, nl, nb, sizeof(nb) - 1, NULL, NULL);
+                c = *(uint32_t *)(r + PL_TRK_COLOR);
+                ic = *(int32_t *)(r + PL_TRK_ICON);
+                lk = (int)*(uint8_t *)(r + PL_TRK_LOCKCONT);
+                gr = (int)*(uint8_t *)(r + PL_TRK_GROUPED);
+                md = *(int32_t *)(r + PL_TRK_MODE);
+                lm = *(int32_t *)(r + PL_TRK_MIX);
+                lc = *(int32_t *)(r + PL_TRK_CHAN);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        logmsg("META sent pl %d (n=\"%s\" c=%06x ic=%d lk=%d gr=%d md=%d lm=%d lc=%d)",
+            i, nb, c & 0xffffffu, ic, lk, gr, md, lm, lc);
+    } else {
+        logmsg("META sent %s %d", M_TAG[t], i);
+    }
 }
 
 // Poll thread: find entities that changed locally and settled.
@@ -2486,18 +2984,22 @@ static void scan_meta(DWORD now) {
     if (now - last < META_SCAN_MS || g_patDepth) return;
     last = now;
     if (!g_metaReady) { meta_rebaseline(); g_metaReady = 1; return; }
+    if ((g_metaSuppressUntil && (LONG)(now - g_metaSuppressUntil) < 0) || queue_has_meta()) return;
     for (t = 0; t < M_NTYPES; t++)
         for (i = 0; i < meta_cap(t); i++) {
             uint64_t h = meta_hash(t, i);
             if (h != g_mSeen[t][i]) { g_mSeen[t][i] = h; g_mAt[t][i] = now; }
             if (!g_mAt[t][i] || now - g_mAt[t][i] < META_SETTLE_MS) continue;
-            g_mAt[t][i] = 0;
-            if (g_mSeen[t][i] == g_mHash[t][i]) continue;
-            if (!g_mSeen[t][i] || !g_mHash[t][i] ||   // gone / just appeared: structural sync handles it
-                (t == M_CHAN && (g_chU[i].addAt || (LONG)(now - g_chU[i].absorbUntil) < 0))) {
-                g_mHash[t][i] = g_mSeen[t][i];        // new / remotely loaded channel: its name came with its state
+            if (g_mSeen[t][i] == g_mHash[t][i]) { g_mAt[t][i] = 0; continue; }
+            if (!g_mSeen[t][i] || !g_mHash[t][i]) { // gone / just appeared: structural sync handles it
+                g_mAt[t][i] = 0;
+                g_mHash[t][i] = g_mSeen[t][i];
                 continue;
             }
+            if (t == M_CHAN && (g_chU[i].addAt || (LONG)(now - g_chU[i].absorbUntil) < 0)) {
+                continue; // keep g_mAt & old hash until absorbUntil expires so Make unique "#2" renames still send
+            }
+            g_mAt[t][i] = 0;
             pend[np++] = t * META_MAX + i;
         }
     if (np >= META_BULK && fl_loading()) {
@@ -2596,7 +3098,70 @@ static void do_meta(const QItem *it) {
     DWORD now = GetTickCount();
     if (!e) return;
     for (t = 0; t < M_NTYPES && strncmp(e + 5, M_TAG[t], 2) != 0; t++) {}
-    if (t == M_NTYPES || !int_after(m, NULL, "\"i\":", &i) || !meta_valid(t, i)) { logmsg("META %.2s %d: no such target here", e + 5, i); return; }
+    if (t == M_NTYPES || !int_after(m, NULL, "\"i\":", &i)) { logmsg("META %.2s %d: no such target here", e + 5, i); return; }
+    if (g_bridgeOnlyMode) {
+        if (!flim_midi_bridge_is_ready()) return;
+        if ((q = strstr(m, "\"n\":\"")) != NULL) {
+            const char *qe = strchr(q + 5, '"');
+            if (qe) {
+                size_t bn;
+                unsigned char *b = b64dec(q + 5, (size_t)(qe - q - 5), &bn);
+                if (b) {
+                    name = (wchar_t *)calloc(bn / 2 + 1, 2);
+                    if (name) memcpy(name, b, bn / 2 * 2);
+                    free(b);
+                }
+            }
+        }
+        if ((q = strstr(m, "\"c\":")) != NULL) { color = (uint32_t)strtoul(q + 4, NULL, 10); hasC = 1; }
+        if (t == M_MIX || t == M_CHAN || t == M_PAT) {
+            char kind = (t == M_MIX) ? 'm' : (t == M_CHAN) ? 'c' : 'p';
+            if ((t == M_PAT && i >= 1 && i < MAX_PAT) || (t != M_PAT && i >= 0 && i < 512)) {
+                if (name) {
+                    char utf8[192] = "";
+                    WideCharToMultiByte(CP_UTF8, 0, name, -1, utf8, sizeof(utf8), NULL, NULL);
+                    flim_midi_bridge_apply_meta_name(kind, i, utf8);
+                }
+                if (hasC) flim_midi_bridge_apply_meta_color(kind, i, color);
+            }
+        } else if (t == M_PLT && (i % 512) >= 1 && (i % 512) <= PL_TRK_MAX) {
+            int trk = i % 512;
+            if (name) {
+                char utf8[192] = "";
+                WideCharToMultiByte(CP_UTF8, 0, name, -1, utf8, sizeof(utf8), NULL, NULL);
+                flim_midi_bridge_apply_pl_track('n', trk, utf8);
+            }
+            if (hasC) {
+                char hx[16];
+                sprintf_s(hx, sizeof(hx), "%06x", color & 0xFFFFFFu);
+                flim_midi_bridge_apply_pl_track('c', trk, hx);
+            }
+        } else if (t == M_ROUTE && i >= 0 && i < MIX_ROUTE_MAX) {
+            q = strstr(m, "\"r\":[");
+            if (q) {
+                char *end;
+                q += 5;
+                while (*q == '[') {
+                    int d = (int)strtol(q + 1, &end, 10);
+                    if (*end != ',') break;
+                    int l = (int)strtol(end + 1, &end, 10);
+                    if (*end != ']') break;
+                    if (d >= 0 && d < MIX_ROUTE_MAX) {
+                        int lvlMilli = (int)(((long long)l * 1000 + 8000) / 16000);
+                        if (lvlMilli < 0) lvlMilli = 0;
+                        if (lvlMilli > 1000) lvlMilli = 1000;
+                        flim_midi_bridge_apply_mixer_route(i, d, 1, lvlMilli);
+                    }
+                    q = end + 1;
+                    if (*q == ',') q++;
+                }
+            }
+        }
+        free(name);
+        return;
+    }
+    if (!meta_valid(t, i)) { logmsg("META %.2s %d: no such target here", e + 5, i); return; }
+    g_metaSuppressUntil = GetTickCount() + 700;
     if (g_isLeader && g_mSentAt[t][i] && now - g_mSentAt[t][i] < META_CONFLICT_MS) {
         // both changed it at once: the leader's value wins; send ours again so the peer converges
         g_mHash[t][i] = 0;
@@ -2682,11 +3247,21 @@ static void do_meta(const QItem *it) {
         case M_PLT: {
             char *r = pl_track(i);
             int icon = 0, lockCont = 0, grouped = 0, trk = i % 512, changed = 0;
+            int mode = 0, lmix = -1, lchan = -1, hasMd, hasLm, hasLc, origMode;
             if (!r) break;
-            if ((name && !ustr_eq(*(wchar_t **)(r + PL_TRK_NAME), name)) || (hasC && *(uint32_t *)(r + PL_TRK_COLOR) != color))
-                ((pltrack_t)(g_flBase + (PLTRACK_VA - IMG_BASE)))(arr_obj(i / 512), trk,
-                    name ? meta_name_arg(name) : *(wchar_t **)(r + PL_TRK_NAME),
-                    hasC ? color : *(uint32_t *)(r + PL_TRK_COLOR));
+            origMode = *(int32_t *)(r + PL_TRK_MODE);
+            if ((name && !ustr_eq(*(wchar_t **)(r + PL_TRK_NAME), name)) || (hasC && *(uint32_t *)(r + PL_TRK_COLOR) != color)) {
+                // Temporarily clear track mode so SetPlaylistTrack (0x11dec90) does not rename/recolor
+                // an unrelated linked channel (mode=3) or mixer track (mode=1) when tracks shift.
+                *(int32_t *)(r + PL_TRK_MODE) = 0;
+                __try {
+                    ((pltrack_t)(g_flBase + (PLTRACK_VA - IMG_BASE)))(arr_obj(i / 512), trk,
+                        name ? meta_name_arg(name) : *(wchar_t **)(r + PL_TRK_NAME),
+                        hasC ? color : *(uint32_t *)(r + PL_TRK_COLOR));
+                } __finally {
+                    *(int32_t *)(r + PL_TRK_MODE) = origMode;
+                }
+            }
             if (int_after(m, NULL, "\"ic\":", &icon) && *(int32_t *)(r + PL_TRK_ICON) != icon) {
                 *(int32_t *)(r + PL_TRK_ICON) = icon; changed = 1;
             }
@@ -2698,9 +3273,31 @@ static void do_meta(const QItem *it) {
                 uint8_t gv = (grouped && trk > 1) ? 1 : 0;   // Track 1 can never be grouped above
                 if (*(uint8_t *)(r + PL_TRK_GROUPED) != gv) { *(uint8_t *)(r + PL_TRK_GROUPED) = gv; changed = 1; }
             }
+            hasMd = int_after(m, NULL, "\"md\":", &mode);
+            if (hasMd && origMode != mode) {
+                *(int32_t *)(r + PL_TRK_MODE) = mode; changed = 1;
+            }
+            hasLm = int_after(m, NULL, "\"lm\":", &lmix);
+            if (hasLm && *(int32_t *)(r + PL_TRK_MIX) != lmix) {
+                *(int32_t *)(r + PL_TRK_MIX) = lmix; changed = 1;
+            }
+            hasLc = int_after(m, NULL, "\"lc\":", &lchan);
+            if (hasLc && *(int32_t *)(r + PL_TRK_CHAN) != lchan) {
+                *(int32_t *)(r + PL_TRK_CHAN) = lchan; changed = 1;
+            }
             if (changed) {
                 playlist_refresh();
                 ((setmod_t)(g_flBase + (MODIFIED_VA - IMG_BASE)))(1);
+            }
+            {
+                char nb[96] = "";
+                if (name && name[0]) WideCharToMultiByte(CP_UTF8, 0, name, -1, nb, sizeof(nb) - 1, NULL, NULL);
+                logmsg("META pl %d apply (in n=\"%s\" c=%06x hasC=%d ic=%d lk=%d gr=%d md=%d lm=%d lc=%d; prevMd=%d)",
+                    i, nb, color & 0xffffffu, hasC, icon, lockCont, grouped,
+                    hasMd ? mode : origMode,
+                    hasLm ? lmix : *(int32_t *)(r + PL_TRK_MIX),
+                    hasLc ? lchan : *(int32_t *)(r + PL_TRK_CHAN),
+                    origMode);
             }
             break; }
         case M_MARK: case M_PMARK:
@@ -2715,7 +3312,8 @@ static void do_meta(const QItem *it) {
     free(name);
     g_mSeen[t][i] = g_mHash[t][i] = meta_hash(t, i);
     g_mAt[t][i] = 0;
-    meta_absorb();
+    g_metaSuppressUntil = GetTickCount() + 700;
+    meta_absorb_ex(1);
     logmsg("META applied %s %d", M_TAG[t], i);
 }
 
@@ -2769,6 +3367,7 @@ static void redraw_editors(void) {
 }
 
 static void wguard_begin(void) {
+    if (g_followPeerId[0]) return;            // Follow Mode manages plugin/window layout itself
     DWORD now = GetTickCount();
     if (now < g_wguardUntil) { g_wguardUntil = now + WG_GUARD_MS; return; }   // extend, keep first snapshot
     HwndList L; int i;
@@ -2792,6 +3391,7 @@ static int snap_index(HWND h) {
 }
 
 static void wguard_pass(void) {
+    if (g_followPeerId[0]) { g_wguardUntil = 0; return; }
     DWORD now = GetTickCount();
     HwndList L; int i, j, changedOrder = 0;
     if (!g_wguardUntil || now >= g_wguardUntil) { g_wguardUntil = 0; return; }
@@ -2811,8 +3411,14 @@ static void wguard_pass(void) {
             g_wsnap.w[heir].h = h;            // it now stands in for the old one
             logmsg("WINDOW kept replaced plugin editor in place");
         } else {
-            SendMessageW(h, WM_CLOSE, 0, 0);  // same as the user closing it
-            logmsg("WINDOW closed editor opened by a remote op");
+            if (g_followPeerId[0]) {
+                SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                g_wsnap.w[g_wsnap.n < WG_MAX ? g_wsnap.n++ : WG_MAX - 1].h = h;
+                logmsg("WINDOW kept plugin editor open in Follow Mode");
+            } else {
+                SendMessageW(h, WM_CLOSE, 0, 0);  // same as the user closing it
+                logmsg("WINDOW closed editor opened by a remote op");
+            }
         }
     }
     // positions
@@ -2858,12 +3464,10 @@ enum { NET_OFF, NET_CONNECTING, NET_ON, NET_ERR };
 #define BAR_H_REF       26         // bar height at FL's 41 px toolbar row; sizes below scale with it
 #define BTN_W_REF       88
 #define HOST_W_REF      60
-#define ROOMS_W_REF     66
-static HWND     g_netBar = NULL, g_netRow = NULL;
+static HWND     g_netBar = NULL;
 static int      g_btnHover = 0, g_btnDown = 0, g_btnW = BTN_W_REF;   // 1 Connect/Exit, 2 Host, 4 Collapse/Expand
 static int      g_btnX = 0;
 static int      g_hostX = 0, g_hostW = HOST_W_REF;
-static int      g_colX = 0, g_colW = 22;
 static int      g_hudOffX = -1, g_hudOffY = -1; // offset from g_mainForm top-left (-1 = default bottom-right)
 static int      g_hudDragging = 0;
 static POINT    g_hudDragStart;
@@ -2871,23 +3475,8 @@ static int      g_hudDragOrigX = 0, g_hudDragOrigY = 0;
 static HDC      g_barMemDC = NULL;
 static HBITMAP  g_barMemBmp = NULL;
 static int      g_barMemW = 0, g_barMemH = 0;
-static HWND     g_tip = NULL;      // tooltip over the timer
-static RECT     g_timerRc;         // where the timer was drawn (empty = none)
-
-// Public sessions end after 15 minutes (server); whoever was in one then waits 5 minutes before
-// hosting / joining another public one. Both counted down at the right end of the bar.
-#define LIMIT_TEXT  "To avoid hogging, sessions are limited to 15 minutes for testing. " \
-                    "You will keep all progress on your client when time runs out."
-#define LIMIT_TEXTW L"To avoid hogging, sessions are limited to 15 minutes for testing. " \
-                    L"You will keep all progress on your client when time runs out."
-static volatile ULONGLONG g_endsAt = 0;      // GetTickCount64 when our session ends (0 = no limit)
-static volatile ULONGLONG g_coolUntil = 0;   // GetTickCount64 when our cooldown ends
 static HFONT    g_verFont = NULL;
 static int      g_verFontH = 0;
-static HICON    g_bean = NULL;
-#define BEAN_SZ(h) ((h) * 4 / 3)
-static int      g_beanSz = 0;
-static COLORREF g_toolbarBg = RGB(0x4b, 0x55, 0x5c);
 static HFONT    g_barFont = NULL;
 static int      g_barFontH = 0;
 static volatile LONG g_uiWanted = 0;
@@ -2910,10 +3499,11 @@ static void cursor_update(void);
 
 // Any thread: set the status text (UTF-8) and repaint the bar.
 static void net_status(int state, const char *fmt, ...) {
-    char a[256];
-    va_list ap; va_start(ap, fmt); vsprintf_s(a, sizeof(a), fmt, ap); va_end(ap);
+    char a[512];
+    va_list ap; va_start(ap, fmt); _vsnprintf_s(a, sizeof(a), _TRUNCATE, fmt, ap); va_end(ap);
     EnterCriticalSection(&g_netTextLock);
     MultiByteToWideChar(CP_UTF8, 0, a, -1, g_netText, 256);
+    g_netText[255] = 0;
     LeaveCriticalSection(&g_netTextLock);
     InterlockedExchange(&g_netState, state);
     logmsg("NET %s", a);
@@ -2997,31 +3587,13 @@ static int bar_btns_end(void) { return bar_host_shown() ? g_hostX + g_hostW : g_
 // Any thread: a message box on FL's main thread.
 static void net_alert_v(int info, const char *fmt, va_list ap) {
     EnterCriticalSection(&g_netTextLock);
-    vsprintf_s(g_alert, sizeof(g_alert), fmt, ap);
+    _vsnprintf_s(g_alert, sizeof(g_alert), _TRUNCATE, fmt, ap);
     g_alertInfo = info;
     LeaveCriticalSection(&g_netTextLock);
     if (g_netBar) PostMessageW(g_netBar, WM_FLIM_ALERT, 0, 0);
 }
 static void net_alert(const char *fmt, ...) { va_list ap; va_start(ap, fmt); net_alert_v(0, fmt, ap); va_end(ap); }
 static void net_info(const char *fmt, ...) { va_list ap; va_start(ap, fmt); net_alert_v(1, fmt, ap); va_end(ap); }
-
-// The bar's timer: time left in a timed session, else a running cooldown. 0 = nothing to show.
-static int bar_timer_text(wchar_t *out, int cap, int *cool, int *last) {
-    ULONGLONG now = GetTickCount64(), end = g_endsAt, cu = g_coolUntil, left;
-    unsigned s;
-    *cool = *last = 0;
-    if (g_netState == NET_ON && end) left = end > now ? end - now : 0;
-    else if (cu > now) { left = cu - now; *cool = 1; }
-    else { out[0] = 0; return 0; }
-    s = (unsigned)((left + 999) / 1000);
-    *last = s <= 60;
-    swprintf_s(out, cap, L"%s %02u:%02u", *cool ? L"COOLDOWN:" : L"TIME LEFT:", s / 60, s % 60);
-    return 1;
-}
-static unsigned cooldown_secs(void) {
-    ULONGLONG now = GetTickCount64(), cu = g_coolUntil;
-    return cu > now ? (unsigned)((cu - now + 999) / 1000) : 0;
-}
 
 // welcome / presence: "Connected to <server> · leader · 3 people"
 static void net_show_connected(const char *m) {
@@ -3045,12 +3617,15 @@ static void bar_show_menu(HWND h);
 static int  cur_pat(void);
 static void fx_update(void);
 static void fx_reset(void);
+static void fx_hide_all_windows(void);
+static volatile LONG g_fxHidePending = 0;
 static void fx_cleanup_windows(void);
 static void fx_trigger_ping(void);
 static void fx_poll_ctrl_alt_mouse(int dPing, int prevPing);
 static void fx_zone_jump(int scope, int arr, int pat, int barStart, int trackStart);
 static void fx_jump_to(int pl, int ctx, int tick, int track);
 static int  fx_get_peer_loc(const char *peerId, char *outBuf, int cap);
+static int  fx_get_peer_activity(const char *peerId, char *outAct, int cap);
 static void fx_jump_peer(const char *peerId);
 static void fx_toggle_follow_peer(const char *peerId);
 static void follow_update(void);
@@ -3119,6 +3694,17 @@ static int cb_imgui_get_peer_loc(const char *peerId, char *outBuf, int cap) {
     return fx_get_peer_loc(peerId, outBuf, cap);
 }
 
+static int cb_imgui_get_peer_activity(const char *peerId, char *outAct, int cap) {
+    return fx_get_peer_activity(peerId, outAct, cap);
+}
+
+static void cb_imgui_toggle_live_jam(int enabled) {
+    g_liveJamEnabled = enabled ? 1 : 0;
+    hk_save_prefs();
+    if (!g_liveJamEnabled) flim_midi_bridge_jam_note(-1, -1, 0);
+    fl_hint(g_liveJamEnabled ? "Live Jam ligado (ouvindo teclado dos colegas)" : "Live Jam silenciado");
+}
+
 static void cb_imgui_jump_peer(const char *peerId) {
     fx_jump_peer(peerId);
 }
@@ -3152,8 +3738,8 @@ static void cb_imgui_export_zip(void) {
 }
 
 static void cb_imgui_clean_cache(int olderThanDays) {
-    (void)olderThanDays;
-    if (g_netBar) PostMessageW(g_netBar, WM_FLIM_UI_ACTION, (WPARAM)FLIM_ACT_CLEAN_CACHE, 0);
+    int days = olderThanDays > 0 ? olderThanDays : 30;
+    if (g_netBar) PostMessageW(g_netBar, WM_FLIM_UI_ACTION, (WPARAM)FLIM_ACT_CLEAN_CACHE, (LPARAM)days);
 }
 
 static void cb_imgui_toggle_sync_play(int enabled) {
@@ -3218,13 +3804,18 @@ static void flcoop_save_recent(const char *url, const char *label) {
     flimcfg_set(L"recent_sessions", w);
 }
 
+static void apply_sanitized_name(const char *nameUtf8) {
+    if (!nameUtf8 || !nameUtf8[0]) return;
+    wchar_t rawW[128], cleanW[64];
+    rawW[0] = 0; cleanW[0] = 0;
+    MultiByteToWideChar(CP_UTF8, 0, nameUtf8, -1, rawW, 128);
+    if (!flim_sanitize_name(rawW, cleanW, 64)) return;
+    WideCharToMultiByte(CP_UTF8, 0, cleanW, -1, g_myName, sizeof(g_myName), NULL, NULL);
+    flimcfg_set(L"name", cleanW);
+}
+
 static void cb_imgui_do_connect(const char *urlOrInvite, const char *password, const char *name) {
-    if (name && name[0]) {
-        wchar_t wn[64];
-        strncpy_s(g_myName, sizeof(g_myName), name, _TRUNCATE);
-        MultiByteToWideChar(CP_UTF8, 0, g_myName, -1, wn, 64);
-        flimcfg_set(L"name", wn);
-    }
+    apply_sanitized_name(name);
     if (!urlOrInvite || !urlOrInvite[0]) return;
     flcoop_save_recent(urlOrInvite, urlOrInvite);
     net_connect(urlOrInvite, password ? password : "", 0, NULL);
@@ -3232,12 +3823,7 @@ static void cb_imgui_do_connect(const char *urlOrInvite, const char *password, c
 
 static DWORD WINAPI lhost_boot_thread(LPVOID p);
 static void cb_imgui_do_host(int localHost, const char *url, const char *password, const char *ownerKey, const char *name) {
-    if (name && name[0]) {
-        wchar_t wn[64];
-        strncpy_s(g_myName, sizeof(g_myName), name, _TRUNCATE);
-        MultiByteToWideChar(CP_UTF8, 0, g_myName, -1, wn, 64);
-        flimcfg_set(L"name", wn);
-    }
+    apply_sanitized_name(name);
     if (localHost) {
         char *pwCopy = (char *)malloc(256);
         if (pwCopy) {
@@ -3314,6 +3900,7 @@ static void bar_render_imgui(HWND h) {
     ctx.followPeerId = g_followPeerId;
     ctx.autosaveMin = &g_autosaveMin;
     ctx.syncPlayEnabled = &g_syncPlayEnabled;
+    ctx.liveJamEnabled = &g_liveJamEnabled;
     {
         uint64_t cb = 0; int cf = 0;
         flcoop_cache_stats_cached(&cb, &cf);
@@ -3329,12 +3916,21 @@ static void bar_render_imgui(HWND h) {
     ctx.lhostActive = lhostActive;
     ctx.lhostSrvAlive = lhostSrvAlive;
     ctx.lhostTunnelAlive = lhostTunAlive;
+    char mbDiag[192] = "";
+    flim_midi_bridge_get_diag(mbDiag, sizeof(mbDiag), (int)g_flMajorVer);
+    ctx.bridgeReady = flim_midi_bridge_is_ready();
+    ctx.bridgeOnlyMode = (int)g_bridgeOnlyMode;
+    ctx.bridgeScriptStale = flim_midi_bridge_script_stale();
+    ctx.bridgeRttMs = flim_midi_bridge_last_rtt_ms();
+    ctx.bridgeTxDropped = flim_midi_bridge_tx_dropped();
+    ctx.bridgeDiagUtf8 = mbDiag;
     ctx.on_ws_send = cb_imgui_ws_send;
     ctx.on_apply_profile = cb_imgui_apply_profile;
     ctx.on_save_hotkeys = cb_imgui_save_hotkeys;
     ctx.on_toggle_grid_notes = cb_imgui_toggle_grid_notes;
     ctx.on_jump_zone = cb_imgui_jump_zone;
     ctx.get_peer_loc = cb_imgui_get_peer_loc;
+    ctx.get_peer_activity = cb_imgui_get_peer_activity;
     ctx.on_set_visual_mode = cb_imgui_set_visual_mode;
     ctx.on_jump_peer = cb_imgui_jump_peer;
     ctx.on_toggle_follow_peer = cb_imgui_toggle_follow_peer;
@@ -3344,6 +3940,7 @@ static void bar_render_imgui(HWND h) {
     ctx.on_export_zip = cb_imgui_export_zip;
     ctx.on_clean_cache = cb_imgui_clean_cache;
     ctx.on_toggle_sync_play = cb_imgui_toggle_sync_play;
+    ctx.on_toggle_live_jam = cb_imgui_toggle_live_jam;
     ctx.on_do_connect = cb_imgui_do_connect;
     ctx.on_do_host = cb_imgui_do_host;
     ctx.on_do_disconnect = cb_imgui_do_disconnect;
@@ -3428,32 +4025,10 @@ static void bar_paint(HWND h) {
             DrawTextW(mem, b == 2 ? L"HOST" : (on ? L"SAIR" : L"CONECTAR"), -1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
 
-        // ASCII status + optional countdown timer
+        // Status line
         int x = bar_btns_end() + 8;
         RECT tr;
-        {
-            wchar_t tt[48];
-            int cool, last;
-            RECT rr = { 0, 0, 0, 0 };
-            if (bar_timer_text(tt, 48, &cool, &last)) {
-                SIZE sz;
-                SelectObject(mem, g_verFont);
-                GetTextExtentPoint32W(mem, tt, (int)wcslen(tt), &sz);
-                SetRect(&rr, g_expX - sz.cx - 8, 0, g_expX - 6, hdrH);
-                SetTextColor(mem, (cool || last) ? FLIM_CLR_FG : FLIM_CLR_MUTED);
-                DrawTextW(mem, tt, -1, &rr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-                SelectObject(mem, g_barFont);
-            }
-            if (!EqualRect(&rr, &g_timerRc)) {
-                g_timerRc = rr;
-                if (g_tip) {
-                    TOOLINFOW ti; memset(&ti, 0, sizeof(ti));
-                    ti.cbSize = TTTOOLINFOW_V2_SIZE; ti.hwnd = h; ti.uId = 1; ti.rect = rr;
-                    SendMessageW(g_tip, TTM_NEWTOOLRECTW, 0, (LPARAM)&ti);
-                }
-            }
-        }
-        int rightLim = g_timerRc.right ? g_timerRc.left - 6 : g_expX - 6;
+        int rightLim = g_expX - 6;
         if (rightLim > x + 16) {
             const wchar_t *sym = st == NET_ON ? (g_lagNudgeActive ? L"\x25B2 " : L"\x25CF ") : st == NET_CONNECTING ? L"\x25CB " : st == NET_ERR ? L"\x25B2 " : L"\x25CB ";
             wchar_t line[320];
@@ -3522,10 +4097,17 @@ static void bar_layout(void) {
     if (w < 260) w = 260;
 
     // Allow keyboard focus when expanded or showing a unified Option 1 popup without stealing focus when compact.
+    int styleChanged = 0;
     {
         LONG_PTR ex = GetWindowLongPtrW(g_netBar, GWL_EXSTYLE);
         LONG_PTR want = needLarge ? (ex & ~WS_EX_NOACTIVATE) : (ex | WS_EX_NOACTIVATE);
-        if (want != ex) SetWindowLongPtrW(g_netBar, GWL_EXSTYLE, want);
+        if (want != ex) {
+            SetWindowLongPtrW(g_netBar, GWL_EXSTYLE, want);
+            styleChanged = 1;
+            if (!needLarge && GetFocus() == g_netBar && g_mainForm && IsWindow(g_mainForm)) {
+                SetFocus(g_mainForm);
+            }
+        }
     }
 
     g_expW = 24;
@@ -3535,289 +4117,41 @@ static void bar_layout(void) {
     g_hostX = g_btnX + g_btnW + 4;
     g_hostW = 48;
 
-    // Default position: bottom-right inside FL Studio (far from top toolbar).
-    if (g_hudOffX < 0 || g_hudOffY < 0) {
-        g_hudOffX = flW - w - 18;
-        g_hudOffY = flH - h - 26;
-    }
-    // Clamp inside FL Studio bounds so it never gets lost on resize.
-    if (g_hudOffX > flW - w - 8) g_hudOffX = flW - w - 8;
-    if (g_hudOffY > flH - h - 8) g_hudOffY = flH - h - 8;
-    if (g_hudOffX < 8) g_hudOffX = 8;
-    if (g_hudOffY < 8) g_hudOffY = 8;
+    // Default compact position: bottom-right inside FL Studio (far from top toolbar).
+    // g_hudOffX / g_hudOffY ALWAYS store the compact bar's position so expanding/popups never clobber it.
+    {
+        int cw = 440, ch = 38;
+        if (cw > flW - 32) cw = flW - 32;
+        if (cw < 260) cw = 260;
+        if (g_hudOffX < 0 || g_hudOffY < 0) {
+            g_hudOffX = flW - cw - 18;
+            g_hudOffY = flH - ch - 26;
+        }
+        if (g_hudOffX > flW - cw - 8) g_hudOffX = flW - cw - 8;
+        if (g_hudOffY > flH - ch - 8) g_hudOffY = flH - ch - 8;
+        if (g_hudOffX < 8) g_hudOffX = 8;
+        if (g_hudOffY < 8) g_hudOffY = 8;
 
-    x = flRc.left + g_hudOffX;
-    y = flRc.top + g_hudOffY;
+        int drawX = g_hudOffX;
+        int drawY = g_hudOffY;
+        if (needLarge) {
+            // Grow upward/leftward when anchored near the bottom/right so the panel stays on-screen.
+            if (drawY + h > flH - 8) drawY = g_hudOffY + ch - h;
+            if (drawX + w > flW - 8) drawX = g_hudOffX + cw - w;
+            if (drawX > flW - w - 8) drawX = flW - w - 8;
+            if (drawY > flH - h - 8) drawY = flH - h - 8;
+            if (drawX < 8) drawX = 8;
+            if (drawY < 8) drawY = 8;
+        }
+        x = flRc.left + drawX;
+        y = flRc.top + drawY;
+    }
     GetWindowRect(g_netBar, &cur);
-    if (cur.left != x || cur.top != y || cur.right - cur.left != w || cur.bottom - cur.top != h) {
-        SetWindowPos(g_netBar, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    if (styleChanged || cur.left != x || cur.top != y || cur.right - cur.left != w || cur.bottom - cur.top != h) {
+        SetWindowPos(g_netBar, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | (styleChanged ? SWP_FRAMECHANGED : 0));
         if (g_imguiReady) flim_imgui_resize(w, h);
         InvalidateRect(g_netBar, NULL, FALSE);
     }
-}
-
-// ---- connect / host dialogs ----
-static char g_dlgUrl[512], g_dlgPw[256], g_dlgOwner[256];
-static int  g_dlgOwnerMode, g_dlgLocalHost;
-
-static void dlg_init_name(HWND dlg) {
-    wchar_t v[512];
-    MultiByteToWideChar(CP_UTF8, 0, g_myName, -1, v, 512);
-    SetDlgItemTextW(dlg, IDC_CNAME, v);
-    SendDlgItemMessageW(dlg, IDC_CNAME, EM_LIMITTEXT, 64, 0);
-}
-
-// The name from IDC_CNAME: 0 = not usable (the user was told).
-static int dlg_take_name(HWND dlg) {
-    wchar_t w[512], name[FLIM_NAME_MAX + 1];
-    char n8[sizeof(g_myName)];
-    GetDlgItemTextW(dlg, IDC_CNAME, w, 512);
-    if (!flim_sanitize_name(w, name, FLIM_NAME_MAX + 1)) {
-        MessageBoxW(dlg, L"Enter a name with at least one letter or digit.", L"flcoop", MB_OK | MB_ICONWARNING);
-        SetFocus(GetDlgItem(dlg, IDC_CNAME));
-        return 0;
-    }
-    // save the name only when it was edited here (FLIM_NAME dev overrides stay out of flim.ini)
-    WideCharToMultiByte(CP_UTF8, 0, name, -1, n8, sizeof(n8), NULL, NULL);
-    if (strcmp(n8, g_myName) != 0) { strcpy_s(g_myName, sizeof(g_myName), n8); flimcfg_set(L"name", name); }
-    return 1;
-}
-
-// Text of a dialog control as UTF-8.
-static void dlg_text8(HWND dlg, int id, char *out, int cap) {
-    wchar_t w[512];
-    GetDlgItemTextW(dlg, id, w, 512);
-    WideCharToMultiByte(CP_UTF8, 0, w, -1, out, cap, NULL, NULL);
-    SecureZeroMemory(w, sizeof(w));
-}
-
-static INT_PTR CALLBACK connect_proc(HWND dlg, UINT m, WPARAM wp, LPARAM lp) {
-    (void)lp;
-    if (m == WM_CTLCOLORDLG || m == WM_CTLCOLORSTATIC || m == WM_CTLCOLOREDIT || m == WM_CTLCOLORBTN)
-        return flim_dark_ctlcolor(m, wp);
-    if (m == WM_INITDIALOG) {
-        wchar_t v[512], rem[8];
-        flim_dark_init(dlg);
-        flimcfg_get(L"join_link", v, 512);
-        SetDlgItemTextW(dlg, IDC_URL, v);
-        flimcfg_get_secret(L"join_pw", g_dlgPw, sizeof(g_dlgPw));
-        MultiByteToWideChar(CP_UTF8, 0, g_dlgPw, -1, v, 512);
-        SetDlgItemTextW(dlg, IDC_PASSWORD, v);
-        SecureZeroMemory(g_dlgPw, sizeof(g_dlgPw)); SecureZeroMemory(v, sizeof(v));
-        flimcfg_get(L"remember_pw", rem, 8);
-        CheckDlgButton(dlg, IDC_REMEMBER, rem[0] == L'0' ? BST_UNCHECKED : BST_CHECKED);
-        dlg_init_name(dlg);
-        SetFocus(GetDlgItem(dlg, GetWindowTextLengthW(GetDlgItem(dlg, IDC_URL)) ? IDOK : IDC_URL));
-        return FALSE;
-    }
-    if (m == WM_COMMAND && LOWORD(wp) == IDOK) {
-        wchar_t w[512];
-        NetUrl u;
-        char sess[4], invite[16];
-        int remember = IsDlgButtonChecked(dlg, IDC_REMEMBER) == BST_CHECKED;
-        dlg_text8(dlg, IDC_URL, g_dlgUrl, sizeof(g_dlgUrl));
-        if (!parse_link(g_dlgUrl, &u, sess, invite)) {
-            MessageBoxW(dlg, L"That doesn't look like a session link or short invite.\n\n"
-                        L"Use the session link (e.g. https://seu-servidor/03), an invite link (/i/ABC123), or a 6-char invite code (ABC-123).",
-                        L"flcoop", MB_OK | MB_ICONWARNING);
-            SetFocus(GetDlgItem(dlg, IDC_URL));
-            return TRUE;
-        }
-        if (!invite[0] && !GetWindowTextLengthW(GetDlgItem(dlg, IDC_PASSWORD))) {
-            MessageBoxW(dlg, L"Enter the session password (or use a one-time invite link/code).", L"flcoop", MB_OK | MB_ICONWARNING);
-            SetFocus(GetDlgItem(dlg, IDC_PASSWORD));
-            return TRUE;
-        }
-        if (!dlg_take_name(dlg)) return TRUE;
-        dlg_text8(dlg, IDC_PASSWORD, g_dlgPw, sizeof(g_dlgPw));
-        GetDlgItemTextW(dlg, IDC_URL, w, 512);
-        if (!invite[0]) {
-            flimcfg_set(L"join_link", w);
-            flimcfg_set(L"remember_pw", remember ? L"1" : L"0");
-            flimcfg_set_secret(L"join_pw", remember ? g_dlgPw : NULL);
-        }
-        EndDialog(dlg, IDOK);
-        return TRUE;
-    }
-    if (m == WM_COMMAND && LOWORD(wp) == IDCANCEL) { EndDialog(dlg, IDCANCEL); return TRUE; }
-    return FALSE;
-}
-
-// A password suggestion for the host (they can type their own).
-static void random_pw(wchar_t *out, int n) {
-    static const char a[] = "abcdefghjkmnpqrstuvwxyz23456789";
-    unsigned char r[16];
-    int i;
-    BCryptGenRandom(NULL, r, sizeof(r), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-    for (i = 0; i < n && i < (int)sizeof(r); i++) out[i] = (wchar_t)a[r[i] % (sizeof(a) - 1)];
-    out[i] = 0;
-}
-
-// lp = 1: owner mode (Ctrl+click), also asks for the owner key = session 00.
-// The host dialog's (i) next to the note mode.
-static const wchar_t NOTE_MODE_HELP[] =
-    L"How notes combine when two people edit the same instrument in the same pattern at the same moment.\n\n"
-    L"Lock (default): whoever starts first edits it; the other person's change there is undone and FL's hint bar "
-    L"says who is editing. Predictable, and nothing builds up over a long session.\n\n"
-    L"Merge: both people's notes are kept. If you both drag the same note at the same moment, you can end up with "
-    L"two notes. Everyone needs a flim that can merge (older ones can't join).\n\n"
-    L"Different instruments never get in each other's way in either mode. Playlist clips always lock per track.";
-
-static INT_PTR CALLBACK host_proc(HWND dlg, UINT m, WPARAM wp, LPARAM lp) {
-    if (m == WM_CTLCOLORDLG || m == WM_CTLCOLORSTATIC || m == WM_CTLCOLOREDIT || m == WM_CTLCOLORLISTBOX || m == WM_CTLCOLORBTN)
-        return flim_dark_ctlcolor(m, wp);
-    if (m == WM_INITDIALOG) {
-        wchar_t v[512];
-        flim_dark_init(dlg);
-        g_dlgOwnerMode = (int)lp;
-        {   // note mode: Lock / Merge, remembered; (i) explains on hover and on click
-            HWND cb = GetDlgItem(dlg, IDC_HNOTEMODE), tip;
-            TOOLINFOW ti;
-            SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)L"Lock (one person at a time)");
-            SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)L"Merge (keep both people's notes)");
-            flimcfg_get(L"notes_mode", v, 512);
-            SendMessageW(cb, CB_SETCURSEL, wcscmp(v, L"lock") == 0 ? 0 : 1, 0);
-            tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
-                                  CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, dlg, NULL, g_hinst, NULL);
-            if (tip) {
-                memset(&ti, 0, sizeof(ti));
-                ti.cbSize = sizeof(ti); ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS; ti.hwnd = dlg;
-                ti.uId = (UINT_PTR)GetDlgItem(dlg, IDC_HNOTEINFO); ti.lpszText = (LPWSTR)NOTE_MODE_HELP;
-                SendMessageW(tip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
-                SendMessageW(tip, TTM_SETMAXTIPWIDTH, 0, 360);
-                SendMessageW(tip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 30000);
-            }
-        }
-        flimcfg_get(L"host_server", v, 512);
-        SetDlgItemTextW(dlg, IDC_HSERVER, v[0] ? v : L"");
-        {
-            wchar_t loc[8];
-            flimcfg_get(L"host_local", loc, 8);
-            int isLocal = !g_dlgOwnerMode && (loc[0] != L'0');
-            CheckDlgButton(dlg, IDC_HLOCAL, isLocal ? BST_CHECKED : BST_UNCHECKED);
-            EnableWindow(GetDlgItem(dlg, IDC_HSERVER), !isLocal);
-        }
-        random_pw(v, 8);
-        SetDlgItemTextW(dlg, IDC_HPASSWORD, v);
-        SendDlgItemMessageW(dlg, IDC_HPASSWORD, EM_LIMITTEXT, 128, 0);
-        dlg_init_name(dlg);
-        if (g_dlgOwnerMode) {
-            ShowWindow(GetDlgItem(dlg, IDC_HOWNERLBL), SW_SHOW);
-            ShowWindow(GetDlgItem(dlg, IDC_HOWNER), SW_SHOW);
-            flimcfg_get_secret(L"owner_key", g_dlgOwner, sizeof(g_dlgOwner));
-            if (!g_dlgOwner[0]) flimcfg_get_secret(L"server_pw", g_dlgOwner, sizeof(g_dlgOwner));  // the old server password
-            MultiByteToWideChar(CP_UTF8, 0, g_dlgOwner, -1, v, 512);
-            SetDlgItemTextW(dlg, IDC_HOWNER, v);
-            SecureZeroMemory(g_dlgOwner, sizeof(g_dlgOwner)); SecureZeroMemory(v, sizeof(v));
-            SetWindowTextW(dlg, L"flcoop - host with the owner key");
-        } else {   // no owner row: move the buttons up into its place
-            RECT lbl, btn, wr;
-            int i, dy;
-            GetWindowRect(GetDlgItem(dlg, IDC_HOWNERLBL), &lbl);
-            GetWindowRect(GetDlgItem(dlg, IDOK), &btn);
-            dy = btn.top - lbl.top;
-            for (i = 0; i < 2; i++) {
-                HWND b = GetDlgItem(dlg, i ? IDCANCEL : IDOK);
-                RECT r; GetWindowRect(b, &r);
-                MapWindowPoints(NULL, dlg, (POINT *)&r, 2);
-                SetWindowPos(b, NULL, r.left, r.top - dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
-            }
-            GetWindowRect(dlg, &wr);
-            SetWindowPos(dlg, NULL, 0, 0, wr.right - wr.left, wr.bottom - wr.top - dy, SWP_NOMOVE | SWP_NOZORDER);
-        }
-        SetFocus(GetDlgItem(dlg, IDC_HPASSWORD));
-        SendDlgItemMessageW(dlg, IDC_HPASSWORD, EM_SETSEL, 0, -1);
-        return FALSE;
-    }
-    if (m == WM_COMMAND && LOWORD(wp) == IDC_HLOCAL) {
-        int isLocal = IsDlgButtonChecked(dlg, IDC_HLOCAL) == BST_CHECKED;
-        EnableWindow(GetDlgItem(dlg, IDC_HSERVER), !isLocal);
-        return TRUE;
-    }
-    if (m == WM_COMMAND && LOWORD(wp) == IDOK) {
-        wchar_t w[512];
-        NetUrl u;
-        g_dlgLocalHost = (IsDlgButtonChecked(dlg, IDC_HLOCAL) == BST_CHECKED);
-        flimcfg_set(L"host_local", g_dlgLocalHost ? L"1" : L"0");
-        if (g_dlgLocalHost) {
-            strcpy_s(g_dlgUrl, sizeof(g_dlgUrl), "ws://127.0.0.1:8080");
-        } else {
-            dlg_text8(dlg, IDC_HSERVER, g_dlgUrl, sizeof(g_dlgUrl));
-            if (!parse_url(g_dlgUrl, &u)) {
-                MessageBoxW(dlg, L"Endere\x00E7o de servidor inv\x00E1lido.\n\nExemplos:\n  https://seu-tunnel.trycloudflare.com\n  100.64.0.1:8080",
-                            L"flcoop", MB_OK | MB_ICONWARNING);
-                SetFocus(GetDlgItem(dlg, IDC_HSERVER));
-                return TRUE;
-            }
-        }
-        if (!GetWindowTextLengthW(GetDlgItem(dlg, IDC_HPASSWORD))) {
-            MessageBoxW(dlg, L"Pick a session password.", L"flcoop", MB_OK | MB_ICONWARNING);
-            SetFocus(GetDlgItem(dlg, IDC_HPASSWORD));
-            return TRUE;
-        }
-        if (g_dlgOwnerMode && !GetWindowTextLengthW(GetDlgItem(dlg, IDC_HOWNER))) {
-            MessageBoxW(dlg, L"Enter the owner key.", L"flcoop", MB_OK | MB_ICONWARNING);
-            SetFocus(GetDlgItem(dlg, IDC_HOWNER));
-            return TRUE;
-        }
-        if (!dlg_take_name(dlg)) return TRUE;
-        dlg_text8(dlg, IDC_HPASSWORD, g_dlgPw, sizeof(g_dlgPw));
-        g_dlgOwner[0] = 0;
-        if (g_dlgOwnerMode) {
-            dlg_text8(dlg, IDC_HOWNER, g_dlgOwner, sizeof(g_dlgOwner));
-            flimcfg_set_secret(L"owner_key", g_dlgOwner);
-        }
-        GetDlgItemTextW(dlg, IDC_HSERVER, w, 512);
-        flimcfg_set(L"host_server", w);
-        InterlockedExchange(&g_hostMerge, SendDlgItemMessageW(dlg, IDC_HNOTEMODE, CB_GETCURSEL, 0, 0) == 1);
-        flimcfg_set(L"notes_mode", g_hostMerge ? L"merge" : L"lock");
-        EndDialog(dlg, IDOK);
-        return TRUE;
-    }
-    if (m == WM_COMMAND && LOWORD(wp) == IDC_HNOTEINFO && HIWORD(wp) == STN_CLICKED) {
-        MessageBoxW(dlg, NOTE_MODE_HELP, L"flim - note editing", MB_OK | MB_ICONINFORMATION);
-        return TRUE;
-    }
-    if (m == WM_COMMAND && LOWORD(wp) == IDCANCEL) { EndDialog(dlg, IDCANCEL); return TRUE; }
-    return FALSE;
-}
-
-// "You're hosting": session, link and password, with a Copy button.
-static INT_PTR CALLBACK hosted_proc(HWND dlg, UINT m, WPARAM wp, LPARAM lp) {
-    (void)lp;
-    if (m == WM_CTLCOLORDLG || m == WM_CTLCOLORSTATIC || m == WM_CTLCOLOREDIT || m == WM_CTLCOLORBTN)
-        return flim_dark_ctlcolor(m, wp);
-    if (m == WM_INITDIALOG) {
-        wchar_t w[700];
-        flim_dark_init(dlg);
-        EnterCriticalSection(&g_netTextLock);
-        MultiByteToWideChar(CP_UTF8, 0, g_hostedText, -1, w, 700);
-        LeaveCriticalSection(&g_netTextLock);
-        SetDlgItemTextW(dlg, IDC_HINFO, w);
-        SecureZeroMemory(w, sizeof(w));
-        SetDlgItemTextW(dlg, IDC_HNOTE, g_endsAt ? LIMIT_TEXTW : L"");
-        SetFocus(GetDlgItem(dlg, IDOK));
-        return FALSE;
-    }
-    if (m == WM_COMMAND && LOWORD(wp) == IDC_HCOPY) {
-        wchar_t w[700];
-        int n = GetDlgItemTextW(dlg, IDC_HINFO, w, 700);
-        if (OpenClipboard(dlg)) {
-            HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (n + 1) * sizeof(wchar_t));
-            EmptyClipboard();
-            if (g) {
-                memcpy(GlobalLock(g), w, (n + 1) * sizeof(wchar_t));
-                GlobalUnlock(g);
-                if (!SetClipboardData(CF_UNICODETEXT, g)) GlobalFree(g);
-            }
-            CloseClipboard();
-            SetDlgItemTextW(dlg, IDC_HCOPY, L"Copied");
-        }
-        SecureZeroMemory(w, sizeof(w));
-        return TRUE;
-    }
-    if (m == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) { EndDialog(dlg, IDOK); return TRUE; }
-    return FALSE;
 }
 
 // Main thread (the bar's click): open unified Phase 5 dark popup.
@@ -3829,6 +4163,7 @@ static void bar_clicked(HWND h) {
     bar_layout();
     if (h) {
         SetForegroundWindow(h);
+        SetFocus(h);
         InvalidateRect(h, NULL, FALSE);
     }
 }
@@ -3852,18 +4187,12 @@ static DWORD WINAPI lhost_boot_thread(LPVOID p) {
 
 // Main thread (Host's click; ownerMode = Ctrl was held): open unified Phase 5 dark popup.
 static void host_clicked(HWND h, int ownerMode) {
-    unsigned cs = cooldown_secs();
     if (!bar_host_shown()) return;
-    if (cs && !ownerMode) {
-        char msg[200];
-        sprintf_s(msg, sizeof(msg), "Cooldown ativo: voce pode hostear novamente em %u:%02u.", cs / 60, cs % 60);
-        flim_imgui_open_popup(FLIM_POP_ALERT, "Cooldown", msg, "", 0);
-    } else {
-        flim_imgui_open_popup(FLIM_POP_HOST, "Conectar / Criar Sala", "", "", ownerMode);
-    }
+    flim_imgui_open_popup(FLIM_POP_HOST, "Conectar / Criar Sala", "", "", ownerMode);
     bar_layout();
     if (h) {
         SetForegroundWindow(h);
+        SetFocus(h);
         InvalidateRect(h, NULL, FALSE);
     }
 }
@@ -3932,6 +4261,9 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION, 0);
             return 0;
         }
+        if ((g_hudExpanded || flim_imgui_has_popup()) && GetFocus() != h) {
+            SetFocus(h);
+        }
     }
     if (g_imguiReady && !g_hudDragging && !g_modalOpen) {
         if (flim_imgui_wndproc(h, m, wp, lp)) return TRUE;
@@ -3948,9 +4280,11 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
             RECT flRc, wr;
             GetWindowRect(g_mainForm, &flRc);
             GetWindowRect(h, &wr);
-            g_hudOffX = wr.left - flRc.left;
-            g_hudOffY = wr.top - flRc.top;
-            hud_save_prefs();
+            if (!g_hudExpanded && !(g_imguiReady && flim_imgui_has_popup())) {
+                g_hudOffX = wr.left - flRc.left;
+                g_hudOffY = wr.top - flRc.top;
+                hud_save_prefs();
+            }
         }
         return 0;
     }
@@ -3976,6 +4310,7 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 flim_imgui_open_popup(FLIM_POP_CMD_PALETTE, "Acoes Rapidas (Ctrl+K)", "", "", 0);
                 bar_layout();
                 SetForegroundWindow(h);
+                SetFocus(h);
             }
         } else if (act == FLIM_ACT_VST_CHECK) {
             if (g_imguiReady) {
@@ -4015,9 +4350,10 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         } else if (act == FLIM_ACT_EXPORT_ZIP) {
             flcoop_export_zip_main();
         } else if (act == FLIM_ACT_CLEAN_CACHE) {
-            int removed = flcoop_cache_clean(30);
+            int days = (int)lp > 0 ? (int)lp : 30;
+            int removed = flcoop_cache_clean(days);
             char hb[96];
-            sprintf_s(hb, sizeof(hb), "Cache limpo: %d arquivo(s) antigo(s) removido(s)", removed);
+            sprintf_s(hb, sizeof(hb), "Cache limpo (>%d dias): %d arquivo(s) removido(s)", days, removed);
             fl_hint(hb);
         }
         InvalidateRect(h, NULL, FALSE);
@@ -4053,15 +4389,6 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_NOTIFY:
-        if (((NMHDR *)lp)->code == TTN_GETDISPINFOW) {
-            int cool = !(g_netState == NET_ON && g_endsAt);
-            ((NMTTDISPINFOW *)lp)->lpszText = (LPWSTR)(cool
-                ? L"Cooldown: after a session's time runs out, everyone in it waits 5 minutes before hosting or "
-                  L"joining another one.\n\n" LIMIT_TEXTW
-                : LIMIT_TEXTW);
-            return 0;
-        }
-        break;
     case WM_DESTROY:
         fx_cleanup_windows();
         if (g_imguiReady) { flim_imgui_shutdown(); g_imguiReady = 0; }
@@ -4069,12 +4396,15 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (g_modalOpen) return 0;
         if (wp == CUR_TIMER) {
+            if (InterlockedExchange(&g_fxHidePending, 0)) fx_hide_all_windows();
             if (g_netState == NET_ON) { cursor_update(); glow_update(); fx_update(); follow_update(); flcoop_autosave_tick(); }
             {   // 60Hz hotkey polling (responsive, zero conflict with FL Studio)
                 static int prevHud = 0, prevPing = 0, prevChat = 0, prevClaim = 0, prevNote = 0;
                 int ctrlAlt = (GetAsyncKeyState(VK_CONTROL) < 0) && (GetAsyncKeyState(VK_MENU) < 0);
                 HWND fg = GetForegroundWindow();
-                int flActive = (fg == g_mainForm || fg == h);
+                DWORD fgPid = 0;
+                if (fg) GetWindowThreadProcessId(fg, &fgPid);
+                int flActive = (fg == g_mainForm || fg == h || (fgPid && fgPid == GetCurrentProcessId()));
                 int dHud   = ctrlAlt && (GetAsyncKeyState((int)(unsigned char)g_hkHud)   < 0);
                 int dPing  = ctrlAlt && (GetAsyncKeyState(VK_LBUTTON) < 0);
                 int dChat  = ctrlAlt && (GetAsyncKeyState((int)(unsigned char)g_hkChat)  < 0);
@@ -4102,8 +4432,6 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 if (g_hudExpanded || PtInRect(&wr, pt)) bar_render_imgui(h);
             }
         } else {
-            wchar_t tt[48];
-            int cool, last;
             bar_layout();
             u9_update_ping(g_pingMs, g_netState == NET_ON);
             if (g_netState == NET_ON) {
@@ -4116,7 +4444,6 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 }
             }
             if (g_imguiReady && IsWindowVisible(h) && !g_hudDragging) bar_render_imgui(h);
-            else if (bar_timer_text(tt, 48, &cool, &last) || g_timerRc.right) InvalidateRect(h, NULL, FALSE);
         }
         return 0;
     case WM_SETCURSOR: {
@@ -4202,11 +4529,6 @@ static LRESULT CALLBACK bar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(h, m, wp, lp);
 }
 
-static BOOL CALLBACK find_toolbar_row(HWND h, LPARAM lp) {
-    if (wnd_class_is(h, "TQuickEditToolBar")) { *(HWND *)lp = h; return FALSE; }
-    return TRUE;
-}
-
 // Main thread only.
 static void ui_create(void) {
     wchar_t v[32];
@@ -4233,23 +4555,6 @@ static void ui_create(void) {
     }
     SetTimer(g_netBar, 1, 120, NULL);        // follow FL's window moves/resizes smoothly
     SetTimer(g_netBar, CUR_TIMER, CUR_TIMER_MS, NULL);   // other people's arrows follow our scroll / zoom
-    {   // tooltip over the timer (its rect follows the paint)
-        INITCOMMONCONTROLSEX ic = { sizeof(ic), ICC_WIN95_CLASSES };
-        TOOLINFOW ti;
-        InitCommonControlsEx(&ic);
-        g_tip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, NULL, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
-                                CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, g_netBar, NULL, g_hinst, NULL);
-        if (g_tip) {
-            memset(&ti, 0, sizeof(ti));
-            ti.cbSize = TTTOOLINFOW_V2_SIZE; ti.uFlags = TTF_SUBCLASS; ti.hwnd = g_netBar; ti.uId = 1;
-            ti.lpszText = LPSTR_TEXTCALLBACKW;
-            SendMessageW(g_tip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
-            ti.uId = 2;                        // the Rooms button (rect set by bar_layout)
-            SendMessageW(g_tip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
-            SendMessageW(g_tip, TTM_SETMAXTIPWIDTH, 0, 320);
-            SendMessageW(g_tip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 20000);
-        }
-    }
     if (g_hostedText[0]) PostMessageW(g_netBar, WM_FLIM_HOSTED, 0, 0);   // auto-connect was quicker than FL's UI
     if (g_alert[0]) PostMessageW(g_netBar, WM_FLIM_ALERT, 0, 0);
     {
@@ -4273,7 +4578,6 @@ static volatile LONG  g_projRemote = 0;        // member: loading the leader's p
 static volatile LONG  g_projDoneQueued = 0;
 static volatile DWORD g_projSince = 0;
 static volatile DWORD g_closingUntil = 0;      // FL is closing: never broadcast what teardown does
-static volatile DWORD g_lastHookTick = 0;
 static CRITICAL_SECTION g_heldLock;            // member: ops that arrived during a project load
 static CRITICAL_SECTION g_handleMsgLock;       // serializes handle_msg across netThread / inThread
 static volatile LONG g_pendingStateReq = 0;    // leader: deferred state.req received while g_projBusy
@@ -4392,11 +4696,16 @@ static int is_flim_name(const wchar_t *p) {
 static void flim_name(const wchar_t *path, wchar_t *out, int cap) {
     SYSTEMTIME st;
     GetLocalTime(&st);
-    wcscpy_s(out, cap, path);
+    const wchar_t *sufFmt = L"_flcoop_%02d%02d_%02d%02d.flp";
+    const int sufLen = 21;
+    int maxStem = cap - sufLen - 1;
+    if (maxStem < 1) { if (cap > 0) out[0] = 0; return; }
+    wcsncpy_s(out, (size_t)cap, path, (size_t)maxStem);
     wchar_t *dot = wcsrchr(out, L'.'), *sl = wcsrchr(out, L'\\');
     if (dot && (!sl || dot > sl)) *dot = 0;
     size_t n = wcslen(out);
-    swprintf_s(out + n, cap - n, L"_flcoop_%02d%02d_%02d%02d.flp", st.wMonth, st.wDay, st.wHour, st.wMinute);
+    if ((int)n > maxStem) { out[maxStem] = 0; n = (size_t)maxStem; }
+    _snwprintf_s(out + n, (size_t)(cap - (int)n), _TRUNCATE, sufFmt, st.wMonth, st.wDay, st.wHour, st.wMinute);
 }
 
 // An existing file at p is kept as p.bak (replacing an older .bak) before p is rewritten.
@@ -4590,10 +4899,57 @@ static void do_projsnap(void) {
     free(d);
 }
 
+static void flcoop_docs_dir(wchar_t *out, int cap, const wchar_t *sub);
+
+// Store received project bytes (from project.load or project_swap / checkpoint.restore) and queue load.
+static void on_project_bytes(unsigned char *d, size_t n, const wchar_t *nameIn) {
+    wchar_t dir[MAX_PATH], path[MAX_PATH * 2];
+    int i;
+    if (!d || n == 0) { free(d); return; }
+    {
+        char theirs[32], mine[32];
+        if (flp_other_build(d, n, theirs, mine)) {
+            logmsg("PROJECT made with FL %s, this is %s: not loaded, leaving the session", theirs, mine);
+            free(d);
+            net_disconnect();
+            net_status(NET_ERR, "Host has another FL build (%s)", theirs);
+            net_alert("Everyone in a session needs the same FL Studio build.\n\n"
+                      "The host has %s, you have %s, so flcoop left the session. Use the same FL build, "
+                      "or have someone with your build host.", theirs, mine);
+            return;
+        }
+    }
+    e6_check_flp_vsts(d, n);
+    samples_rewrite(&d, &n);
+    if (nameIn && nameIn[0]) {
+        flcoop_docs_dir(dir, MAX_PATH, L"flcoop");
+        SHCreateDirectoryExW(NULL, dir, NULL);
+        swprintf_s(path, MAX_PATH * 2, L"%s\\%s", dir, nameIn);
+        backup_existing(path);
+    } else swprintf_s(path, MAX_PATH * 2, L"%S\\project_%ld.flp", g_tmpDir, InterlockedIncrement(&g_tmpSeq));
+    if (!write_file_w(path, d, n)) { logmsg("PROJECT could not write %S", path); free(d); return; }
+    free(d);
+    // supersede anything queued or held from the previous project
+    EnterCriticalSection(&g_heldLock);
+    for (i = 0; i < g_nheld; i++) free(g_held[i]);
+    g_nheld = 0;
+    LeaveCriticalSection(&g_heldLock);
+    InterlockedExchange(&g_projBusy, 1);
+    InterlockedExchange(&g_projRemote, 1);
+    InterlockedExchange(&g_projDoneQueued, 0);
+    g_projSince = GetTickCount();
+    logmsg("PROJECT received %S (%zu bytes): loading", path, n);
+    QItem q; memset(&q, 0, sizeof(q));
+    q.type = T_PROJLOAD;
+    q.mode = (nameIn && nameIn[0]) ? 1 : 0;
+    q.path = (char *)_wcsdup(path);
+    enqueue(&q);
+}
+
 // Member (recv thread): store the leader's project and queue the load.
 static void on_project_load(const char *m) {
     const char *nk = strstr(m, "\"name\":\""), *dk = strstr(m, "\"data\":\"");
-    wchar_t name[MAX_PATH], dir[MAX_PATH], path[MAX_PATH * 2];
+    wchar_t name[MAX_PATH];
     char nm[MAX_PATH * 3];
     int o = 0, i;
     size_t n = 0;
@@ -4617,46 +4973,27 @@ static void on_project_load(const char *m) {
     const char *e = strchr(dk, '"');
     if (!e) return;
     unsigned char *d = b64dec(dk, (size_t)(e - dk), &n);
-    {
-        char theirs[32], mine[32];
-        if (flp_other_build(d, n, theirs, mine)) {
-            logmsg("PROJECT made with FL %s, this is %s: not loaded, leaving the session", theirs, mine);
-            free(d);
-            net_disconnect();
-            net_status(NET_ERR, "Host has another FL build (%s)", theirs);
-            net_alert("Everyone in a session needs the same FL Studio build.\n\n"
-                      "The host has %s, you have %s, so flcoop left the session. Use the same FL build, "
-                      "or have someone with your build host.", theirs, mine);
-            return;
-        }
+    on_project_bytes(d, n, name);
+}
+
+// Handle server `project_swap` (used by checkpoint.restore for both host and members).
+static void on_project_swap(const char *m) {
+    uint32_t ep = 0;
+    if (jget_u32(m, "epoch", &ep)) g_epoch = ep;
+    const char *fk = strstr(m, "\"flp\":\"");
+    if (!fk) {
+        logmsg("PROJECT swap received without inline flp payload");
+        fl_hint("Checkpoint sem arquivo .flp inline disponivel.");
+        return;
     }
-    e6_check_flp_vsts(d, n);
-    samples_rewrite(&d, &n);
-    if (name[0]) {
-        DWORD k = GetEnvironmentVariableW(L"USERPROFILE", dir, MAX_PATH);
-        if (!k || k >= MAX_PATH) wcscpy_s(dir, MAX_PATH, L"C:");
-        wcscat_s(dir, MAX_PATH, L"\\Documents\\flcoop");
-        SHCreateDirectoryExW(NULL, dir, NULL);
-        swprintf_s(path, MAX_PATH * 2, L"%s\\%s", dir, name);
-        backup_existing(path);
-    } else swprintf_s(path, MAX_PATH * 2, L"%S\\project_%ld.flp", g_tmpDir, InterlockedIncrement(&g_tmpSeq));
-    if (!write_file_w(path, d, n)) { logmsg("PROJECT could not write %S", path); free(d); return; }
-    free(d);
-    // supersede anything queued or held from the previous project
-    EnterCriticalSection(&g_heldLock);
-    for (i = 0; i < g_nheld; i++) free(g_held[i]);
-    g_nheld = 0;
-    LeaveCriticalSection(&g_heldLock);
-    InterlockedExchange(&g_projBusy, 1);
-    InterlockedExchange(&g_projRemote, 1);
-    InterlockedExchange(&g_projDoneQueued, 0);
-    g_projSince = GetTickCount();
-    logmsg("PROJECT received %S (%zu bytes): loading", path, n);
-    QItem q; memset(&q, 0, sizeof(q));
-    q.type = T_PROJLOAD;
-    q.mode = name[0] != 0;
-    q.path = (char *)_wcsdup(path);
-    enqueue(&q);
+    fk += 7;
+    const char *e = strchr(fk, '"');
+    if (!e || e == fk) return;
+    size_t n = 0;
+    unsigned char *d = b64dec(fk, (size_t)(e - fk), &n);
+    wchar_t name[MAX_PATH];
+    flim_name(L"checkpoint_restore.flp", name, MAX_PATH);
+    on_project_bytes(d, n, name);
 }
 
 // Member (recv thread): keep ops for after the load. Returns 1 if held.
@@ -4928,8 +5265,7 @@ static char  g_peersJson[4096];        // last welcome/presence message (id -> n
 // Last agreed state per unit (what a revert restores) and our sent-but-unconfirmed state.
 typedef struct { unsigned char *d; unsigned n; int known; } UState;
 static UState g_patLast[MAX_PAT], g_patPend[MAX_PAT];
-static UState g_clipLast, g_clipPend;
-static int    g_clipLastArr = -1;
+static UState g_clipLast[META_ARR_MAX], g_clipPend[META_ARR_MAX];
 
 static void ustate_set(UState *s, const unsigned char *d, unsigned n, size_t rec) {
     free(s->d);
@@ -4964,11 +5300,25 @@ static void peer_name(const char *id, char *out, int cap) {
     LeaveCriticalSection(&g_netTextLock);
 }
 
-// FL's hint bar (top left). Main thread. The string is kept: FL may hold on to it.
+// FL's hint bar (top left). Safe from any thread: marshals off-thread callers to FL's main thread.
 static void fl_hint(const char *msg) {
     wchar_t w[256];
+    if (!msg) return;
+    if (g_bridgeOnlyMode) {
+        flim_midi_bridge_hint(msg);
+        return;
+    }
+    if (g_mainWnd && GetWindowThreadProcessId(g_mainWnd, NULL) != GetCurrentThreadId()) {
+        QItem q; memset(&q, 0, sizeof(q));
+        q.type = T_HINT; q.mode = 1; q.path = _strdup(msg);
+        if (q.path) enqueue(&q);
+        return;
+    }
     void *form = fl_form();
-    if (!form) return;
+    if (!form) {
+        flim_midi_bridge_hint(msg);
+        return;
+    }
     MultiByteToWideChar(CP_UTF8, 0, msg, -1, w, 256);
     __try { ((hint_t)(g_flBase + (HINT_VA - IMG_BASE)))(form, dstr_keep(w), 0); }
     __except (EXCEPTION_EXECUTE_HANDLER) { logmsg("hint faulted"); }
@@ -5058,9 +5408,9 @@ static void unit_commit(const char *key) {
     if (strncmp(key, "pat:", 4) == 0) {
         int p = atoi(key + 4);
         if (p >= 1 && p < MAX_PAT && g_patPend[p].known) ustate_move(&g_patLast[p], &g_patPend[p]);
-    } else if (strncmp(key, "clips:", 6) == 0 && g_clipPend.known) {
-        ustate_move(&g_clipLast, &g_clipPend);
-        g_clipLastArr = atoi(key + 6);
+    } else if (strncmp(key, "clips:", 6) == 0) {
+        int a = atoi(key + 6);
+        if (a >= 0 && a < META_ARR_MAX && g_clipPend[a].known) ustate_move(&g_clipLast[a], &g_clipPend[a]);
     }
 }
 
@@ -5097,10 +5447,10 @@ static void unit_revert(const char *key) {
         }
     } else if (strncmp(key, "clips:", 6) == 0) {
         idx = atoi(key + 6);
-        if (g_clipLast.known && g_clipLastArr == idx) {
-            known = 1; n = g_clipLast.n;
-            if (n) { d = (unsigned char *)malloc((size_t)n * CLIP_SIZE); memcpy(d, g_clipLast.d, (size_t)n * CLIP_SIZE); }
-            free(g_clipPend.d); memset(&g_clipPend, 0, sizeof(UState));
+        if (idx >= 0 && idx < META_ARR_MAX && g_clipLast[idx].known) {
+            known = 1; n = g_clipLast[idx].n;
+            if (n) { d = (unsigned char *)malloc((size_t)n * CLIP_SIZE); memcpy(d, g_clipLast[idx].d, (size_t)n * CLIP_SIZE); }
+            free(g_clipPend[idx].d); memset(&g_clipPend[idx], 0, sizeof(UState));
         }
     }
     LeaveCriticalSection(&g_ulockLock);
@@ -5221,6 +5571,18 @@ static void plug_agreed_set(int unit, int a, int b, const unsigned char *d, size
     }
     LeaveCriticalSection(&g_ulockLock);
 }
+static int plug_agreed_copy(int unit, int a, int b, unsigned char **out, size_t *outLen) {
+    int ok = 0;
+    *out = NULL; *outLen = 0;
+    EnterCriticalSection(&g_ulockLock);
+    UState *s = plug_last(unit, a, b);
+    if (s && s->known && s->d && s->n) {
+        unsigned char *cp = (unsigned char *)malloc(s->n);
+        if (cp) { memcpy(cp, s->d, s->n); *out = cp; *outLen = s->n; ok = 1; }
+    }
+    LeaveCriticalSection(&g_ulockLock);
+    return ok;
+}
 // Channel indices moved / project replaced: stored states no longer belong to their index.
 static void plug_agreed_reset(int channels, int fx) {
     int i, j;
@@ -5254,6 +5616,8 @@ static void plug_revert_state(int unit, int a, int b) {
     char *path = tmp_path("rv");
     FILE *f = NULL;
     if (fopen_s(&f, path, "wb") == 0 && f) {
+        Unit *u = unit_ptr(unit, a, b);
+        if (u) u->plugStateHash = 0; // force do_load fast-path to actually apply the revert
         fwrite(d, 1, n, f); fclose(f);
         enqueue_unit(T_LOAD, unit, a, b, 0, path);
         logmsg("PLUG %s %d/%d: reverting to the agreed state (%u bytes)", unit == U_CH ? "ch" : "fx", a, b, n);
@@ -5323,6 +5687,10 @@ static void enqueue_hint(const char *key) {
 }
 
 static void do_hint(const QItem *it) {
+    if (it->mode == 1) {
+        if (it->path) fl_hint(it->path);
+        return;
+    }
     EnterCriticalSection(&g_ulockLock);
     ULock *l = ulock_get(it->path, 0);
     if (l && l->peer) hint_locked(l);
@@ -5353,7 +5721,7 @@ static int focus_label(char *out, int cap) {
     while (o && (c[o - 1] == L' ' || c[o - 1] == L'-')) o--;
     c[o] = 0;
     if (!o) return 0;
-    if (wnd_class_is(h, "TEventEditForm") && wcsncmp(c, L"Piano roll", 10) == 0) {
+    if (wnd_class_is(h, "TEventEditForm") && wcsncmp(c, L"Piano roll", 10) == 0 && !g_bridgeOnlyMode) {
         int pat = 0;
         wchar_t nm[64] = L"";
         __try {
@@ -5368,6 +5736,27 @@ static int focus_label(char *out, int cap) {
         if (pat >= 1 && pat < MAX_PAT) {
             if (nm[0]) swprintf_s(c + o, 200 - o, L" \x00B7 %s", nm);
             else swprintf_s(c + o, 200 - o, L" \x00B7 Pattern %d", pat);
+        }
+    } else if (wnd_class_is(h, "TFXForm")) {
+        int tr = flim_midi_bridge_selected_mixer_track();
+        if (tr >= 0) {
+            char mname[64] = "";
+            wchar_t wm[64] = L"";
+            flim_midi_bridge_selected_mixer_name(mname, sizeof(mname));
+            if (mname[0]) MultiByteToWideChar(CP_UTF8, 0, mname, -1, wm, 64);
+            if (tr == 0) swprintf_s(c + o, 200 - o, L" \x00B7 %s", wm[0] ? wm : L"Master");
+            else if (wm[0]) swprintf_s(c + o, 200 - o, L" \x00B7 Ins %d (%s)", tr, wm);
+            else swprintf_s(c + o, 200 - o, L" \x00B7 Ins %d", tr);
+        }
+    } else if (wnd_class_is(h, "TStepSeqForm")) {
+        int ch = flim_midi_bridge_selected_channel();
+        if (ch >= 0) {
+            char cname[64] = "";
+            wchar_t wc[64] = L"";
+            flim_midi_bridge_selected_channel_name(cname, sizeof(cname));
+            if (cname[0]) MultiByteToWideChar(CP_UTF8, 0, cname, -1, wc, 64);
+            if (wc[0]) swprintf_s(c + o, 200 - o, L" \x00B7 %s", wc);
+            else swprintf_s(c + o, 200 - o, L" \x00B7 Ch %d", ch + 1);
         }
     }
     return WideCharToMultiByte(CP_UTF8, 0, c, -1, out, cap, NULL, NULL) > 1;
@@ -5461,9 +5850,20 @@ static void focus_summary(char *out, int cap, const char *sep) {
 #define CUR_KEY       RGB(255, 0, 254)   // transparent colour of the arrow windows
 
 typedef struct { HWND h; int L, T, W, H, hs, vs, topkey, keyh; double tpp; char *arr; } EdGeom;
+#define CUR_SHAPE_SZ    20
+#define CUR_SHAPE_BYTES ((CUR_SHAPE_SZ * CUR_SHAPE_SZ) / 8)
+
 typedef struct {
     char id[64]; char w[4]; int p, x, y, why; DWORD at; HWND ov; char name[64];
     double rx, ry; int hasPos, lastSx, lastSy;
+    int drag, hasAnchor, anchorX, anchorY;
+    int hasShape, shapeHx, shapeHy, isSlice, drawnSlice;
+    uint32_t shapeHash, drawnShapeHash;
+    unsigned char shape[CUR_SHAPE_BYTES];
+    double zoom, startTick;
+    int hasStartTick, snapMode, vs, hasVs, trkH, hasTrkH;
+    char fw[4];
+    int fp, wnx, wny, hasWinPos;
     char act[16]; DWORD actAt;
 } PeerCursor;
 static PeerCursor g_cur[FOCUS_MAX];
@@ -5545,49 +5945,471 @@ static int cur_to_screen(int pl, int x, int y, POINT *s) {
     return g_curNoCover || hw == g.h || IsChild(g.h, hw) || wnd_class_is(hw, "FlimCursor") || wnd_class_is(hw, "FlimFx") ? 1 : -1;
 }
 
-// Poll thread: tell the others where our mouse is (only while it is over a grid and moving).
+static HWND find_form(const char *cls);
+
+// Normalized Mixer cursor (0..10000 in TFXForm client area + selected mixer track in ctx).
+static int mx_from_screen(POINT s, int *ctx, int *x, int *y) {
+    HWND mh = find_form("TFXForm");
+    HWND hw = WindowFromPoint(s);
+    RECT rc;
+    if (!mh || !IsWindowVisible(mh) || (hw != mh && !IsChild(mh, hw))) return 0;
+    if (!GetClientRect(mh, &rc) || rc.right <= 0 || rc.bottom <= 0) return 0;
+    ScreenToClient(mh, &s);
+    if (s.x < 0 || s.y < 0 || s.x >= rc.right || s.y >= rc.bottom) return 0;
+    *x = (int)(((long long)s.x * 10000) / rc.right);
+    *y = (int)(((long long)s.y * 10000) / rc.bottom);
+    *ctx = flim_midi_bridge_selected_mixer_track();
+    if (*ctx < 0) *ctx = 0;
+    return 1;
+}
+
+static int mx_to_screen(int x, int y, POINT *s) {
+    HWND mh = find_form("TFXForm");
+    HWND hw;
+    RECT rc;
+    if (!mh || !IsWindowVisible(mh)) return 0;
+    if (!GetClientRect(mh, &rc) || rc.right <= 0 || rc.bottom <= 0) return 0;
+    if (x < 0) x = 0; if (x > 10000) x = 10000;
+    if (y < 0) y = 0; if (y > 10000) y = 10000;
+    s->x = (int)(((long long)x * rc.right) / 10000);
+    s->y = (int)(((long long)y * rc.bottom) / 10000);
+    ClientToScreen(mh, s);
+    hw = WindowFromPoint(*s);
+    return g_curNoCover || hw == mh || IsChild(mh, hw) || wnd_class_is(hw, "FlimCursor") || wnd_class_is(hw, "FlimFx") ? 1 : -1;
+}
+
+// Normalized Channel Rack cursor (0..10000 in TStepSeqForm client area).
+static int cr_from_screen(POINT s, int *ctx, int *x, int *y) {
+    HWND ch = find_form("TStepSeqForm");
+    HWND hw = WindowFromPoint(s);
+    RECT rc;
+    if (!ch || !IsWindowVisible(ch) || (hw != ch && !IsChild(ch, hw))) return 0;
+    if (!GetClientRect(ch, &rc) || rc.right <= 0 || rc.bottom <= 0) return 0;
+    ScreenToClient(ch, &s);
+    if (s.x < 0 || s.y < 0 || s.x >= rc.right || s.y >= rc.bottom) return 0;
+    *x = (int)(((long long)s.x * 10000) / rc.right);
+    *y = (int)(((long long)s.y * 10000) / rc.bottom);
+    *ctx = flim_midi_bridge_selected_channel();
+    if (*ctx < 0) *ctx = 0;
+    return 1;
+}
+
+static int cr_to_screen(int x, int y, POINT *s) {
+    HWND ch = find_form("TStepSeqForm");
+    HWND hw;
+    RECT rc;
+    if (!ch || !IsWindowVisible(ch)) return 0;
+    if (!GetClientRect(ch, &rc) || rc.right <= 0 || rc.bottom <= 0) return 0;
+    if (x < 0) x = 0; if (x > 10000) x = 10000;
+    if (y < 0) y = 0; if (y > 10000) y = 10000;
+    s->x = (int)(((long long)x * rc.right) / 10000);
+    s->y = (int)(((long long)y * rc.bottom) / 10000);
+    ClientToScreen(ch, s);
+    hw = WindowFromPoint(*s);
+    return g_curNoCover || hw == ch || IsChild(ch, hw) || wnd_class_is(hw, "FlimCursor") || wnd_class_is(hw, "FlimFx") ? 1 : -1;
+}
+
+static int pg_caption_hash(HWND h) {
+    wchar_t cap[128] = L"";
+    if (!h || !IsWindow(h)) return 0;
+    InternalGetWindowText(h, cap, 128);
+    if (!cap[0]) return 0;
+    uint32_t hv = 2166136261u;
+    for (int i = 0; cap[i]; i++) {
+        hv ^= (uint32_t)cap[i];
+        hv *= 16777619u;
+    }
+    return (int)(hv & 0x7FFFFFFFu);
+}
+
+static HWND pg_ancestor_from_hwnd(HWND hw) {
+    DWORD myPid = GetCurrentProcessId();
+    while (hw && hw != g_mainForm) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hw, &pid);
+        if (pid != myPid) return NULL;
+        if (wnd_class_is(hw, "TPluginForm")) return hw;
+        hw = GetParent(hw);
+    }
+    return NULL;
+}
+
+typedef struct { int wantHash; HWND found; int allowHidden; } PgFindCtx;
+static BOOL CALLBACK pg_find_cb(HWND h, LPARAM lp) {
+    PgFindCtx *c = (PgFindCtx *)lp;
+    DWORD pid = 0;
+    if (!c->allowHidden && (!IsWindowVisible(h) || IsIconic(h))) return TRUE;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != GetCurrentProcessId()) return TRUE;
+    if (wnd_class_is(h, "TPluginForm") && pg_caption_hash(h) == c->wantHash) {
+        c->found = h;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static HWND find_plugin_form_by_hash_ex(int wantHash, int allowHidden) {
+    PgFindCtx c = { wantHash, NULL, allowHidden };
+    if (wantHash <= 0) return NULL;
+    if (g_mainForm) EnumChildWindows(g_mainForm, pg_find_cb, (LPARAM)&c);
+    if (!c.found) EnumWindows(pg_find_cb, (LPARAM)&c);
+    return c.found;
+}
+
+static HWND find_plugin_form_by_hash(int wantHash) {
+    return find_plugin_form_by_hash_ex(wantHash, 0);
+}
+
+// Anchored Plugin cursor: only tracks when cursor is over a visible TPluginForm.
+static int pg_from_screen(POINT s, int *ctx, int *x, int *y) {
+    HWND hw = WindowFromPoint(s);
+    HWND pf = pg_ancestor_from_hwnd(hw);
+    RECT rc;
+    int hsh;
+    if (!pf || !IsWindowVisible(pf)) return 0;
+    hsh = pg_caption_hash(pf);
+    if (hsh <= 0) return 0;
+    if (!GetClientRect(pf, &rc) || rc.right <= 0 || rc.bottom <= 0) return 0;
+    ScreenToClient(pf, &s);
+    if (s.x < 0 || s.y < 0 || s.x >= rc.right || s.y >= rc.bottom) return 0;
+    *x = (int)(((long long)s.x * 10000) / rc.right);
+    *y = (int)(((long long)s.y * 10000) / rc.bottom);
+    *ctx = hsh;
+    return 1;
+}
+
+static int pg_to_screen(int wantHash, int x, int y, POINT *s) {
+    HWND pf = find_plugin_form_by_hash(wantHash);
+    HWND hw;
+    RECT rc;
+    if (!pf || !IsWindowVisible(pf)) return 0;
+    if (!GetClientRect(pf, &rc) || rc.right <= 0 || rc.bottom <= 0) return 0;
+    if (x < 0) x = 0; if (x > 10000) x = 10000;
+    if (y < 0) y = 0; if (y > 10000) y = 10000;
+    s->x = (int)(((long long)x * rc.right) / 10000);
+    s->y = (int)(((long long)y * rc.bottom) / 10000);
+    ClientToScreen(pf, s);
+    hw = WindowFromPoint(*s);
+    return g_curNoCover || hw == pf || IsChild(pf, hw) || wnd_class_is(hw, "FlimCursor") || wnd_class_is(hw, "FlimFx") ? 1 : -1;
+}
+
+static int cur_hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+static uint32_t cur_fnv32(const unsigned char *buf, int len) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < len; i++) { h ^= buf[i]; h *= 16777619u; }
+    return h ? h : 1;
+}
+
+// Capture a 20x20 1-bit monochrome silhouette of the current FL Studio tool cursor + hotspot.
+static int cur_capture_shape(HCURSOR hc, int *hxOut, int *hyOut, char *hexOut, int hexCap) {
+    static const char HEX[] = "0123456789abcdef";
+    ICONINFO ii;
+    BITMAP bm;
+    unsigned char bits[CUR_SHAPE_BYTES];
+    if (!hc || !hexOut || hexCap < CUR_SHAPE_BYTES * 2 + 1) return 0;
+    memset(&ii, 0, sizeof(ii));
+    if (!GetIconInfo(hc, &ii)) return 0;
+    int bw = 32, bh = 32;
+    if (ii.hbmColor && GetObject(ii.hbmColor, sizeof(bm), &bm)) { bw = bm.bmWidth; bh = bm.bmHeight; }
+    else if (ii.hbmMask && GetObject(ii.hbmMask, sizeof(bm), &bm)) { bw = bm.bmWidth; bh = ii.hbmColor ? bm.bmHeight : bm.bmHeight / 2; }
+    if (bw <= 0) bw = 32;
+    if (bh <= 0) bh = 32;
+    *hxOut = (int)((ii.xHotspot * CUR_SHAPE_SZ) / (DWORD)bw);
+    *hyOut = (int)((ii.yHotspot * CUR_SHAPE_SZ) / (DWORD)bh);
+    if (*hxOut >= CUR_SHAPE_SZ) *hxOut = CUR_SHAPE_SZ - 1;
+    if (*hyOut >= CUR_SHAPE_SZ) *hyOut = CUR_SHAPE_SZ - 1;
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = CUR_SHAPE_SZ;
+    bi.bmiHeader.biHeight = -CUR_SHAPE_SZ;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    uint32_t *pxW = NULL, *pxB = NULL;
+    HDC sdc = GetDC(NULL);
+    HDC dcW = CreateCompatibleDC(sdc), dcB = CreateCompatibleDC(sdc);
+    HBITMAP bW = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, (void **)&pxW, NULL, 0);
+    HBITMAP bB = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, (void **)&pxB, NULL, 0);
+    int ok = 0;
+    if (bW && bB && pxW && pxB) {
+        HGDIOBJ oW = SelectObject(dcW, bW), oB = SelectObject(dcB, bB);
+        for (int i = 0; i < CUR_SHAPE_SZ * CUR_SHAPE_SZ; i++) { pxW[i] = 0x00FFFFFFu; pxB[i] = 0x00000000u; }
+        DrawIconEx(dcW, 0, 0, hc, CUR_SHAPE_SZ, CUR_SHAPE_SZ, 0, NULL, DI_NORMAL);
+        DrawIconEx(dcB, 0, 0, hc, CUR_SHAPE_SZ, CUR_SHAPE_SZ, 0, NULL, DI_NORMAL);
+        memset(bits, 0, sizeof(bits));
+        int lit = 0;
+        for (int i = 0; i < CUR_SHAPE_SZ * CUR_SHAPE_SZ; i++) {
+            uint32_t w = pxW[i] & 0xFFFFFFu, b = pxB[i] & 0xFFFFFFu;
+            int wr = (w >> 16) & 0xFF, wg = (w >> 8) & 0xFF, wb = w & 0xFF;
+            int br = (b >> 16) & 0xFF, bg = (b >> 8) & 0xFF, bb = b & 0xFF;
+            // Any pixel that differs from white background OR black background (or has color) is opaque cursor ink.
+            int diff = abs(wr - br) + abs(wg - bg) + abs(wb - bb);
+            if (diff < 680) {
+                bits[i >> 3] |= (unsigned char)(1u << (i & 7));
+                lit++;
+            }
+        }
+        SelectObject(dcW, oW);
+        SelectObject(dcB, oB);
+        if (lit >= 6 && lit < CUR_SHAPE_SZ * CUR_SHAPE_SZ - 8) {
+            for (int i = 0; i < CUR_SHAPE_BYTES; i++) {
+                hexOut[i * 2] = HEX[(bits[i] >> 4) & 0xF];
+                hexOut[i * 2 + 1] = HEX[bits[i] & 0xF];
+            }
+            hexOut[CUR_SHAPE_BYTES * 2] = 0;
+            ok = 1;
+        }
+    }
+    if (bW) DeleteObject(bW);
+    if (bB) DeleteObject(bB);
+    DeleteDC(dcW); DeleteDC(dcB);
+    ReleaseDC(NULL, sdc);
+    return ok;
+}
+
+static int norm_window_pos(HWND hw, int *wnx, int *wny) {
+    RECT mr, wr;
+    if (!hw || !IsWindow(hw) || !g_mainForm || !IsWindow(g_mainForm)) return 0;
+    if (IsIconic(hw) || !IsWindowVisible(hw)) return 0;
+    if (!GetWindowRect(g_mainForm, &mr) || !GetWindowRect(hw, &wr)) return 0;
+    int mw = mr.right - mr.left, mh = mr.bottom - mr.top;
+    int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+    if (mw <= 0 || mh <= 0) return 0;
+    int availW = mw - ww, availH = mh - wh;
+    if (availW < 1) availW = 1;
+    if (availH < 1) availH = 1;
+    int nx = (int)(((long long)(wr.left - mr.left) * 10000) / availW);
+    int ny = (int)(((long long)(wr.top - mr.top) * 10000) / availH);
+    if (nx < 0) nx = 0; if (nx > 10000) nx = 10000;
+    if (ny < 0) ny = 0; if (ny > 10000) ny = 10000;
+    *wnx = nx; *wny = ny;
+    return 1;
+}
+
+static void apply_norm_window_pos(HWND hw, int wnx, int wny) {
+    RECT mr, wr;
+    if (!hw || !IsWindow(hw) || !g_mainForm || !IsWindow(g_mainForm)) return;
+    if (!GetWindowRect(g_mainForm, &mr) || !GetWindowRect(hw, &wr)) return;
+    int mw = mr.right - mr.left, mh = mr.bottom - mr.top;
+    int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+    if (mw <= 0 || mh <= 0) return;
+    int availW = mw - ww; if (availW < 0) availW = 0;
+    int availH = mh - wh; if (availH < 0) availH = 0;
+    if (wnx < 0) wnx = 0; if (wnx > 10000) wnx = 10000;
+    if (wny < 0) wny = 0; if (wny > 10000) wny = 10000;
+    int tx = mr.left + (int)(((long long)availW * wnx) / 10000);
+    int ty = mr.top + (int)(((long long)availH * wny) / 10000);
+    // Clamp so title bar & top-left corner are always reachable inside FL Studio
+    if (tx < mr.left) tx = mr.left;
+    if (ty < mr.top + 36) ty = mr.top + 36;
+    if (tx > mr.right - 80) tx = mr.right - 80;
+    if (ty > mr.bottom - 48) ty = mr.bottom - 48;
+    LONG_PTR st = GetWindowLongPtrW(hw, GWL_STYLE);
+    if (st & WS_CHILD) {
+        HWND par = GetAncestor(hw, GA_PARENT);
+        if (par) {
+            POINT pt = { tx, ty };
+            ScreenToClient(par, &pt);
+            tx = pt.x; ty = pt.y;
+        }
+    }
+    RECT cur;
+    if (st & WS_CHILD) rect_in_parent(hw, &cur);
+    else GetWindowRect(hw, &cur);
+    if (abs(cur.left - tx) > 2 || abs(cur.top - ty) > 2) {
+        SetWindowPos(hw, HWND_TOP, tx, ty, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+}
+
+// Poll thread: tell the others where our mouse is (anchored strictly to Playlist, Piano Roll, Mixer, Channel Rack or open Plugin).
 static void cursor_poll(DWORD now) {
     static DWORD last = 0;
-    static char sent[96] = "";
-    char cur[96], m[192];
+    static char sent[256] = "";
+    static HCURSOR lastCurH = NULL;
+    static char lastShapeJson[160] = "";
+    char cur[256], fwJson[96] = "", m[512];
     POINT s;
     int pl, ctx = 0, x = 0, y = 0, on = 0;
+    int drag = (GetAsyncKeyState(VK_LBUTTON) < 0) ? 1 : 0;
     if (now - last < CUR_SEND_MS || !g_ws) return;
     last = now;
-    if (GetCursorPos(&s))
-        for (pl = 0; pl < 2 && !on; pl++)
-            if (cur_from_screen(pl, s, &ctx, &x, &y)) {
-                on = 1;
-                sprintf_s(cur, sizeof(cur), "\"w\":\"%s\",\"p\":%d,\"x\":%d,\"y\":%d", pl ? "pl" : "pr", ctx, x, y);
+    if (GetCursorPos(&s)) {
+        if (!g_bridgeOnlyMode) {
+            for (pl = 0; pl < 2 && !on; pl++)
+                if (cur_from_screen(pl, s, &ctx, &x, &y)) {
+                    EdGeom gz;
+                    on = 1;
+                    if (ed_geom(pl, &gz) && gz.tpp > 0.0 && gz.tpp < 5000.0) {
+                        int st = (int)(gz.hs * gz.tpp);
+                        int sn = flim_midi_bridge_snap_mode();
+                        int th = 0, top0 = 0;
+                        if (pl == 1) trk_rows(gz.arr, 1, &top0, &th);
+                        else th = gz.keyh;
+                        if (st < 0) st = 0;
+                        _snprintf_s(cur, sizeof(cur), _TRUNCATE, "\"w\":\"%s\",\"p\":%d,\"x\":%d,\"y\":%d,\"d\":%d,\"z\":%.4f,\"st\":%d,\"vs\":%d,\"th\":%d,\"sn\":%d",
+                                    pl ? "pl" : "pr", ctx, x, y, drag, gz.tpp, st, gz.vs, th, sn);
+                    } else {
+                        _snprintf_s(cur, sizeof(cur), _TRUNCATE, "\"w\":\"%s\",\"p\":%d,\"x\":%d,\"y\":%d,\"d\":%d", pl ? "pl" : "pr", ctx, x, y, drag);
+                    }
+                }
+        }
+        if (!on && mx_from_screen(s, &ctx, &x, &y)) {
+            on = 1;
+            _snprintf_s(cur, sizeof(cur), _TRUNCATE, "\"w\":\"mx\",\"p\":%d,\"x\":%d,\"y\":%d,\"d\":%d", ctx, x, y, drag);
+        }
+        if (!on && cr_from_screen(s, &ctx, &x, &y)) {
+            on = 1;
+            _snprintf_s(cur, sizeof(cur), _TRUNCATE, "\"w\":\"cr\",\"p\":%d,\"x\":%d,\"y\":%d,\"d\":%d", ctx, x, y, drag);
+        }
+        if (!on && pg_from_screen(s, &ctx, &x, &y)) {
+            on = 1;
+            _snprintf_s(cur, sizeof(cur), _TRUNCATE, "\"w\":\"pg\",\"p\":%d,\"x\":%d,\"y\":%d,\"d\":%d", ctx, x, y, drag);
+        }
+    }
+    // Track focused window & normalized position (independent of mouse hover)
+    {
+        HWND fh = g_focusHwnd ? g_focusHwnd : GetForegroundWindow();
+        HWND pf = fh ? pg_ancestor_from_hwnd(fh) : NULL;
+        int wnx = 0, wny = 0;
+        if (pf && norm_window_pos(pf, &wnx, &wny)) {
+            int ph = pg_caption_hash(pf);
+            if (ph > 0) _snprintf_s(fwJson, sizeof(fwJson), _TRUNCATE, ",\"fw\":\"pg\",\"fp\":%d,\"wnx\":%d,\"wny\":%d", ph, wnx, wny);
+        } else if (fh) {
+            HWND cr = find_form("TStepSeqForm");
+            HWND mx = find_form("TFXForm");
+            if (cr && (fh == cr || IsChild(cr, fh)) && norm_window_pos(cr, &wnx, &wny)) {
+                _snprintf_s(fwJson, sizeof(fwJson), _TRUNCATE, ",\"fw\":\"cr\",\"fp\":%d,\"wnx\":%d,\"wny\":%d", flim_midi_bridge_selected_channel(), wnx, wny);
+            } else if (mx && (fh == mx || IsChild(mx, fh)) && norm_window_pos(mx, &wnx, &wny)) {
+                _snprintf_s(fwJson, sizeof(fwJson), _TRUNCATE, ",\"fw\":\"mx\",\"fp\":%d,\"wnx\":%d,\"wny\":%d", flim_midi_bridge_selected_mixer_track(), wnx, wny);
+            } else if (!g_bridgeOnlyMode) {
+                EdGeom gp;
+                if (ed_geom(0, &gp) && gp.h && (fh == gp.h || IsChild(gp.h, fh)))
+                    _snprintf_s(fwJson, sizeof(fwJson), _TRUNCATE, ",\"fw\":\"pr\",\"fp\":%d", cur_pat());
+                else if (ed_geom(1, &gp) && gp.h && (fh == gp.h || IsChild(gp.h, fh)))
+                    _snprintf_s(fwJson, sizeof(fwJson), _TRUNCATE, ",\"fw\":\"pl\",\"fp\":%d", cur_arr());
             }
+        }
+    }
+    int shapeChanged = 0;
+    if (on) {
+        CURSORINFO ci;
+        ci.cbSize = sizeof(ci);
+        if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor != lastCurH) {
+            static HCURSOR hStdArrow = NULL;
+            char hx[CUR_SHAPE_BYTES * 2 + 1];
+            int sx = 0, sy = 0;
+            if (!hStdArrow) hStdArrow = LoadCursorA(NULL, IDC_ARROW);
+            int isCustomTool = (ci.hCursor != hStdArrow) ? 1 : 0;
+            lastCurH = ci.hCursor;
+            if (cur_capture_shape(ci.hCursor, &sx, &sy, hx, sizeof(hx)))
+                _snprintf_s(lastShapeJson, sizeof(lastShapeJson), _TRUNCATE, ",\"ca\":%d,\"cs\":\"%d,%d,%s\"", isCustomTool, sx, sy, hx);
+            else
+                lastShapeJson[0] = 0;
+            shapeChanged = 1;
+        }
+    }
     if (!on) strcpy_s(cur, sizeof(cur), "\"w\":\"\"");
-    if (strcmp(cur, sent) == 0) return;
+    strncat_s(cur, sizeof(cur), fwJson, _TRUNCATE);
+    if (!shapeChanged && strcmp(cur, sent) == 0) return;
     strcpy_s(sent, sizeof(sent), cur);
-    sprintf_s(m, sizeof(m), "{\"t\":\"op\",\"op\":{\"kind\":\"cur\",%s}}", cur);
+    _snprintf_s(m, sizeof(m), _TRUNCATE, "{\"t\":\"op\",\"op\":{\"kind\":\"cur\",%s%s}}", cur, on ? lastShapeJson : "");
     ws_send(m);
 }
 
-// Inbound cur op (recv thread): {"t":"op",..,"from":"<id>","op":{"kind":"cur","w":"pr","p":3,"x":..,"y":..}}
+// Inbound cur op (recv thread): {"t":"op",..,"from":"<id>","op":{"kind":"cur","w":"pr"|"pl"|"mx"|"cr"|"pg","p":3,"x":..,"y":..,"d":0|1,"cs":"hx,hy,<hex>"}}
 static void on_cursor(const char *m) {
-    const char *f = strstr(m, "\"from\":\""), *w = strstr(m, "\"w\":\"");
+    const char *f = strstr(m, "\"from\":\""), *w = strstr(m, "\"w\":\""), *cs = strstr(m, "\"cs\":\"");
     char id[64];
-    int i, p = 0, x = 0, y = 0;
+    int i, p = 0, x = 0, y = 0, d = 0;
     if (!f || !w) return;
     for (f += 8, i = 0; f[i] && f[i] != '"' && i < (int)sizeof(id) - 1; i++) id[i] = f[i];
     id[i] = 0;
     int_after(m, NULL, "\"p\":", &p);
     int_after(m, NULL, "\"x\":", &x);
     int_after(m, NULL, "\"y\":", &y);
+    int_after(m, NULL, "\"d\":", &d);
+    double zval = 0.0;
+    int stval = 0, hasSt = 0, vsval = 0, hasVs = 0, thval = 0, hasTh = 0, snval = -1, caVal = 0, fp = -1, wnx = 0, wny = 0, hasWn = 0;
+    const char *fwq = strstr(m, "\"fw\":\"");
+    { const char *zq = strstr(m, "\"z\":"); if (zq) zval = strtod(zq + 4, NULL); }
+    hasSt = int_after(m, NULL, "\"st\":", &stval);
+    hasVs = int_after(m, NULL, "\"vs\":", &vsval);
+    hasTh = int_after(m, NULL, "\"th\":", &thval);
+    int_after(m, NULL, "\"sn\":", &snval);
+    int_after(m, NULL, "\"ca\":", &caVal);
+    int_after(m, NULL, "\"fp\":", &fp);
+    if (int_after(m, NULL, "\"wnx\":", &wnx) && int_after(m, NULL, "\"wny\":", &wny)) hasWn = 1;
     EnterCriticalSection(&g_netTextLock);
     for (i = 0; i < g_ncur && strcmp(g_cur[i].id, id) != 0; i++) {}
     if (i == g_ncur && g_ncur < FOCUS_MAX) { memset(&g_cur[i], 0, sizeof(g_cur[i])); g_cur[i].why = -1; strcpy_s(g_cur[g_ncur++].id, sizeof(g_cur[0].id), id); }
     if (i < g_ncur) {
         PeerCursor *c = &g_cur[i];
-        int on = w[5] == 'p' && (w[6] == 'r' || w[6] == 'l');
-        int switched = !c->hasPos || !on || c->w[1] != w[6] || c->p != p;
-        c->w[0] = on ? 'p' : 0; c->w[1] = on ? w[6] : 0; c->w[2] = 0;
+        int isPrPl = (w[5] == 'p' && (w[6] == 'r' || w[6] == 'l'));
+        int isMx   = (w[5] == 'm' && w[6] == 'x');
+        int isCr   = (w[5] == 'c' && w[6] == 'r');
+        int isPg   = (w[5] == 'p' && w[6] == 'g');
+        int on = isPrPl || isMx || isCr || isPg;
+        int switched = !c->hasPos || !on || c->w[0] != w[5] || c->w[1] != w[6] || (!isMx && !isCr && c->p != p);
+        if (d && (!c->drag || switched)) {
+            c->anchorX = x; c->anchorY = y; c->hasAnchor = 1;
+        } else if (!d) {
+            c->hasAnchor = 0;
+        }
+        c->drag = d ? 1 : 0;
+        c->w[0] = on ? w[5] : 0; c->w[1] = on ? w[6] : 0; c->w[2] = 0;
         c->p = p; c->x = x; c->y = y; c->at = GetTickCount();
+        if (zval > 0.01 && zval < 5000.0) c->zoom = zval;
+        if (hasSt) { c->startTick = (double)stval; c->hasStartTick = 1; } else { c->hasStartTick = 0; }
+        if (hasVs && vsval >= 0) { c->vs = vsval; c->hasVs = 1; } else { c->hasVs = 0; }
+        if (hasTh && thval > 0) { c->trkH = thval; c->hasTrkH = 1; } else { c->hasTrkH = 0; }
+        c->snapMode = (snval >= 0 && snval <= 32) ? snval : -1;
+        if (fwq && fwq[6] && fwq[7] && fwq[6] != '"' && fwq[7] != '"') {
+            c->fw[0] = fwq[6]; c->fw[1] = fwq[7]; c->fw[2] = 0;
+            c->fp = fp;
+            c->wnx = wnx; c->wny = wny; c->hasWinPos = hasWn;
+        } else {
+            c->fw[0] = 0; c->hasWinPos = 0;
+        }
         if (switched) { c->rx = (double)x; c->ry = (double)y; c->hasPos = on; }
+        if (cs) {
+            const char *q = cs + 6;
+            char *ep = NULL;
+            int shx = (int)strtol(q, &ep, 10);
+            if (ep && *ep == ',') {
+                int shy = (int)strtol(ep + 1, &ep, 10);
+                if (ep && *ep == ',') {
+                    const char *h = ep + 1;
+                    unsigned char dec[CUR_SHAPE_BYTES];
+                    int ok = 1;
+                    for (int bi = 0; bi < CUR_SHAPE_BYTES; bi++) {
+                        if (!h[bi * 2] || !h[bi * 2 + 1]) { ok = 0; break; }
+                        int hi = cur_hex_val(h[bi * 2]), lo = cur_hex_val(h[bi * 2 + 1]);
+                        if (hi < 0 || lo < 0) { ok = 0; break; }
+                        dec[bi] = (unsigned char)((hi << 4) | lo);
+                    }
+                    if (ok) {
+                        uint32_t newHash = cur_fnv32(dec, CUR_SHAPE_BYTES);
+                        memcpy(c->shape, dec, CUR_SHAPE_BYTES);
+                        c->shapeHx = (shx >= 0 && shx < CUR_SHAPE_SZ) ? shx : 0;
+                        c->shapeHy = (shy >= 0 && shy < CUR_SHAPE_SZ) ? shy : 0;
+                        c->shapeHash = newHash;
+                        c->hasShape = 1;
+                        // Exact FL Studio Slice blade cursor hash (never classify IDC_ARROW ca=0)
+                        c->isSlice = (isPrPl && caVal && newHash == 0x4EA84697u);
+                    }
+                }
+            }
+        }
     }
     LeaveCriticalSection(&g_netTextLock);
 }
@@ -5640,7 +6462,8 @@ static HFONT cursor_font(int sc) {
     return CreateFontW(-13 * sc / 100, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
 }
 
-// Cursor + name label; everything in CUR_KEY is see-through. Uses each peer's synced color.
+// Cursor + name label; everything in CUR_KEY is see-through. Uses each peer's synced color
+// and dynamically renders their current FL Studio tool cursor silhouette when available.
 static LRESULT CALLBACK cursor_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     if (m == WM_NCHITTEST) return HTTRANSPARENT;
     if (m == WM_PAINT) {
@@ -5651,21 +6474,80 @@ static LRESULT CALLBACK cursor_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         wchar_t name[64];
         int sc = (int)(intptr_t)GetPropW(h, L"sc"), n, k;
         COLORREF baseClr = (COLORREF)GetWindowLongPtrW(h, GWLP_USERDATA);
+        const unsigned char *shapeProp = (const unsigned char *)GetPropW(h, L"shape");
+        unsigned char shapeCopy[CUR_SHAPE_BYTES];
+        const unsigned char *shape = NULL;
+        if (shapeProp) {
+            EnterCriticalSection(&g_netTextLock);
+            memcpy(shapeCopy, shapeProp, CUR_SHAPE_BYTES);
+            LeaveCriticalSection(&g_netTextLock);
+            shape = shapeCopy;
+        }
+        int isSlice = (int)(intptr_t)GetPropW(h, L"slice");
+        int sliceX = (int)(intptr_t)GetPropW(h, L"slicex");
+        int sliceOffY = (int)(intptr_t)GetPropW(h, L"sliceoy");
+        int slicePad = isSlice ? (6 * sc / 100) : 0;
         HBRUSH bk = CreateSolidBrush(CUR_KEY), br = CreateSolidBrush(baseClr);
         HBRUSH pillBr = CreateSolidBrush(RGB(0x14, 0x16, 0x1A));
         HPEN pen = CreatePen(PS_SOLID, 1, RGB(0x20, 0x20, 0x20));
         HPEN pillPen = CreatePen(PS_SOLID, 1, baseClr);
         HFONT f = cursor_font(sc);
         HGDIOBJ of, op, ob;
-        POINT arrow[7] = { {0, 0}, {0, 16}, {4, 12}, {7, 19}, {10, 18}, {7, 11}, {12, 11} };
         GetClientRect(h, &rc);
         FillRect(dc, &rc, bk);
         op = SelectObject(dc, pen); ob = SelectObject(dc, br); of = SelectObject(dc, f);
-        for (k = 0; k < 7; k++) { arrow[k].x = arrow[k].x * sc / 100; arrow[k].y = arrow[k].y * sc / 100; }
-        Polygon(dc, arrow, 7);
+        if (isSlice) {
+            int cx = slicePad + sliceX * sc / 100;
+            int chv = 4 * sc / 100;
+            int topY = 5 * sc / 100;
+            int botY = rc.bottom - 5 * sc / 100;
+            HPEN cutOut = CreatePen(PS_SOLID, 3, RGB(0x10, 0x14, 0x1C));
+            HPEN cutPen = CreatePen(PS_SOLID, 2, baseClr);
+            // Vertical cut line with FL-style top 'v' and bottom '^' chevrons
+            SelectObject(dc, cutOut);
+            MoveToEx(dc, cx, topY, NULL); LineTo(dc, cx, botY);
+            MoveToEx(dc, cx - chv, topY - chv, NULL); LineTo(dc, cx, topY); LineTo(dc, cx + chv, topY - chv);
+            MoveToEx(dc, cx - chv, botY + chv, NULL); LineTo(dc, cx, botY); LineTo(dc, cx + chv, botY + chv);
+            SelectObject(dc, cutPen);
+            MoveToEx(dc, cx, topY, NULL); LineTo(dc, cx, botY);
+            MoveToEx(dc, cx - chv, topY - chv, NULL); LineTo(dc, cx, topY); LineTo(dc, cx + chv, topY - chv);
+            MoveToEx(dc, cx - chv, botY + chv, NULL); LineTo(dc, cx, botY); LineTo(dc, cx + chv, botY + chv);
+            SelectObject(dc, pen); SelectObject(dc, br);
+            DeleteObject(cutPen);
+            DeleteObject(cutOut);
+        }
+        if (shape) {
+            // Crisp 1px dark outline + peer-colored tool silhouette
+            HBRUSH outBr = CreateSolidBrush(RGB(0x18, 0x18, 0x1C));
+            for (int sy = 0; sy < CUR_SHAPE_SZ; sy++) {
+                for (int sx = 0; sx < CUR_SHAPE_SZ; sx++) {
+                    if (!(shape[(sy * CUR_SHAPE_SZ + sx) >> 3] & (1u << ((sy * CUR_SHAPE_SZ + sx) & 7)))) continue;
+                    int px0 = slicePad + sx * sc / 100, py0 = (sy + sliceOffY) * sc / 100;
+                    int pw = (sc + 99) / 100;
+                    if (pw < 1) pw = 1;
+                    RECT pr = { px0 - 1, py0 - 1, px0 + pw + 1, py0 + pw + 1 };
+                    FillRect(dc, &pr, outBr);
+                }
+            }
+            for (int sy = 0; sy < CUR_SHAPE_SZ; sy++) {
+                for (int sx = 0; sx < CUR_SHAPE_SZ; sx++) {
+                    if (!(shape[(sy * CUR_SHAPE_SZ + sx) >> 3] & (1u << ((sy * CUR_SHAPE_SZ + sx) & 7)))) continue;
+                    int px0 = slicePad + sx * sc / 100, py0 = (sy + sliceOffY) * sc / 100;
+                    int pw = (sc + 99) / 100;
+                    if (pw < 1) pw = 1;
+                    RECT pr = { px0, py0, px0 + pw, py0 + pw };
+                    FillRect(dc, &pr, br);
+                }
+            }
+            DeleteObject(outBr);
+        } else {
+            POINT arrow[7] = { {0, 0}, {0, 16}, {4, 12}, {7, 19}, {10, 18}, {7, 11}, {12, 11} };
+            for (k = 0; k < 7; k++) { arrow[k].x = arrow[k].x * sc / 100; arrow[k].y = arrow[k].y * sc / 100; }
+            Polygon(dc, arrow, 7);
+        }
         n = GetWindowTextW(h, name, 64);
         GetTextExtentPoint32W(dc, name, n, &ts);
-        lb.left = 12 * sc / 100; lb.top = 16 * sc / 100;
+        lb.left = slicePad + (shape ? 16 : 12) * sc / 100; lb.top = (16 + sliceOffY) * sc / 100;
         lb.right = lb.left + ts.cx + 8 * sc / 100; lb.bottom = lb.top + ts.cy + 2 * sc / 100;
         SelectObject(dc, pillBr); SelectObject(dc, pillPen);
         RoundRect(dc, lb.left, lb.top, lb.right, lb.bottom, 6 * sc / 100, 6 * sc / 100);
@@ -5677,11 +6559,11 @@ static LRESULT CALLBACK cursor_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         EndPaint(h, &ps);
         return 0;
     }
-    if (m == WM_DESTROY) RemovePropW(h, L"sc");
+    if (m == WM_DESTROY) { RemovePropW(h, L"sc"); RemovePropW(h, L"shape"); RemovePropW(h, L"slice"); RemovePropW(h, L"slicex"); RemovePropW(h, L"sliceoy"); }
     return DefWindowProcW(h, m, wp, lp);
 }
 
-static HWND cursor_window(const char *id, const char *name) {
+static HWND cursor_window(const char *id, const char *name, const unsigned char *shapePtr, int isSlice, int sliceHx) {
     static int reg = 0;
     wchar_t wn[64];
     HDC dc = GetDC(g_mainForm);
@@ -5690,6 +6572,8 @@ static HWND cursor_window(const char *id, const char *name) {
     HGDIOBJ of = SelectObject(dc, f);
     SIZE ts;
     HWND h;
+    int offY = isSlice ? 28 : 0;
+    int slicePad = isSlice ? (6 * sc / 100) : 0;
     if (!reg) {
         WNDCLASSW wc; memset(&wc, 0, sizeof(wc));
         wc.lpfnWndProc = cursor_proc; wc.hInstance = g_hinst; wc.lpszClassName = L"FlimCursor";
@@ -5700,18 +6584,86 @@ static HWND cursor_window(const char *id, const char *name) {
     GetTextExtentPoint32W(dc, wn, (int)wcslen(wn), &ts);
     SelectObject(dc, of); DeleteObject(f);
     ReleaseDC(g_mainForm, dc);
+    int winH = isSlice ? (84 * sc / 100) : ((20 + 4) * sc / 100 + ts.cy);
     h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"FlimCursor", wn, WS_POPUP,
-                        0, 0, (12 + 8 + 2) * sc / 100 + ts.cx, (16 + 4) * sc / 100 + ts.cy, g_mainForm, NULL, g_hinst, NULL);
+                        0, 0, slicePad + (20 + 8 + 2) * sc / 100 + ts.cx, winH, g_mainForm, NULL, g_hinst, NULL);
     if (!h) return NULL;
     SetLayeredWindowAttributes(h, CUR_KEY, 0, LWA_COLORKEY);
     SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)cursor_color(id));
     SetPropW(h, L"sc", (HANDLE)(intptr_t)sc);
+    if (shapePtr) SetPropW(h, L"shape", (HANDLE)shapePtr);
+    if (isSlice) {
+        SetPropW(h, L"slice", (HANDLE)(intptr_t)1);
+        SetPropW(h, L"slicex", (HANDLE)(intptr_t)(sliceHx >= 0 ? sliceHx : 0));
+        SetPropW(h, L"sliceoy", (HANDLE)(intptr_t)offY);
+    }
     return h;
 }
 
 // Keep all canvas overlays below the HUD (g_netBar) and above FL Studio.
 static HWND overlay_z_after(void) {
     return (g_netBar && IsWindow(g_netBar) && IsWindowVisible(g_netBar)) ? g_netBar : HWND_TOP;
+}
+
+static int is_flim_overlay_wnd(HWND h) {
+    char cls[48];
+    if (!h) return 0;
+    if (h == g_netBar) return 1;
+    cls[0] = 0;
+    if (GetClassNameA(h, cls, sizeof(cls)) > 0 && strncmp(cls, "Flim", 4) == 0) return 1;
+    return 0;
+}
+
+// Clip a popup canvas overlay (zone fill, zone borders/tags) so FL Studio child/floating windows
+// above editorForm (e.g. Piano roll, Mixer, Plugins) paint cleanly IN FRONT of it.
+static void overlay_clip_for_editor(HWND ovWnd, HWND editorForm, int orgX, int orgY, int W, int H) {
+    HRGN rgn;
+    HWND parent, sib, top;
+    DWORD myPid = GetCurrentProcessId();
+    if (!ovWnd || !editorForm || W <= 0 || H <= 0) return;
+    rgn = CreateRectRgn(0, 0, W, H);
+    if (!rgn) return;
+
+    // 1. Subtract docked sibling FL forms above editorForm in the MDI client / main form Z-order.
+    parent = GetParent(editorForm);
+    if (parent) {
+        for (sib = GetWindow(editorForm, GW_HWNDPREV); sib; sib = GetWindow(sib, GW_HWNDPREV)) {
+            RECT sr;
+            if (!IsWindowVisible(sib) || is_flim_overlay_wnd(sib)) continue;
+            if (!GetWindowRect(sib, &sr)) continue;
+            int l = sr.left - orgX, t = sr.top - orgY, r = sr.right - orgX, b = sr.bottom - orgY;
+            if (l < 0) l = 0; if (t < 0) t = 0; if (r > W) r = W; if (b > H) b = H;
+            if (r > l && b > t) {
+                HRGN hole = CreateRectRgn(l, t, r, b);
+                if (hole) { CombineRgn(rgn, rgn, hole, RGN_DIFF); DeleteObject(hole); }
+            }
+        }
+    }
+
+    // 2. Subtract detached/floating FL Studio windows (and other foreground windows) above editorForm / g_mainForm.
+    {
+        HWND stopAt = parent ? g_mainForm : editorForm;
+        for (top = GetTopWindow(NULL); top && top != stopAt; top = GetWindow(top, GW_HWNDNEXT)) {
+            RECT sr;
+            DWORD pid = 0;
+            LONG_PTR ex;
+            if (!IsWindowVisible(top) || IsIconic(top) || is_flim_overlay_wnd(top)) continue;
+            ex = GetWindowLongPtrW(top, GWL_EXSTYLE);
+            if (ex & WS_EX_TRANSPARENT) continue;
+            GetWindowThreadProcessId(top, &pid);
+            if (pid != myPid) continue; // only clip sibling/detached FL windows (e.g. Piano Roll, Plugins, Mixer)
+            if (top == editorForm || IsChild(editorForm, top)) continue;
+            if (!GetWindowRect(top, &sr)) continue;
+            int l = sr.left - orgX, t = sr.top - orgY, r = sr.right - orgX, b = sr.bottom - orgY;
+            if (l < 0) l = 0; if (t < 0) t = 0; if (r > W) r = W; if (b > H) b = H;
+            if (r > l && b > t) {
+                HRGN hole = CreateRectRgn(l, t, r, b);
+                if (hole) { CombineRgn(rgn, rgn, hole, RGN_DIFF); DeleteObject(hole); }
+            }
+        }
+    }
+
+    if (!SetWindowRgn(ovWnd, rgn, TRUE)) DeleteObject(rgn);
 }
 
 // Main thread (net bar timer): place, show or hide every peer's arrow.
@@ -5724,21 +6676,28 @@ static void cursor_update(void) {
         POINT s;
         char pat[96], name[64];
         const char *p = NULL, *q;
+        int isMx = (c->w[0] == 'm' && c->w[1] == 'x');
+        int isCr = (c->w[0] == 'c' && c->w[1] == 'r');
+        int isPg = (c->w[0] == 'p' && c->w[1] == 'g');
+        int isAnchored = isMx || isCr || isPg;
         int pl = c->w[1] == 'l', why;
         static const char *const WHY[] = { "shown", "not connected / FL minimized", "not over a grid", "idle",
                                            "left", "other pattern / arrangement", "not in view", "covered" };
         sprintf_s(pat, sizeof(pat), "\"id\":\"%s\",\"name\":\"", c->id);
         why = !live ? 1 : !c->w[0] ? 2 : now - c->at >= CUR_STALE_MS ? 3 : !(p = strstr(g_peersJson, pat)) ? 4 :
-              c->p != (pl ? cur_arr() : cur_pat()) ? 5 : 0;
+              (!isAnchored && (g_bridgeOnlyMode || c->p != (pl ? cur_arr() : cur_pat()))) ? 5 : 0;
         if (!why) {
-            // Smooth exponential interpolation in song-space (~60 FPS) with zero sluggish lag.
+            // Smooth exponential interpolation (~60 FPS) with zero sluggish lag.
             if (!c->hasPos) { c->rx = (double)c->x; c->ry = (double)c->y; c->hasPos = 1; }
             else {
                 double dx = (double)c->x - c->rx, dy = (double)c->y - c->ry;
                 if (dx * dx + dy * dy < 4.0) { c->rx = (double)c->x; c->ry = (double)c->y; }
                 else { c->rx += dx * 0.42; c->ry += dy * 0.42; }
             }
-            int r = cur_to_screen(pl, (int)(c->rx + 0.5), (int)(c->ry + 0.5), &s);
+            int r = isMx ? mx_to_screen((int)(c->rx + 0.5), (int)(c->ry + 0.5), &s)
+                  : isCr ? cr_to_screen((int)(c->rx + 0.5), (int)(c->ry + 0.5), &s)
+                  : isPg ? pg_to_screen(c->p, (int)(c->rx + 0.5), (int)(c->ry + 0.5), &s)
+                         : cur_to_screen(pl, (int)(c->rx + 0.5), (int)(c->ry + 0.5), &s);
             why = r > 0 ? 0 : r == 0 ? 6 : 7;
         }
         if (why != c->why) { c->why = why; logmsg("CURSOR %s: %s", c->id, WHY[why]); }
@@ -5755,12 +6714,19 @@ static void cursor_update(void) {
             char disp[88];
             if (g_visualMode != 2 && c->act[0] && now - c->actAt < 2500)
                 sprintf_s(disp, sizeof(disp), "%s \xC2\xB7 %s", name, c->act);
-            else
+            else if (isMx && g_visualMode != 2) {
+                if (c->p == 0) sprintf_s(disp, sizeof(disp), "%s \xC2\xB7 Master", name);
+                else if (c->p > 0) sprintf_s(disp, sizeof(disp), "%s \xC2\xB7 Ins %d", name, c->p);
+                else strncpy_s(disp, sizeof(disp), name, _TRUNCATE);
+            } else
                 strncpy_s(disp, sizeof(disp), name, _TRUNCATE);
-            if (c->ov && strcmp(disp, c->name) != 0) { DestroyWindow(c->ov); c->ov = NULL; }   // renamed or activity tag changed
+            int wantSlice = (c->isSlice && c->drag) ? 1 : 0;
+            if (c->ov && (strcmp(disp, c->name) != 0 || c->drawnShapeHash != c->shapeHash || c->drawnSlice != wantSlice)) { DestroyWindow(c->ov); c->ov = NULL; }
             if (!c->ov) {
                 strncpy_s(c->name, sizeof(c->name), disp, _TRUNCATE);
-                if (!(c->ov = cursor_window(c->id, disp))) continue;
+                c->drawnShapeHash = c->shapeHash;
+                c->drawnSlice = wantSlice;
+                if (!(c->ov = cursor_window(c->id, disp, c->hasShape ? c->shape : NULL, wantSlice, c->shapeHx))) continue;
                 c->lastSx = -99999; c->lastSy = -99999;
             } else {
                 COLORREF wantClr = cursor_color(c->id);
@@ -5770,20 +6736,24 @@ static void cursor_update(void) {
                 }
             }
         }
-        if (s.x != c->lastSx || s.y != c->lastSy || !IsWindowVisible(c->ov)) {
-            c->lastSx = s.x; c->lastSy = s.y;
-            SetWindowPos(c->ov, overlay_z_after(), s.x, s.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        int sc = (int)(intptr_t)GetPropW(c->ov, L"sc");
+        if (sc <= 0) sc = 100;
+        int slicePad = c->drawnSlice ? (6 * sc / 100) : 0;
+        int drawX = c->hasShape ? (s.x - (c->shapeHx * sc / 100) - slicePad) : s.x;
+        int drawY = c->hasShape ? (s.y - ((c->shapeHy + (c->drawnSlice ? 28 : 0)) * sc / 100)) : s.y;
+        if (drawX != c->lastSx || drawY != c->lastSy || !IsWindowVisible(c->ov)) {
+            c->lastSx = drawX; c->lastSy = drawY;
+            SetWindowPos(c->ov, overlay_z_after(), drawX, drawY, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
     }
     LeaveCriticalSection(&g_netTextLock);
 }
 
-// ---- Phase 3: Visual Changes (Ease-out Glow + Ghost removals + Live Param Pill + Edge Radar) ----
+// ---- Phase 3: Visual Changes (Ease-out Glow + Ghost removals + Edge Radar) ----
 #define GLOW_MS       1600
 #define GLOW_GHOST_MS 1000
 #define GLOW_TAG_MS   1500
 #define GLOW_MAX      256
-#define PILL_MS       1500
 #define RADAR_MS      3000
 
 typedef struct {
@@ -5802,18 +6772,6 @@ static HBITMAP   g_glowBmp[2] = { NULL, NULL };
 static uint32_t *g_glowBits[2] = { NULL, NULL };
 static int       g_glowW[2] = { 0, 0 }, g_glowH[2] = { 0, 0 };
 static char      g_lastFrom[64];            // who sent the op being applied (recv thread)
-
-// Live Param Pill state (Knobs, Mixer, Plugins)
-typedef struct {
-    int active;
-    char who[32];
-    char target[48];
-    int pct;
-    COLORREF c;
-    DWORD at;
-} ParamPillState;
-static ParamPillState g_paramPill = { 0 };
-static HWND           g_paramPillWnd = NULL;
 
 // Edge Radar state (off-viewport peer edits, clickable to jump)
 typedef struct {
@@ -6082,154 +7040,72 @@ static void glow_paint(int pl, DWORD now) {
     }
 }
 
-// ---- Live Param Pill (Knobs, Mixer, Plugins) ----
+// ---- Human Param Label Cache (fed by official Python MIDI bridge) ----
+#define PLBL_CAP 32
+typedef struct { uint32_t id; char name[64]; char val[48]; DWORD at; } ParamLabelEntry;
+static ParamLabelEntry g_plbl[PLBL_CAP];
+static int g_plblNext = 0;
+
+static void on_bridge_param_label(uint32_t recId, const char *nameUtf8, const char *valUtf8) {
+    int i, slot = -1;
+    EnterCriticalSection(&g_netTextLock);
+    for (i = 0; i < PLBL_CAP; i++) if (g_plbl[i].id == recId && g_plbl[i].at) { slot = i; break; }
+    if (slot < 0) { slot = g_plblNext % PLBL_CAP; g_plblNext++; }
+    g_plbl[slot].id = recId;
+    strncpy_s(g_plbl[slot].name, sizeof(g_plbl[slot].name), nameUtf8 ? nameUtf8 : "", _TRUNCATE);
+    strncpy_s(g_plbl[slot].val, sizeof(g_plbl[slot].val), valUtf8 ? valUtf8 : "", _TRUNCATE);
+    g_plbl[slot].at = GetTickCount();
+    LeaveCriticalSection(&g_netTextLock);
+}
+
+static void param_human_label(uint32_t id, uint32_t v, char *out, int cap) {
+    out[0] = 0;
+    EnterCriticalSection(&g_netTextLock);
+    for (int i = 0; i < PLBL_CAP; i++) {
+        if (g_plbl[i].id == id && g_plbl[i].at) {
+            if (g_plbl[i].name[0] && g_plbl[i].val[0])
+                sprintf_s(out, (size_t)cap, "%s \xC2\xB7 %s", g_plbl[i].name, g_plbl[i].val);
+            else if (g_plbl[i].name[0])
+                strncpy_s(out, (size_t)cap, g_plbl[i].name, _TRUNCATE);
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_netTextLock);
+    if (out[0]) return;
+    if (IS_MUTE_ID(id)) sprintf_s(out, (size_t)cap, "Ins %u %s", (unsigned)(id & 0xFFFFF), v ? "On" : "Mute");
+    else if (id == REC_GLOBAL_FIRST + 5) sprintf_s(out, (size_t)cap, "BPM %.1f", (double)v / 1000.0);
+    else if (id >= 0x70000000u) {
+        uint32_t rel = id - 0x70000000u;
+        uint32_t sub = rel & 0x3FFFFFu;
+        int tr = (int)(rel >> 22);
+        if (sub == 0x1fc0) sprintf_s(out, (size_t)cap, "Ins %d Vol", tr);
+        else if (sub == 0x1fc1) sprintf_s(out, (size_t)cap, "Ins %d Pan", tr);
+        else if (sub == 0x1fc2) sprintf_s(out, (size_t)cap, "Ins %d Stereo", tr);
+        else sprintf_s(out, (size_t)cap, "FX Param #%u", (unsigned)((id & 0xFFFFu) - REC_PLUG_FIRST));
+    } else if (id < REC_GLOBAL_FIRST) {
+        uint32_t sub = id & 0xFFFFu;
+        if (sub == 0) strcpy_s(out, (size_t)cap, "Channel Vol");
+        else if (sub == 1) strcpy_s(out, (size_t)cap, "Channel Pan");
+        else if (sub == 7) strcpy_s(out, (size_t)cap, v ? "Channel On" : "Channel Mute");
+        else if (sub == 8) sprintf_s(out, (size_t)cap, "Route Ins %u", (unsigned)v);
+        else sprintf_s(out, (size_t)cap, "Param #%u", (unsigned)(sub - REC_PLUG_FIRST));
+    }
+}
+
+static void glow_param_ex(uint32_t id, COLORREF c, const char *fromId, const char *labelUtf8);
+
 static void param_pill_record(uint32_t id, uint32_t v, const char *fromId, COLORREF clr) {
-    char who[32] = "", target[48] = "";
-    int pct = 0;
-    if (IS_MUTE_ID(id)) return;
+    char lbl[96] = "", who[32] = "", full[128] = "";
     if (fromId && fromId[0]) {
-        peer_name(fromId, who, sizeof(who));
         peer_note_activity(fromId, "param");
+        peer_name(fromId, who, sizeof(who));
     }
-    if (!who[0]) strcpy_s(who, sizeof(who), "Peer");
-
-    if (id < 0x40000000u) {
-        int ch = (int)(id >> 16) + 1;
-        uint32_t sub = id & 0xFFFFu;
-        if (sub == 0) sprintf_s(target, sizeof(target), "Canal %d · Vol", ch);
-        else if (sub == 1) sprintf_s(target, sizeof(target), "Canal %d · Pan", ch);
-        else if (sub >= REC_PLUG_FIRST) sprintf_s(target, sizeof(target), "Canal %d · Plugin", ch);
-        else sprintf_s(target, sizeof(target), "Canal %d · Param", ch);
-    } else if (id >= 0x70000000u) {
-        uint32_t ts = (id - 0x70000000u) >> 16;
-        int trk = (int)(ts >> 6);
-        int sl = (int)(ts & 63);
-        uint32_t sub = id & 0xFFFFu;
-        if (sub < REC_PLUG_FIRST) {
-            if (trk == 0) strcpy_s(target, sizeof(target), "Master · Mixer");
-            else sprintf_s(target, sizeof(target), "Mixer %d", trk);
-        } else {
-            if (trk == 0) sprintf_s(target, sizeof(target), "Master · FX %d", sl + 1);
-            else sprintf_s(target, sizeof(target), "Mixer %d · FX %d", trk, sl + 1);
-        }
-    } else {
-        strcpy_s(target, sizeof(target), "Projeto · Param");
-    }
-
-    if (v <= 12800u) pct = (int)((v * 100u) / 12800u);
-    else if (v <= 16384u) pct = (int)((v * 100u) / 16384u);
-    else if (v <= 65536u) pct = (int)((v * 100u) / 65536u);
-    else pct = (int)(v % 101u);
-    if (pct < 0) pct = 0; if (pct > 100) pct = 100;
-
-    EnterCriticalSection(&g_netTextLock);
-    g_paramPill.active = 1;
-    strncpy_s(g_paramPill.who, sizeof(g_paramPill.who), who, _TRUNCATE);
-    strncpy_s(g_paramPill.target, sizeof(g_paramPill.target), target, _TRUNCATE);
-    g_paramPill.pct = pct;
-    g_paramPill.c = clr;
-    g_paramPill.at = GetTickCount();
-    LeaveCriticalSection(&g_netTextLock);
-}
-
-static LRESULT CALLBACK param_pill_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
-    if (m == WM_NCHITTEST) return HTTRANSPARENT;
-    if (m == WM_ERASEBKGND) return 1;
-    if (m == WM_PAINT) {
-        PAINTSTRUCT ps;
-        HDC dc = BeginPaint(h, &ps);
-        RECT rc; GetClientRect(h, &rc);
-        ParamPillState st;
-        EnterCriticalSection(&g_netTextLock);
-        st = g_paramPill;
-        LeaveCriticalSection(&g_netTextLock);
-        HBRUSH bg = CreateSolidBrush(RGB(0x1C, 0x21, 0x27));
-        HPEN pen = CreatePen(PS_SOLID, 1, RGB(0x3B, 0x44, 0x50));
-        HGDIOBJ ob = SelectObject(dc, bg), op = SelectObject(dc, pen);
-        RoundRect(dc, 0, 0, rc.right, rc.bottom, 8, 8);
-        SelectObject(dc, ob); SelectObject(dc, op);
-        DeleteObject(bg); DeleteObject(pen);
-
-        // Author color dot
-        HBRUSH dot = CreateSolidBrush(st.c);
-        HPEN dpen = CreatePen(PS_SOLID, 1, st.c);
-        ob = SelectObject(dc, dot); op = SelectObject(dc, dpen);
-        Ellipse(dc, 10, 9, 18, 17);
-        SelectObject(dc, ob); SelectObject(dc, op);
-        DeleteObject(dot); DeleteObject(dpen);
-
-        // Text: "Alex · Mixer 4 · 74%"
-        char line[128];
-        wchar_t wline[128];
-        sprintf_s(line, sizeof(line), "%s \xC2\xB7 %s: %d%%", st.who, st.target, st.pct);
-        MultiByteToWideChar(CP_UTF8, 0, line, -1, wline, 128);
-        HFONT f = CreateFontW(-12, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-        HGDIOBJ of = SelectObject(dc, f);
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, RGB(0xEA, 0xEE, 0xF4));
-        RECT tr = { 24, 5, rc.right - 10, 22 };
-        DrawTextW(dc, wline, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        SelectObject(dc, of); DeleteObject(f);
-
-        // Live animated progress bar
-        RECT barBg = { 10, rc.bottom - 8, rc.right - 10, rc.bottom - 4 };
-        HBRUSH bbg = CreateSolidBrush(RGB(0x2B, 0x33, 0x3D));
-        FillRect(dc, &barBg, bbg); DeleteObject(bbg);
-        int fillW = (barBg.right - barBg.left) * st.pct / 100;
-        if (fillW > 0) {
-            RECT barFg = { barBg.left, barBg.top, barBg.left + fillW, barBg.bottom };
-            HBRUSH bfg = CreateSolidBrush(st.c);
-            FillRect(dc, &barFg, bfg); DeleteObject(bfg);
-        }
-        EndPaint(h, &ps);
-        return 0;
-    }
-    return DefWindowProcW(h, m, wp, lp);
-}
-
-static void param_pill_update(DWORD now) {
-    ParamPillState st;
-    EnterCriticalSection(&g_netTextLock);
-    st = g_paramPill;
-    LeaveCriticalSection(&g_netTextLock);
-    if (g_visualMode == 2 || !st.active || now - st.at >= PILL_MS ||
-        g_netState != NET_ON || !g_mainForm || IsIconic(g_mainForm)) {
-        if (g_paramPillWnd && IsWindowVisible(g_paramPillWnd)) ShowWindow(g_paramPillWnd, SW_HIDE);
-        return;
-    }
-    static int reg = 0;
-    if (!reg) {
-        WNDCLASSW wc; memset(&wc, 0, sizeof(wc));
-        wc.lpfnWndProc = param_pill_proc; wc.hInstance = g_hinst; wc.lpszClassName = L"FlimParamPill";
-        RegisterClassW(&wc);
-        reg = 1;
-    }
-    if (!g_paramPillWnd) {
-        g_paramPillWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                                         L"FlimParamPill", L"", WS_POPUP, 0, 0, 260, 34,
-                                         g_mainForm, NULL, g_hinst, NULL);
-    }
-    if (!g_paramPillWnd) return;
-    RECT fl;
-    if (!GetWindowRect(g_mainForm, &fl)) return;
-    int W = 264, H = 34;
-    int x = fl.right - W - 18;
-    int y = fl.top + 48;
-    if (g_netBar && IsWindowVisible(g_netBar)) {
-        RECT br;
-        if (GetWindowRect(g_netBar, &br)) {
-            x = br.right - W;
-            y = br.bottom + 6;
-        }
-    }
-    DWORD age = now - st.at;
-    int alpha = (g_visualMode == 1) ? 190 : 235;
-    if (age > PILL_MS - 300) alpha = alpha * (int)(PILL_MS - age) / 300;
-    if (alpha < 10) alpha = 10;
-    SetLayeredWindowAttributes(g_paramPillWnd, 0, (BYTE)alpha, LWA_ALPHA);
-    SetWindowPos(g_paramPillWnd, overlay_z_after(), x, y, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    InvalidateRect(g_paramPillWnd, NULL, FALSE);
+    flim_midi_bridge_request_param_label(id, v);
+    param_human_label(id, v, lbl, sizeof(lbl));
+    if (who[0] && lbl[0]) sprintf_s(full, sizeof(full), "%s \xC2\xB7 %s", who, lbl);
+    else if (lbl[0]) strncpy_s(full, sizeof(full), lbl, _TRUNCATE);
+    else strncpy_s(full, sizeof(full), who, _TRUNCATE);
+    glow_param_ex(id, clr, fromId, full);
 }
 
 // ---- Edge Radar (clickable off-viewport peer edit alert) ----
@@ -6346,10 +7222,16 @@ static void radar_update(DWORD now) {
     InvalidateRect(g_radarWnd, NULL, FALSE);
 }
 
-// Knobs: subtle frame highlight (suppressed in Modo Foco; paired with Live Param Pill)
+// Knobs & Plugins: colored border + pulsing knob ring anchored at peer click point + human label badge
 #define FRAME_MAX   8
 #define CHAN_FORM   0xb8          // channel / mixer slot object: its plugin window (TPluginForm)
-typedef struct { HWND target, ov; COLORREF c; DWORD at; } FrameGlow;
+typedef struct {
+    HWND target, ov;
+    COLORREF c;
+    DWORD at;
+    int hasRing, ringX, ringY; // normalized 0..10000 inside target client area
+    char label[128];
+} FrameGlow;
 static FrameGlow g_frame[FRAME_MAX];
 
 static HWND form_hwnd(void *obj) {
@@ -6366,32 +7248,79 @@ static BOOL CALLBACK find_form_cb(HWND h, LPARAM lp) {
     if (IsWindowVisible(h) && wnd_class_is(h, (const char *)a[0])) { a[1] = h; return FALSE; }
     return TRUE;
 }
+static BOOL CALLBACK find_form_top_cb(HWND h, LPARAM lp) {
+    void **a = (void **)lp;
+    DWORD pid = 0;
+    if (!IsWindowVisible(h) || IsIconic(h)) return TRUE;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != GetCurrentProcessId()) return TRUE;
+    if (wnd_class_is(h, (const char *)a[0])) { a[1] = h; return FALSE; }
+    return TRUE;
+}
 static HWND find_form(const char *cls) {
     void *a[2];
     a[0] = (void *)cls; a[1] = NULL;
     if (g_mainForm) EnumChildWindows(g_mainForm, find_form_cb, (LPARAM)a);
+    if (!a[1]) EnumWindows(find_form_top_cb, (LPARAM)a);
     return (HWND)a[1];
 }
 
-static void glow_param(uint32_t id, COLORREF c) {
+static void glow_param_ex(uint32_t id, COLORREF c, const char *fromId, const char *labelUtf8) {
     HWND h = NULL;
     int i, k = -1;
     DWORD now = GetTickCount();
+    int ringOn = 0, rx = 0, ry = 0;
     if (g_visualMode == 2) return;
-    if (IS_MUTE_ID(id) || (id >= 0x40000000u && id < 0x70000000u)) return;   // mute bits, tempo etc.
-    if (id < 0x40000000u) {
-        h = form_hwnd(chan_obj((int)(id >> 16)));
-        if (!h && (id & 0xFFFF) < REC_PLUG_FIRST) h = find_form("TStepSeqForm");
+    if (id >= 0x40000000u && id < 0x70000000u) return; // global tempo/pitch
+    if (IS_MUTE_ID(id)) {
+        h = find_form("TFXForm");
+    } else if (id < 0x40000000u) {
+        int ch = (int)(id >> 16);
+        if (!g_bridgeOnlyMode) h = form_hwnd(chan_obj(ch));
+        if (!h && (id & 0xFFFF) < REC_PLUG_FIRST) {
+            h = find_form("TStepSeqForm");
+        }
     } else {
         int un, t, sl;
-        if (unit_of_id(id, &un, &t, &sl)) h = form_hwnd(fx_obj(t, sl));
-        if (!h) h = find_form("TFXForm");
+        if (!g_bridgeOnlyMode && unit_of_id(id, &un, &t, &sl)) h = form_hwnd(fx_obj(t, sl));
+        if (!h) {
+            h = find_form("TFXForm");
+        }
+    }
+    // Check if peer has an active cursor/click anchor inside a plugin or mixer window
+    if (fromId && fromId[0]) {
+        EnterCriticalSection(&g_netTextLock);
+        for (i = 0; i < g_ncur; i++) {
+            if (strcmp(g_cur[i].id, fromId) == 0 && (now - g_cur[i].at) < 2500) {
+                int isPg = (g_cur[i].w[0] == 'p' && g_cur[i].w[1] == 'g');
+                int isMx = (g_cur[i].w[0] == 'm' && g_cur[i].w[1] == 'x');
+                if (isPg && (!h || !wnd_class_is(h, "TPluginForm"))) {
+                    HWND pf = find_plugin_form_by_hash(g_cur[i].p);
+                    if (pf) h = pf;
+                }
+                if ((isPg && h && wnd_class_is(h, "TPluginForm")) || (isMx && h && wnd_class_is(h, "TFXForm"))) {
+                    ringOn = 1;
+                    rx = g_cur[i].hasAnchor ? g_cur[i].anchorX : g_cur[i].x;
+                    ry = g_cur[i].hasAnchor ? g_cur[i].anchorY : g_cur[i].y;
+                }
+                break;
+            }
+        }
+        LeaveCriticalSection(&g_netTextLock);
     }
     if (!h) return;
     for (i = 0; i < FRAME_MAX; i++) if (g_frame[i].target == h) { k = i; break; }
     if (k < 0) for (i = 0; i < FRAME_MAX; i++) if (!g_frame[i].target || now - g_frame[i].at >= GLOW_MS) { k = i; break; }
     if (k < 0) return;
-    g_frame[k].target = h; g_frame[k].c = c; g_frame[k].at = now;
+    g_frame[k].target = h;
+    g_frame[k].c = c;
+    g_frame[k].at = now;
+    if (ringOn) { g_frame[k].hasRing = 1; g_frame[k].ringX = rx; g_frame[k].ringY = ry; }
+    if (labelUtf8 && labelUtf8[0]) strncpy_s(g_frame[k].label, sizeof(g_frame[k].label), labelUtf8, _TRUNCATE);
+}
+
+static void glow_param(uint32_t id, COLORREF c) {
+    glow_param_ex(id, c, NULL, NULL);
 }
 
 static void frame_paint(FrameGlow *f, DWORD now) {
@@ -6440,12 +7369,42 @@ static void frame_paint(FrameGlow *f, DWORD now) {
     memset(px, 0, (size_t)W * (size_t)H * 4);
     for (y = 0; y < H; y++)
         for (x = 0; x < W; x++) {
-            int edge = x < 2 || y < 2 || x >= W - 2 || y >= H - 2;
+            int edge = x < 3 || y < 3 || x >= W - 3 || y >= H - 3;
             if (!edge) continue;
             int aa = a > 255 ? 255 : a;
             px[(size_t)y * W + x] = ((uint32_t)aa << 24) | ((uint32_t)(GetRValue(f->c) * aa / 255) << 16) |
                                     ((uint32_t)(GetGValue(f->c) * aa / 255) << 8) | (uint32_t)(GetBValue(f->c) * aa / 255);
         }
+    // Pulsing concentric knob ring locked at peer's click/drag point inside plugin or mixer
+    if (f->hasRing && g_visualMode != 2) {
+        RECT crc;
+        if (GetClientRect(f->target, &crc) && crc.right > 0 && crc.bottom > 0) {
+            POINT kp = { (int)(((long long)f->ringX * crc.right) / 10000),
+                         (int)(((long long)f->ringY * crc.bottom) / 10000) };
+            ClientToScreen(f->target, &kp);
+            int cx = kp.x - r.left, cy = kp.y - r.top;
+            double t = (double)(now - f->at) / (double)GLOW_MS;
+            double ease = (1.0 - t) * (1.0 - t);
+            double ringR1 = 15.0 + 9.0 * t;
+            double ringR2 = 9.0 + 3.0 * sin(t * 9.42);
+            int x0 = cx - 28, x1 = cx + 28, y0 = cy - 28, y1 = cy + 28;
+            if (x0 < 3) x0 = 3; if (y0 < 3) y0 = 3;
+            if (x1 > W - 4) x1 = W - 4; if (y1 > H - 4) y1 = H - 4;
+            for (y = y0; y <= y1; y++) {
+                for (x = x0; x <= x1; x++) {
+                    double d = sqrt((double)((x - cx) * (x - cx) + (y - cy) * (y - cy)));
+                    int aa = 0;
+                    if (fabs(d - ringR1) <= 1.8) aa = (int)(175.0 * ease);
+                    else if (fabs(d - ringR2) <= 1.5) aa = (int)(220.0 * ease);
+                    if (aa > 0) {
+                        if (aa > 255) aa = 255;
+                        px[(size_t)y * W + x] = ((uint32_t)aa << 24) | ((uint32_t)(GetRValue(f->c) * aa / 255) << 16) |
+                                                ((uint32_t)(GetGValue(f->c) * aa / 255) << 8) | (uint32_t)(GetBValue(f->c) * aa / 255);
+                    }
+                }
+            }
+        }
+    }
     for (lvl = f->target; lvl && lvl != GetDesktopWindow(); lvl = GetAncestor(lvl, GA_PARENT))
         for (above = GetWindow(lvl, GW_HWNDPREV); above; above = GetWindow(above, GW_HWNDPREV)) {
             RECT ar;
@@ -6457,6 +7416,43 @@ static void frame_paint(FrameGlow *f, DWORD now) {
         }
     {
         HGDIOBJ ob = SelectObject(mdc, bmp);
+        // Subtle top-right human label badge inside the frame (e.g. "Mateus · Cutoff · 1.2 kHz")
+        if (f->label[0] && W > 140 && H > 40) {
+            wchar_t wlbl[128];
+            MultiByteToWideChar(CP_UTF8, 0, f->label, -1, wlbl, 128);
+            HFONT hf = CreateFontW(-12, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                                   CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            HGDIOBJ of = SelectObject(mdc, hf);
+            SIZE ts = { 0, 0 };
+            GetTextExtentPoint32W(mdc, wlbl, (int)wcslen(wlbl), &ts);
+            int bw = ts.cx + 18;
+            if (bw > W - 20) bw = W - 20;
+            int bx = (W - bw) / 2, by = 6, bh = 22;
+            if (bx >= 6 && bw > 24) {
+                for (y = by; y < by + bh && y < H; y++) {
+                    for (x = bx; x < bx + bw && x < W; x++) {
+                        int bdr = (x == bx || y == by || x == bx + bw - 1 || y == by + bh - 1);
+                        int aa = bdr ? 235 : 210;
+                        COLORREF bc = bdr ? f->c : RGB(0x16, 0x1A, 0x20);
+                        px[(size_t)y * W + x] = ((uint32_t)aa << 24) | ((uint32_t)(GetRValue(bc) * aa / 255) << 16) |
+                                                ((uint32_t)(GetGValue(bc) * aa / 255) << 8) | (uint32_t)(GetBValue(bc) * aa / 255);
+                    }
+                }
+                SetBkMode(mdc, TRANSPARENT);
+                SetTextColor(mdc, RGB(0xF2, 0xF5, 0xFA));
+                RECT tr = { bx + 8, by, bx + bw - 6, by + bh };
+                DrawTextW(mdc, wlbl, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                // Fix GDI zeroed alpha on text pixels inside the badge
+                for (y = by + 1; y < by + bh - 1 && y < H; y++) {
+                    for (x = bx + 1; x < bx + bw - 1 && x < W; x++) {
+                        uint32_t p = px[(size_t)y * W + x];
+                        if ((p >> 24) == 0 && (p & 0xFFFFFFu) != 0) px[(size_t)y * W + x] = 0xFF000000u | p;
+                    }
+                }
+            }
+            SelectObject(mdc, of);
+            DeleteObject(hf);
+        }
         POINT src = { 0, 0 };
         BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
         org.x = r.left; org.y = r.top; sz.cx = W; sz.cy = H;
@@ -6475,7 +7471,6 @@ static void glow_update(void) {
     int i;
     glow_paint(0, now);
     glow_paint(1, now);
-    param_pill_update(now);
     radar_update(now);
     for (i = 0; i < FRAME_MAX; i++) frame_paint(&g_frame[i], now);
 }
@@ -6670,10 +7665,19 @@ static void on_coop_fx(const char *m) {
     } else if (strcmp(kind, "transport") == 0) {
         if (g_syncPlayEnabled && g_mainForm) {
             int wantPlay = strstr(m, "\"playing\":true") != NULL ? 1 : 0;
-            g_syncPlaySuppressUntil = GetTickCount() + 500;
+            int wantMode = -1, wantPos = -1;
+            const char *mend = m + strlen(m);
+            int_after(m, mend, "\"mode\":", &wantMode);
+            int_after(m, mend, "\"pos\":", &wantPos);
+            g_syncPlaySuppressUntil = GetTickCount() + 550;
             InterlockedExchange(&g_syncPlayLocalState, wantPlay);
-            PostMessageW(g_mainForm, WM_KEYDOWN, VK_SPACE, 0x00390001);
-            PostMessageW(g_mainForm, WM_KEYUP, VK_SPACE, (LPARAM)0xC0390001u);
+            if (flim_midi_bridge_is_ready()) {
+                flim_midi_bridge_apply_transport(wantPlay, wantMode, wantPos);
+                logmsg("MIDI_BRIDGE: RX transport playing=%d mode=%d pos=%d", wantPlay, wantMode, wantPos);
+            } else {
+                PostMessageW(g_mainForm, WM_KEYDOWN, VK_SPACE, 0x00390001);
+                PostMessageW(g_mainForm, WM_KEYUP, VK_SPACE, (LPARAM)0xC0390001u);
+            }
             {
                 char hb[96];
                 sprintf_s(hb, sizeof(hb), "Sync Play: %s deu %s", by[0] ? by : "Peer", wantPlay ? "Play" : "Pause");
@@ -6683,34 +7687,41 @@ static void on_coop_fx(const char *m) {
     }
 }
 
+static HWND g_followBorderWnd = NULL;
+
+static void fx_hide_all_windows(void) {
+    if (g_noteDelWnd && IsWindowVisible(g_noteDelWnd)) ShowWindow(g_noteDelWnd, SW_HIDE);
+    if (g_zoneDelWnd && IsWindowVisible(g_zoneDelWnd)) ShowWindow(g_zoneDelWnd, SW_HIDE);
+    if (g_zoneFillWnd && IsWindowVisible(g_zoneFillWnd)) ShowWindow(g_zoneFillWnd, SW_HIDE);
+    if (g_ppWnd[0] && IsWindowVisible(g_ppWnd[0])) ShowWindow(g_ppWnd[0], SW_HIDE);
+    if (g_ppWnd[1] && IsWindowVisible(g_ppWnd[1])) ShowWindow(g_ppWnd[1], SW_HIDE);
+    if (g_radarWnd && IsWindowVisible(g_radarWnd)) ShowWindow(g_radarWnd, SW_HIDE);
+    if (g_followBorderWnd && IsWindowVisible(g_followBorderWnd)) ShowWindow(g_followBorderWnd, SW_HIDE);
+}
+
 static void fx_reset(void) {
     EnterCriticalSection(&g_netTextLock);
     g_nFxPings = 0;
     g_nFxCChats = 0;
     g_localMissingVsts[0] = 0;
     g_vstBannerDismissed = 0;
+    g_radar.active = 0;
+    g_followPeerId[0] = 0;
     LeaveCriticalSection(&g_netTextLock);
     g_noteHoverId[0] = g_noteHoverId[1] = -1;
     g_noteDelWantId[0] = g_noteDelWantId[1] = -1;
     g_noteDelId = -1;
-    if (g_noteDelWnd && IsWindowVisible(g_noteDelWnd)) ShowWindow(g_noteDelWnd, SW_HIDE);
     g_zoneDelWantId[0] = g_zoneDelWantId[1] = -1;
     g_zoneDelId = -1;
     g_zoneDelHover = 0;
     memset(&g_zoneDrag, 0, sizeof(g_zoneDrag));
     InterlockedExchange(&g_zoneFlashId, 0);
     g_zoneFlashUntil = 0;
-    g_followPeerId[0] = 0;
-    EnterCriticalSection(&g_netTextLock);
-    g_paramPill.active = 0;
-    g_radar.active = 0;
-    LeaveCriticalSection(&g_netTextLock);
-    if (g_zoneDelWnd && IsWindowVisible(g_zoneDelWnd)) ShowWindow(g_zoneDelWnd, SW_HIDE);
-    if (g_zoneFillWnd && IsWindowVisible(g_zoneFillWnd)) ShowWindow(g_zoneFillWnd, SW_HIDE);
-    if (g_ppWnd[0] && IsWindowVisible(g_ppWnd[0])) ShowWindow(g_ppWnd[0], SW_HIDE);
-    if (g_ppWnd[1] && IsWindowVisible(g_ppWnd[1])) ShowWindow(g_ppWnd[1], SW_HIDE);
-    if (g_paramPillWnd && IsWindowVisible(g_paramPillWnd)) ShowWindow(g_paramPillWnd, SW_HIDE);
-    if (g_radarWnd && IsWindowVisible(g_radarWnd)) ShowWindow(g_radarWnd, SW_HIDE);
+    // Never call ShowWindow synchronously from netThread (risks AB-BA deadlock with main thread).
+    if (!g_mainWnd || GetWindowThreadProcessId(g_mainWnd, NULL) == GetCurrentThreadId())
+        fx_hide_all_windows();
+    else
+        InterlockedExchange(&g_fxHidePending, 1);
 }
 
 static void fx_cleanup_windows(void) {
@@ -6722,8 +7733,14 @@ static void fx_cleanup_windows(void) {
     if (g_zoneFillBmp) { DeleteObject(g_zoneFillBmp); g_zoneFillBmp = NULL; g_zoneFillBits = NULL; }
     if (g_zoneFillDC) { DeleteDC(g_zoneFillDC); g_zoneFillDC = NULL; }
     g_zoneFillW = g_zoneFillH = 0;
-    if (g_paramPillWnd) { DestroyWindow(g_paramPillWnd); g_paramPillWnd = NULL; }
     if (g_radarWnd) { DestroyWindow(g_radarWnd); g_radarWnd = NULL; }
+    if (g_followBorderWnd) { DestroyWindow(g_followBorderWnd); g_followBorderWnd = NULL; }
+    for (i = 0; i < FRAME_MAX; i++) {
+        if (g_frame[i].ov) { DestroyWindow(g_frame[i].ov); g_frame[i].ov = NULL; }
+    }
+    for (i = 0; i < g_ncur; i++) {
+        if (g_cur[i].ov) { DestroyWindow(g_cur[i].ov); g_cur[i].ov = NULL; }
+    }
     for (i = 0; i < 2; i++) {
         if (g_glowWnd[i]) { DestroyWindow(g_glowWnd[i]); g_glowWnd[i] = NULL; }
         if (g_glowBmp[i]) { DeleteObject(g_glowBmp[i]); g_glowBmp[i] = NULL; g_glowBits[i] = NULL; }
@@ -6871,6 +7888,7 @@ static void fx_zone_jump(int scope, int arr, int pat, int barStart, int trackSta
     (void)arr;
     if (scope == FLIM_ZONE_PAT) {
         char hb[64];
+        if (pat >= 1) flim_midi_bridge_jump_pattern(pat);
         sprintf_s(hb, sizeof(hb), "Zona travada no Pattern %d", pat);
         fl_hint(hb);
         return;
@@ -6956,15 +7974,21 @@ static int fx_get_peer_loc(const char *peerId, char *outBuf, int cap) {
     EnterCriticalSection(&g_netTextLock);
     for (i = 0; i < g_ncur; i++) {
         if (strcmp(g_cur[i].id, peerId) == 0 && g_cur[i].w[0] && now - g_cur[i].at < CUR_STALE_MS) {
-            int bar = g_cur[i].x >= 0 ? (g_cur[i].x / 384 + 1) : 1;
-            if (g_cur[i].w[1] == 'l') {
-                int trk = g_cur[i].y / 100;
-                if (trk >= 1 && trk <= PL_TRK_MAX)
-                    sprintf_s(outBuf, cap, "Playlist \xC2\xB7 Trk %d \xC2\xB7 c.%d", trk, bar);
-                else
-                    sprintf_s(outBuf, cap, "Playlist \xC2\xB7 c.%d", bar);
+            if (g_cur[i].w[0] == 'm' && g_cur[i].w[1] == 'x') {
+                if (g_cur[i].p == 0) sprintf_s(outBuf, cap, "Mixer \xC2\xB7 Master");
+                else if (g_cur[i].p > 0) sprintf_s(outBuf, cap, "Mixer \xC2\xB7 Ins %d", g_cur[i].p);
+                else sprintf_s(outBuf, cap, "Mixer");
             } else {
-                sprintf_s(outBuf, cap, "Piano Roll \xC2\xB7 Pat %d \xC2\xB7 c.%d", g_cur[i].p, bar);
+                int bar = g_cur[i].x >= 0 ? (g_cur[i].x / 384 + 1) : 1;
+                if (g_cur[i].w[1] == 'l') {
+                    int trk = g_cur[i].y / 100;
+                    if (trk >= 1 && trk <= PL_TRK_MAX)
+                        sprintf_s(outBuf, cap, "Playlist \xC2\xB7 Trk %d \xC2\xB7 c.%d", trk, bar);
+                    else
+                        sprintf_s(outBuf, cap, "Playlist \xC2\xB7 c.%d", bar);
+                } else {
+                    sprintf_s(outBuf, cap, "Piano Roll \xC2\xB7 Pat %d \xC2\xB7 c.%d", g_cur[i].p, bar);
+                }
             }
             found = 1;
             break;
@@ -6983,32 +8007,85 @@ static int fx_get_peer_loc(const char *peerId, char *outBuf, int cap) {
     return found;
 }
 
+static int fx_get_peer_activity(const char *peerId, char *outAct, int cap) {
+    int lvl = 0;
+    DWORD now = GetTickCount();
+    if (outAct && cap > 0) outAct[0] = 0;
+    if (!peerId || !peerId[0]) return 0;
+    EnterCriticalSection(&g_netTextLock);
+    for (int i = 0; i < g_ncur; i++) {
+        if (strcmp(g_cur[i].id, peerId) == 0) {
+            if (g_cur[i].act[0] && strcmp(g_cur[i].act, "jam") == 0 && (now - g_cur[i].actAt) < 1500) {
+                lvl = 2;
+                if (outAct && cap > 0) strncpy_s(outAct, (size_t)cap, "jam", _TRUNCATE);
+            } else if ((g_cur[i].act[0] && (now - g_cur[i].actAt) < 2500) || (now - g_cur[i].at) < 2000) {
+                lvl = 1;
+                if (outAct && cap > 0) strncpy_s(outAct, (size_t)cap, g_cur[i].act, _TRUNCATE);
+            }
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_netTextLock);
+    return lvl;
+}
+
 static void fx_jump_peer(const char *peerId) {
-    int i, found = 0, pl = 1, ctx = 0, tick = 0, track = 1;
-    char who[32] = "";
+    int i, found = 0, ctx = 0, tick = 0, track = 1;
+    char wkind[4] = "", who[32] = "";
     if (!peerId || !peerId[0]) return;
     peer_name(peerId, who, sizeof(who));
     EnterCriticalSection(&g_netTextLock);
     for (i = 0; i < g_ncur; i++) {
         if (strcmp(g_cur[i].id, peerId) == 0 && g_cur[i].w[0]) {
-            pl = (g_cur[i].w[1] == 'l') ? 1 : 0;
+            wkind[0] = g_cur[i].w[0]; wkind[1] = g_cur[i].w[1]; wkind[2] = 0;
             ctx = g_cur[i].p;
             tick = g_cur[i].x;
-            track = pl ? (g_cur[i].y / 100) : 1;
+            track = (wkind[1] == 'l') ? (g_cur[i].y / 100) : 1;
             found = 1;
             break;
         }
     }
     LeaveCriticalSection(&g_netTextLock);
     if (!found) {
-        char loc[64] = "";
+        char loc[96] = "";
         if (fx_get_peer_loc(peerId, loc, sizeof(loc))) {
-            char hb[128];
+            char hb[160];
             sprintf_s(hb, sizeof(hb), "%s esta em: %s", who[0] ? who : "Produtor", loc);
             fl_hint(hb);
         } else {
             fl_hint("Produtor nao esta com o cursor em um editor no momento");
         }
+        return;
+    }
+    if (strcmp(wkind, "mx") == 0) {
+        flim_midi_bridge_focus_window(0);
+        if (ctx >= 0) flim_midi_bridge_focus_mixer(ctx, -1);
+        return;
+    }
+    if (strcmp(wkind, "cr") == 0) {
+        flim_midi_bridge_focus_window(1);
+        if (ctx >= 0) flim_midi_bridge_focus_channel(ctx, 0);
+        return;
+    }
+    if (strcmp(wkind, "pg") == 0) {
+        HWND pf = find_plugin_form_by_hash(ctx);
+        if (pf) {
+            SetWindowPos(pf, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            return;
+        }
+        char loc[96] = "";
+        if (fx_get_peer_loc(peerId, loc, sizeof(loc))) {
+            char hb[160];
+            sprintf_s(hb, sizeof(hb), "%s esta em: %s (abra o plugin para ver o cursor)", who[0] ? who : "Produtor", loc);
+            fl_hint(hb);
+        }
+        return;
+    }
+    int pl = (wkind[1] == 'l') ? 1 : 0;
+    flim_midi_bridge_focus_window(pl ? 2 : 3);
+    if (!pl && ctx >= 1) flim_midi_bridge_jump_pattern(ctx);
+    if (g_bridgeOnlyMode) {
+        if (pl && track >= 1) flim_midi_bridge_scroll_playlist(track);
         return;
     }
     fx_jump_to(pl, ctx, tick, track);
@@ -7029,74 +8106,244 @@ static void fx_toggle_follow_peer(const char *peerId) {
     fx_jump_peer(peerId);
 }
 
+static void follow_border_update(int active, COLORREF clr) {
+    static int lastActive = 0;
+    static COLORREF lastClr = 0;
+    static RECT lastRc = {0};
+    if (!active || !g_mainForm || IsIconic(g_mainForm) || g_netState != NET_ON) {
+        if (g_followBorderWnd && IsWindowVisible(g_followBorderWnd)) ShowWindow(g_followBorderWnd, SW_HIDE);
+        lastActive = 0;
+        return;
+    }
+    RECT r;
+    if (!GetWindowRect(g_mainForm, &r)) return;
+    int W = r.right - r.left, H = r.bottom - r.top;
+    if (W <= 0 || H <= 0) return;
+    if (!g_followBorderWnd) {
+        glow_window(0);
+        g_followBorderWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                                            L"FlimGlow", L"", WS_POPUP, 0, 0, 1, 1, g_mainForm, NULL, g_hinst, NULL);
+        if (!g_followBorderWnd) return;
+    }
+    if (lastActive && lastClr == clr && memcmp(&lastRc, &r, sizeof(r)) == 0 && IsWindowVisible(g_followBorderWnd))
+        return;
+    lastActive = 1; lastClr = clr; lastRc = r;
+
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader); bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    uint32_t *px = NULL;
+    HDC sdc = GetDC(NULL), mdc = CreateCompatibleDC(sdc);
+    HBITMAP bmp = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
+    if (bmp && px) {
+        memset(px, 0, (size_t)W * (size_t)H * 4);
+        const int th = 4;
+        uint32_t aa = 215;
+        uint32_t argb = (aa << 24) | ((uint32_t)(GetRValue(clr) * aa / 255) << 16) |
+                        ((uint32_t)(GetGValue(clr) * aa / 255) << 8) | (uint32_t)(GetBValue(clr) * aa / 255);
+        for (int y = 0; y < H; y++) {
+            if (y < th || y >= H - th) {
+                for (int x = 0; x < W; x++) px[(size_t)y * W + x] = argb;
+            } else {
+                for (int x = 0; x < th; x++) px[(size_t)y * W + x] = argb;
+                for (int x = W - th; x < W; x++) px[(size_t)y * W + x] = argb;
+            }
+        }
+        HGDIOBJ ob = SelectObject(mdc, bmp);
+        POINT org = { r.left, r.top }, src = { 0, 0 };
+        SIZE sz = { W, H };
+        BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        UpdateLayeredWindow(g_followBorderWnd, sdc, &org, &sz, mdc, &src, 0, &bf, ULW_ALPHA);
+        SelectObject(mdc, ob);
+        if (!IsWindowVisible(g_followBorderWnd)) ShowWindow(g_followBorderWnd, SW_SHOWNOACTIVATE);
+        SetWindowPos(g_followBorderWnd, overlay_z_after(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    if (bmp) DeleteObject(bmp);
+    DeleteDC(mdc);
+    ReleaseDC(NULL, sdc);
+}
+
 static void follow_update(void) {
     static DWORD lastStep = 0;
+    static char lastWkind[4] = "";
+    static char lastFollowId[64] = "";
+    static int lastCtx = -1;
+    static int lastAppliedSnap = -1;
     DWORD now = GetTickCount();
-    if (!g_followPeerId[0] || g_netState != NET_ON || !g_mainForm || IsIconic(g_mainForm)) return;
-    // Pause automatically if local user interacts with Playlist/Piano Roll (never fight local input)
-    if (now - g_lastPlInput < 350 &&
+    if (!g_followPeerId[0] || g_netState != NET_ON || !g_mainForm || IsIconic(g_mainForm)) {
+        follow_border_update(0, 0);
+        lastWkind[0] = 0; lastFollowId[0] = 0; lastCtx = -1; lastAppliedSnap = -1;
+        return;
+    }
+    if (strcmp(lastFollowId, g_followPeerId) != 0) {
+        strncpy_s(lastFollowId, sizeof(lastFollowId), g_followPeerId, _TRUNCATE);
+        lastWkind[0] = 0; lastCtx = -1; lastAppliedSnap = -1;
+    }
+    // Pause automatically if local user interacts anywhere inside FL Studio (never fight local input)
+    int isHud = (g_focusHwnd && g_netBar && (g_focusHwnd == g_netBar || IsChild(g_netBar, g_focusHwnd)));
+    if (!isHud && g_lastInput && now - g_lastInput < 250 &&
         ((GetAsyncKeyState(VK_LBUTTON) < 0) || (GetAsyncKeyState(VK_RBUTTON) < 0) || (GetAsyncKeyState(VK_MBUTTON) < 0))) {
         g_followPeerId[0] = 0;
+        follow_border_update(0, 0);
         fl_hint("Modo Seguir pausado (controle local)");
         return;
     }
-    if (now - lastStep < 120) return;
+    follow_border_update(1, cursor_color(g_followPeerId));
+    if (now - lastStep < 33) return;
     lastStep = now;
 
-    int i, found = 0, pl = 1, ctx = 0, tick = 0, track = 1;
+    int i, found = 0, ctx = 0, tick = 0, track = 1;
+    double peerZoom = 0.0, peerStartTick = 0.0;
+    int hasStartTick = 0, peerSnap = -1, peerVs = 0, hasVs = 0, peerTrkH = 0, hasTrkH = 0;
+    static DWORD lastZoomStep = 0;
+    char wkind[4] = "", fwk[4] = "";
+    int fp = -1, wnx = 0, wny = 0, hasWn = 0;
     EnterCriticalSection(&g_netTextLock);
     char pat[96];
     sprintf_s(pat, sizeof(pat), "\"id\":\"%s\"", g_followPeerId);
     if (!strstr(g_peersJson, pat)) {
         g_followPeerId[0] = 0;
         LeaveCriticalSection(&g_netTextLock);
+        follow_border_update(0, 0);
         return;
     }
     for (i = 0; i < g_ncur; i++) {
-        if (strcmp(g_cur[i].id, g_followPeerId) == 0 && g_cur[i].w[0] && now - g_cur[i].at < CUR_STALE_MS) {
-            pl = (g_cur[i].w[1] == 'l') ? 1 : 0;
+        if (strcmp(g_cur[i].id, g_followPeerId) == 0 && (g_cur[i].w[0] || g_cur[i].fw[0]) && now - g_cur[i].at < CUR_STALE_MS) {
+            wkind[0] = g_cur[i].w[0]; wkind[1] = g_cur[i].w[1]; wkind[2] = 0;
             ctx = g_cur[i].p;
             tick = g_cur[i].x;
-            track = pl ? (g_cur[i].y / 100) : 1;
+            peerZoom = g_cur[i].zoom;
+            peerStartTick = g_cur[i].startTick;
+            hasStartTick = g_cur[i].hasStartTick;
+            peerVs = g_cur[i].vs;
+            hasVs = g_cur[i].hasVs;
+            peerTrkH = g_cur[i].trkH;
+            hasTrkH = g_cur[i].hasTrkH;
+            peerSnap = g_cur[i].snapMode;
+            fwk[0] = g_cur[i].fw[0]; fwk[1] = g_cur[i].fw[1]; fwk[2] = 0;
+            fp = g_cur[i].fp;
+            wnx = g_cur[i].wnx; wny = g_cur[i].wny; hasWn = g_cur[i].hasWinPos;
+            track = (wkind[1] == 'l') ? (g_cur[i].y / 100) : 1;
             found = 1;
             break;
         }
     }
     LeaveCriticalSection(&g_netTextLock);
     if (!found) return;
+
+    // Prefer the peer's actually FOCUSED window (prevents Playlist jumping to front when mouse brushes over it while choosing a Mixer plugin)
+    const char *effKind = fwk[0] ? fwk : wkind;
+    int effCtx = fwk[0] ? fp : ctx;
+
+    // Real-time window position sync (proportional 0..10000 + clamped inside local FL mainForm)
+    if (hasWn && fwk[0]) {
+        HWND tgt = NULL;
+        if (strcmp(fwk, "pg") == 0) tgt = find_plugin_form_by_hash_ex(fp, 1);
+        else if (strcmp(fwk, "cr") == 0) tgt = find_form("TStepSeqForm");
+        else if (strcmp(fwk, "mx") == 0) tgt = find_form("TFXForm");
+        if (tgt) {
+            if (IsIconic(tgt)) ShowWindow(tgt, SW_RESTORE);
+            else if (!IsWindowVisible(tgt)) ShowWindow(tgt, SW_SHOWNA);
+            apply_norm_window_pos(tgt, wnx, wny);
+        }
+    }
+
+    int switched = (strcmp(effKind, lastWkind) != 0 || effCtx != lastCtx);
+    if (switched) {
+        if (strcmp(effKind, "pg") == 0) {
+            HWND pf = find_plugin_form_by_hash_ex(effCtx, 1);
+            if (!pf) {
+                // Plugin still opening: do NOT lock lastWkind/lastCtx; retry on next tick!
+                return;
+            }
+            if (IsIconic(pf)) ShowWindow(pf, SW_RESTORE);
+            else if (!IsWindowVisible(pf)) ShowWindow(pf, SW_SHOWNA);
+            if (hasWn && strcmp(fwk, "pg") == 0) apply_norm_window_pos(pf, wnx, wny);
+            else SetWindowPos(pf, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            strncpy_s(lastWkind, sizeof(lastWkind), effKind, _TRUNCATE);
+            lastCtx = effCtx;
+            return;
+        }
+        strncpy_s(lastWkind, sizeof(lastWkind), effKind, _TRUNCATE);
+        lastCtx = effCtx;
+        if (strcmp(effKind, "mx") == 0) {
+            flim_midi_bridge_focus_window(0);
+            if (effCtx >= 0) flim_midi_bridge_focus_mixer(effCtx, -1);
+            return;
+        }
+        if (strcmp(effKind, "cr") == 0) {
+            flim_midi_bridge_focus_window(1);
+            if (effCtx >= 0) flim_midi_bridge_focus_channel(effCtx, 0);
+            return;
+        }
+        if (strcmp(effKind, "pr") == 0) {
+            flim_midi_bridge_focus_window(3);
+            if (effCtx >= 1) flim_midi_bridge_jump_pattern(effCtx);
+        } else if (strcmp(effKind, "pl") == 0) {
+            flim_midi_bridge_focus_window(2);
+        }
+    }
+    if (wkind[0] != 'p' || (wkind[1] != 'l' && wkind[1] != 'r')) return;
+    int pl = (wkind[1] == 'l') ? 1 : 0;
     if (pl == 0 && ctx != cur_pat()) return;
+    if (pl == 1 && ctx != cur_arr()) return;
+    if (peerSnap >= 0 && peerSnap != lastAppliedSnap) {
+        lastAppliedSnap = peerSnap;
+        flim_midi_bridge_set_snap_mode(peerSnap);
+    }
     EdGeom g;
     if (!ed_geom(pl, &g) || g.tpp <= 0) return;
-    int px = (int)(tick / g.tpp) - g.hs;
-    int marginX = g.W / 5;
-    int needMove = (px < marginX || px > g.W - marginX);
-    int wantHs = (int)(tick / g.tpp) - g.W / 2;
+    int hzDir = 0, vzDir = 0;
+    if (peerZoom > 0.01 && peerZoom < 5000.0 && fabs(peerZoom - g.tpp) > g.tpp * 0.08) {
+        hzDir = (peerZoom < g.tpp) ? 1 : -1; // smaller tpp = zoom in
+    }
+    if (hasTrkH && peerTrkH > 0) {
+        int curH = 0, top0 = 0;
+        if (pl == 1) trk_rows(g.arr, 1, &top0, &curH);
+        else curH = g.keyh;
+        if (curH > 0 && abs(peerTrkH - curH) > 4) {
+            vzDir = (peerTrkH > curH) ? 1 : -1;
+        }
+    }
+    if ((hzDir || vzDir) && flim_midi_bridge_is_ready() && (now - lastZoomStep >= 120)) {
+        lastZoomStep = now;
+        flim_midi_bridge_zoom(hzDir, vzDir);
+        return;
+    }
+    int zoomChanged = (hzDir == 0 && !flim_midi_bridge_is_ready() && peerZoom > 0.01 && peerZoom < 5000.0 && fabs(peerZoom - g.tpp) > g.tpp * 0.02);
+    if (zoomChanged) g.tpp = peerZoom;
+    // Anchor horizontal scroll on the peer's cursor tick so zoom stays centered on the mouse
+    // even across different monitor aspect ratios (e.g. square monitor vs 1080p TV).
+    int wantHs = (tick > 0) ? ((int)(tick / g.tpp) - g.W / 2)
+               : (hasStartTick ? (int)(peerStartTick / g.tpp) : 0);
     if (wantHs < 0) wantHs = 0;
     int wantVs = g.vs;
-    if (pl == 1 && track >= 1 && track <= PL_TRK_MAX) {
+    if (pl == 1 && hasVs) {
+        wantVs = peerVs;
+        if (wantVs < 0) wantVs = 0;
+    } else if (pl == 1 && track >= 1 && track <= PL_TRK_MAX) {
         int top = 0, hh = 0;
         if (trk_rows(g.arr, track, &top, &hh)) {
             int py = top - g.vs;
             int marginY = g.H / 5;
             if (py < marginY || py + hh > g.H - marginY) {
-                needMove = 1;
                 wantVs = top - g.H / 2;
                 if (wantVs < 0) wantVs = 0;
             }
         }
     }
-    if (!needMove) return;
+    int hsDiff = abs(wantHs - g.hs);
+    int vsDiff = (pl == 1) ? abs(wantVs - g.vs) : 0;
+    if (!zoomChanged && hsDiff <= 2 && vsDiff <= 2) return;
     __try {
         char *form = **(char ***)(g_flBase + ((pl ? PLFORM_VA : PRFORM_VA) - IMG_BASE));
         char *grid = form ? *(char **)(form + (pl ? PL_GRID : PR_GRID)) : NULL;
         if (form) {
-            int nhs = g.hs + (wantHs - g.hs) / 2;
-            if (nhs < 0) nhs = 0;
-            *(int *)(form + ED_HSCROLL) = nhs;
-            if (pl == 1 && grid) {
-                int nvs = g.vs + (wantVs - g.vs) / 2;
-                if (nvs < 0) nvs = 0;
-                *(int *)(grid + GRID_VSCROLL) = nvs;
+            if (zoomChanged) *(double *)(form + ED_TICKSPERPX) = peerZoom;
+            *(int *)(form + ED_HSCROLL) = wantHs;
+            if (pl == 1 && grid && vsDiff > 2) {
+                *(int *)(grid + GRID_VSCROLL) = wantVs;
             }
             if (pl == 0) InvalidateRect(g.h, NULL, FALSE);
         }
@@ -7568,45 +8815,7 @@ static void zone_fill_update(DWORD now) {
     UpdateLayeredWindow(w, NULL, &org, &sz, g_zoneFillDC, &src, 0, &bf, ULW_ALPHA);
     SelectObject(g_zoneFillDC, ob);
     SetWindowPos(w, overlay_z_after(), org.x, org.y, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE);
-}
-
-static void fx_draw_note_tip(HDC dc, HFONT f, int cx, int bottomY, int maxW, const wchar_t *txt,
-                             COLORREF borderClr, COLORREF textClr, int canDel,
-                             RECT *outTipRc, RECT *outDelRc) {
-    SIZE ts;
-    RECT r;
-    HBRUSH br = CreateSolidBrush(RGB(0x22, 0x2A, 0x35));
-    HPEN pen = CreatePen(PS_SOLID, 1, borderClr);
-    HGDIOBJ ob = SelectObject(dc, br), op = SelectObject(dc, pen), of = SelectObject(dc, f);
-    int n = (int)wcslen(txt);
-    int padX = 8, padY = 4, delExtra = canDel ? 20 : 0, w, h;
-    GetTextExtentPoint32W(dc, txt, n, &ts);
-    w = ts.cx + padX * 2 + delExtra;
-    h = ts.cy + padY * 2;
-    if (h < 22) h = 22;
-    r.left = cx - w / 2;
-    if (r.left < 6) r.left = 6;
-    if (r.left + w > maxW - 6) r.left = maxW - 6 - w;
-    if (r.left < 6) r.left = 6;
-    r.right = r.left + w;
-    r.bottom = bottomY;
-    r.top = bottomY - h;
-    if (r.top < 4) { r.top = bottomY + 18; r.bottom = r.top + h; }
-    RoundRect(dc, r.left, r.top, r.right, r.bottom, 6, 6);
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, textClr);
-    TextOutW(dc, r.left + padX, r.top + (h - ts.cy) / 2, txt, n);
-    SelectObject(dc, ob); SelectObject(dc, op); SelectObject(dc, of);
-    DeleteObject(br); DeleteObject(pen);
-    if (outTipRc) *outTipRc = r;
-    if (outDelRc) {
-        if (canDel) {
-            int dy = r.top + (h - 16) / 2;
-            SetRect(outDelRc, r.right - 20, dy, r.right - 4, dy + 16);
-        } else {
-            SetRectEmpty(outDelRc);
-        }
-    }
+    overlay_clip_for_editor(w, g.h, org.x, org.y, W, H);
 }
 
 static void fx_draw_pill(HDC dc, HFONT f, int cx, int bottomY, const wchar_t *txt, COLORREF borderClr, COLORREF textClr) {
@@ -8379,6 +9588,7 @@ static void fx_paint_ed(int pl, DWORD now) {
     ClientToScreen(g.h, &org);
     org.x += g.L; org.y += g.T;
     SetWindowPos(w, overlay_z_after(), org.x, org.y, g.W, g.H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    overlay_clip_for_editor(w, g.h, org.x, org.y, g.W, g.H);
     InvalidateRect(w, NULL, FALSE);
 }
 
@@ -8410,12 +9620,23 @@ static void fx_update(void) {
         if (g_zoneDelWantId[1] > 0) zpick = 1;
         else if (g_zoneDelWantId[0] > 0) zpick = 0;
         if (zpick >= 0 && g_netState == NET_ON && g_mainForm && !IsIconic(g_mainForm)) {
-            HWND zw = zone_del_window();
-            if (zw) {
-                RECT r = g_zoneDelWantRc[zpick];
-                g_zoneDelId = g_zoneDelWantId[zpick];
-                SetWindowPos(zw, overlay_z_after(), r.left, r.top, r.right - r.left, r.bottom - r.top,
-                             SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            EdGeom zg;
+            RECT r = g_zoneDelWantRc[zpick];
+            POINT cPt = { (r.left + r.right) / 2, (r.top + r.bottom) / 2 };
+            HWND hit = WindowFromPoint(cPt);
+            int visibleOnEd = ed_geom(zpick, &zg) &&
+                              (hit == zg.h || IsChild(zg.h, hit) || is_flim_overlay_wnd(hit));
+            if (visibleOnEd) {
+                HWND zw = zone_del_window();
+                if (zw) {
+                    g_zoneDelId = g_zoneDelWantId[zpick];
+                    SetWindowPos(zw, overlay_z_after(), r.left, r.top, r.right - r.left, r.bottom - r.top,
+                                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                }
+            } else if (g_zoneDelWnd && IsWindowVisible(g_zoneDelWnd)) {
+                g_zoneDelId = -1;
+                g_zoneDelHover = 0;
+                ShowWindow(g_zoneDelWnd, SW_HIDE);
             }
         } else if (g_zoneDelWnd && IsWindowVisible(g_zoneDelWnd)) {
             g_zoneDelId = -1;
@@ -8426,28 +9647,17 @@ static void fx_update(void) {
 }
 
 // Hooks for the notes / clips code ------------------------------------------------------
-// Local change of a unit about to be sent (main thread). d = the records being sent.
-// Returns 0 if someone else holds the unit: the caller reverts instead of sending.
-static int unit_before_send(const char *key, int isPat, int idx, const unsigned char *d, unsigned n) {
-    int already;
-    if (!ulock_local(key, &already)) return 0;
-    EnterCriticalSection(&g_ulockLock);
-    ustate_set(isPat ? &g_patPend[idx] : &g_clipPend, d, n, isPat ? NOTE_SIZE : CLIP_SIZE);
-    if (already) unit_commit(key);               // lock already ours: this state is agreed now
-    LeaveCriticalSection(&g_ulockLock);
-    return 1;
-}
 // A unit was replaced from outside (remote op / revert): that state is the agreed one.
 static void unit_agreed(int isPat, int idx, const unsigned char *d, unsigned n) {
     EnterCriticalSection(&g_ulockLock);
     if (isPat) { if (idx >= 1 && idx < MAX_PAT) ustate_set(&g_patLast[idx], d, n, NOTE_SIZE); }
-    else { ustate_set(&g_clipLast, d, n, CLIP_SIZE); g_clipLastArr = idx; }
+    else { if (idx >= 0 && idx < META_ARR_MAX) ustate_set(&g_clipLast[idx], d, n, CLIP_SIZE); }
     LeaveCriticalSection(&g_ulockLock);
 }
 // Baseline (start, project load, structural ops): the current state of every unit is agreed.
 // Unlocked, SEH-guarded reads (as the hash scan does); selection bits cleared.
 static void units_capture_all(void) {
-    int p;
+    int p, arr;
     unsigned i;
     EnterCriticalSection(&g_ulockLock);
     for (p = 1; p < MAX_PAT; p++) {
@@ -8459,15 +9669,16 @@ static void units_capture_all(void) {
             for (i = 0; i < n; i++) g_patLast[p].d[(size_t)i * NOTE_SIZE + NOTE_SEL_OFS] &= (unsigned char)~NOTE_SEL_BIT;
         } __except (EXCEPTION_EXECUTE_HANDLER) { g_patLast[p].known = 0; }
     }
-    __try {
-        int arr = cur_arr();
-        char *ca = arr_clips(arr);
-        unsigned n = ca ? *(unsigned *)(ca + CLIPS_COUNT) : 0;
-        if (n > 200000) n = 0;
-        ustate_set(&g_clipLast, n ? *(unsigned char **)(ca + CLIPS_DATA) : NULL, n, CLIP_SIZE);
-        for (i = 0; i < n; i++) g_clipLast.d[(size_t)i * CLIP_SIZE + CLIP_SEL_OFS] &= (unsigned char)~CLIP_SEL_BIT;
-        g_clipLastArr = arr;
-    } __except (EXCEPTION_EXECUTE_HANDLER) { g_clipLast.known = 0; }
+    int narr = arr_count();
+    for (arr = 0; arr < narr && arr < META_ARR_MAX; arr++) {
+        __try {
+            char *ca = arr_clips(arr);
+            unsigned n = ca ? *(unsigned *)(ca + CLIPS_COUNT) : 0;
+            if (n > 200000) n = 0;
+            ustate_set(&g_clipLast[arr], n ? *(unsigned char **)(ca + CLIPS_DATA) : NULL, n, CLIP_SIZE);
+            for (i = 0; i < n; i++) g_clipLast[arr].d[(size_t)i * CLIP_SIZE + CLIP_SEL_OFS] &= (unsigned char)~CLIP_SEL_BIT;
+        } __except (EXCEPTION_EXECUTE_HANDLER) { g_clipLast[arr].known = 0; }
+    }
     LeaveCriticalSection(&g_ulockLock);
 }
 
@@ -8478,9 +9689,13 @@ static void clips_diff_log(const unsigned char *d, unsigned n) {
     unsigned na = 0, i, k;
     unsigned char off[CLIP_SIZE] = { 0 };
     char line[400];
-    int o, any = 0;
+    int o, any = 0, arr = g_clipArr;
     EnterCriticalSection(&g_ulockLock);
-    if (g_clipLast.known && g_clipLast.n) { na = g_clipLast.n; a = (unsigned char *)malloc((size_t)na * CLIP_SIZE); memcpy(a, g_clipLast.d, (size_t)na * CLIP_SIZE); }
+    if (arr >= 0 && arr < META_ARR_MAX && g_clipLast[arr].known && g_clipLast[arr].n) {
+        na = g_clipLast[arr].n;
+        a = (unsigned char *)malloc((size_t)na * CLIP_SIZE);
+        if (a) memcpy(a, g_clipLast[arr].d, (size_t)na * CLIP_SIZE);
+    }
     LeaveCriticalSection(&g_ulockLock);
     o = sprintf_s(line, sizeof(line), "DIFF clips %u -> %u:", na, n);
     if (a && na == n && n) {
@@ -8616,10 +9831,17 @@ static void grp_key(char *key, int cap, int isPat, int idx, unsigned g) {
 static unsigned char *agreed_copy(int isPat, int idx, unsigned *n) {
     unsigned char *d = NULL;
     size_t sz = isPat ? NOTE_SIZE : CLIP_SIZE;
-    UState *s = isPat ? &g_patLast[idx] : &g_clipLast;
     *n = 0;
+    if (isPat && (idx < 1 || idx >= MAX_PAT)) return NULL;
+    if (!isPat && (idx < 0 || idx >= META_ARR_MAX)) return NULL;
+    UState *s = isPat ? &g_patLast[idx] : &g_clipLast[idx];
     EnterCriticalSection(&g_ulockLock);
-    if (s->known && s->n && (isPat || g_clipLastArr == idx)) { *n = s->n; d = (unsigned char *)malloc((size_t)s->n * sz); memcpy(d, s->d, (size_t)s->n * sz); }
+    if (s->known && s->n) {
+        *n = s->n;
+        d = (unsigned char *)malloc((size_t)s->n * sz);
+        if (d) memcpy(d, s->d, (size_t)s->n * sz);
+        else *n = 0;
+    }
     LeaveCriticalSection(&g_ulockLock);
     return d;
 }
@@ -8628,6 +9850,51 @@ static uint64_t grp_hash(unsigned char *d, unsigned n, int isPat) {
     if (!n) return 0;
     if (isPat) return notes_fnv(d, n);
     return clips_fnv(d, n);                       // sorts d in place (fine: a private copy)
+}
+
+static int zone_check_pat(int pat, FlimZoneDraw *hitOut) {
+    FlimZoneDraw zones[32];
+    int n = flim_imgui_get_zones(zones, 32, g_myId, g_isLeader ? 1 : 0);
+    int i;
+    for (i = 0; i < n; i++) {
+        if (!zones[i].isMine && zones[i].scope == FLIM_ZONE_PAT && zones[i].pat == pat) {
+            if (hitOut) *hitOut = zones[i];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int zone_check_clip(int arr, unsigned grp, int t0, int t1, FlimZoneDraw *hitOut) {
+    FlimZoneDraw zones[32];
+    int n = flim_imgui_get_zones(zones, 32, g_myId, g_isLeader ? 1 : 0);
+    int trk = 500 - (int)grp;
+    int i;
+    for (i = 0; i < n; i++) {
+        if (zones[i].isMine || zones[i].scope == FLIM_ZONE_PAT || zones[i].arr != arr) continue;
+        if (zones[i].scope == FLIM_ZONE_PL_RECT && (trk < zones[i].trackStart || trk > zones[i].trackEnd)) continue;
+        if (t0 < t1) {
+            if (t0 < zones[i].barEnd && t1 > zones[i].barStart) {
+                if (hitOut) *hitOut = zones[i];
+                return 1;
+            }
+        } else {
+            if (t0 >= zones[i].barStart && t0 < zones[i].barEnd) {
+                if (hitOut) *hitOut = zones[i];
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void zone_flash_hint(const FlimZoneDraw *hit) {
+    char hb[128];
+    if (!hit) return;
+    InterlockedExchange(&g_zoneFlashId, hit->id);
+    g_zoneFlashUntil = GetTickCount() + 650;
+    sprintf_s(hb, sizeof(hb), "Bloqueado: zona travada por %s", hit->ownerName[0] ? hit->ownerName : "outro participante");
+    fl_hint(hb);
 }
 
 // Main thread: our pattern / arrangement changed (cur = FL's records now). Sends each changed group
@@ -8641,37 +9908,83 @@ static void grp_local_change(int isPat, int idx, const unsigned char *cur, unsig
     unsigned char *Ls = grp_sorted(cur, n, isPat), *Gs = grp_sorted(G, ng, isPat), *agr = NULL;
     uint16_t ch[GRP_MAX], held[GRP_MAX], sent[GRP_MAX];
     int nc = grp_changed(Ls, n, Gs, ng, isPat, ch, GRP_MAX), nh = 0, ns = 0, k;
+    int zoneBlocked = 0;
+    FlimZoneDraw zoneHit;
+    memset(&zoneHit, 0, sizeof(zoneHit));
     free(G);
+    if (isPat && nc > 0 && zone_check_pat(idx, &zoneHit)) {
+        zone_flash_hint(&zoneHit);
+        notes_apply(idx, Gs, ng);
+        g_patHash[idx] = grp_hash(Gs, ng, 1);
+        logmsg("ZONE pat:%d held by %s: local change reverted", idx, zoneHit.ownerName);
+        free(Ls); free(Gs);
+        return;
+    }
     uint16_t take[GRP_MAX];                       // groups whose local records become agreed
     int nt = 0, nall = nc;
     memcpy(take, ch, sizeof(uint16_t) * (size_t)nc);
     if (!isPat && nc && (fixup || !user_in_playlist())) nc = clips_drop_derived(Ls, n, Gs, ng, ch, nc);
     // Structural playlist shift (Insert one / Clone / Delete / Move track / Consolidate group):
     // send one atomic clips.set instead of dozens of separate clips.part ops so a single peer lock
-    // cannot tear the arrangement in half.
+    // cannot tear the arrangement in half (unless a peer zone covers this arrangement).
     if (!isPat && nc >= 6) {
-        size_t cap = 160 + ((size_t)n * CLIP_SIZE + 2) / 3 * 4;
-        char *m = (char *)malloc(cap);
-        if (m) {
-            int o = sprintf_s(m, cap, "{\"t\":\"op\",\"op\":{\"kind\":\"clips.set\",\"arr\":%d,\"data\":\"", idx);
-            b64enc(Ls ? Ls : (const unsigned char *)"", (int)(n * CLIP_SIZE), m + o);
-            strcat_s(m, cap, "\"}}");
-            ws_send(m);
-            free(m);
-            logmsg("CLIPS sent atomic clips.set arrangement %d (%u records, %d track groups changed)", idx, n, nc);
+        int anyPeerZone = 0, zi;
+        FlimZoneDraw zones[32];
+        int nz = flim_imgui_get_zones(zones, 32, g_myId, g_isLeader ? 1 : 0);
+        for (zi = 0; zi < nz; zi++) {
+            if (!zones[zi].isMine && zones[zi].scope != FLIM_ZONE_PAT && zones[zi].arr == idx) { anyPeerZone = 1; break; }
         }
-        EnterCriticalSection(&g_ulockLock);
-        ustate_set(&g_clipLast, Ls, n, CLIP_SIZE);
-        g_clipLastArr = idx;
-        LeaveCriticalSection(&g_ulockLock);
-        g_clipHash = grp_hash(Ls, n, 0);
-        free(Ls); free(Gs);
-        return;
+        if (!anyPeerZone) {
+            size_t cap = 160 + ((size_t)n * CLIP_SIZE + 2) / 3 * 4;
+            char *m = (char *)malloc(cap);
+            if (m) {
+                int o = sprintf_s(m, cap, "{\"t\":\"op\",\"op\":{\"kind\":\"clips.set\",\"arr\":%d,\"data\":\"", idx);
+                b64enc(Ls ? Ls : (const unsigned char *)"", (int)(n * CLIP_SIZE), m + o);
+                strcat_s(m, cap, "\"}}");
+                ws_send(m);
+                free(m);
+                logmsg("CLIPS sent atomic clips.set arrangement %d (%u records, %d track groups changed)", idx, n, nc);
+            }
+            EnterCriticalSection(&g_ulockLock);
+            if (idx >= 0 && idx < META_ARR_MAX) ustate_set(&g_clipLast[idx], Ls, n, CLIP_SIZE);
+            LeaveCriticalSection(&g_ulockLock);
+            g_clipHash = grp_hash(Ls, n, 0);
+            free(Ls); free(Gs);
+            return;
+        }
     }
     for (k = 0; k < nall; k++) if (!grp_in(take[k], ch, nc)) take[nt++] = take[k];   // derived: as they are
     for (k = 0; k < nc; k++) {
         char key[40];
         int already;
+        if (!isPat) {
+            unsigned char *pNew = NULL, *pOld = NULL;
+            unsigned nNew = 0, nOld = 0, ci;
+            int zt0 = INT_MAX, zt1 = 0;
+            FlimZoneDraw zh;
+            grp_take(&pNew, &nNew, Ls, n, 0, &ch[k], 1, 1);
+            grp_take(&pOld, &nOld, Gs, ng, 0, &ch[k], 1, 1);
+            for (ci = 0; ci < nNew; ci++) {
+                const unsigned char *r = pNew + (size_t)ci * CLIP_SIZE;
+                int pos = *(const int32_t *)(r + 0), len = *(const int32_t *)(r + 8);
+                if (len < 1) len = 1;
+                if (pos < zt0) zt0 = pos;
+                if (pos + len > zt1) zt1 = pos + len;
+            }
+            for (ci = 0; ci < nOld; ci++) {
+                const unsigned char *r = pOld + (size_t)ci * CLIP_SIZE;
+                int pos = *(const int32_t *)(r + 0), len = *(const int32_t *)(r + 8);
+                if (len < 1) len = 1;
+                if (pos < zt0) zt0 = pos;
+                if (pos + len > zt1) zt1 = pos + len;
+            }
+            free(pNew); free(pOld);
+            if (zt0 < zt1 && zone_check_clip(idx, ch[k], zt0, zt1, &zh)) {
+                held[nh++] = ch[k];
+                if (!zoneBlocked) { zoneBlocked = 1; zoneHit = zh; }
+                continue;
+            }
+        }
         grp_key(key, sizeof(key), isPat, idx, ch[k]);
         if (ulock_local(key, &already)) sent[ns++] = ch[k]; else held[nh++] = ch[k];
     }
@@ -8727,7 +10040,7 @@ static void grp_local_change(int isPat, int idx, const unsigned char *cur, unsig
     grp_take(&agr, &nagr, Ls, n, isPat, take, nt, 1);
     EnterCriticalSection(&g_ulockLock);
     if (isPat) ustate_set(&g_patLast[idx], agr, nagr, NOTE_SIZE);
-    else { ustate_set(&g_clipLast, agr, nagr, CLIP_SIZE); g_clipLastArr = idx; }
+    else if (idx >= 0 && idx < META_ARR_MAX) ustate_set(&g_clipLast[idx], agr, nagr, CLIP_SIZE);
     LeaveCriticalSection(&g_ulockLock);
     if (nh) {
         // someone else is editing these groups: ours go back to the agreed records
@@ -8739,11 +10052,12 @@ static void grp_local_change(int isPat, int idx, const unsigned char *cur, unsig
         if (isPat) notes_apply(idx, back, nb); else clips_apply(idx, back, nb);
         EnterCriticalSection(&g_ulockLock);       // the apply stored "back" as agreed: put the real one back
         if (isPat) ustate_set(&g_patLast[idx], agr, nagr, NOTE_SIZE);
-        else { ustate_set(&g_clipLast, agr, nagr, CLIP_SIZE); g_clipLastArr = idx; }
+        else if (idx >= 0 && idx < META_ARR_MAX) ustate_set(&g_clipLast[idx], agr, nagr, CLIP_SIZE);
         grp_key(key, sizeof(key), isPat, idx, held[0]);
         ULock *l = ulock_get(key, 0);
         if (l) hint_locked(l);
         LeaveCriticalSection(&g_ulockLock);
+        if (zoneBlocked) zone_flash_hint(&zoneHit);
         logmsg("LOCK %s held by another user: local change reverted (%d group%s)", key, nh, nh > 1 ? "s" : "");
         free(back);
     }
@@ -8780,7 +10094,7 @@ static void grp_remote_apply(int isPat, int idx, unsigned g, const unsigned char
     if (isPat) notes_apply(idx, merged, nm); else clips_apply(idx, merged, nm);
     EnterCriticalSection(&g_ulockLock);
     if (isPat) ustate_set(&g_patLast[idx], agr, nagr, NOTE_SIZE);
-    else { ustate_set(&g_clipLast, agr, nagr, CLIP_SIZE); g_clipLastArr = idx; }
+    else if (idx >= 0 && idx < META_ARR_MAX) ustate_set(&g_clipLast[idx], agr, nagr, CLIP_SIZE);
     LeaveCriticalSection(&g_ulockLock);
     if (nch > (grp_in(g, ch, nch) ? 1 : 0)) {
         // unsent local edits in other groups survived the merge: let the change scan send them
@@ -8898,6 +10212,19 @@ static void notes_merge_capture(int p, const unsigned char *cur, unsigned n) {
 
 // Main thread: local change of pattern p (merge mode).
 static void notes_merge_local(int p) {
+    FlimZoneDraw zhit;
+    if (zone_check_pat(p, &zhit)) {
+        unsigned ng = 0;
+        unsigned char *G = agreed_copy(1, p, &ng);
+        zone_flash_hint(&zhit);
+        if (G || ng == 0) {
+            notes_apply(p, G, ng);
+            g_patHash[p] = ng ? notes_fnv(G, ng) : 0;
+            free(G);
+        }
+        logmsg("ZONE pat:%d held by %s: local merge edit reverted", p, zhit.ownerName);
+        return;
+    }
     unsigned n = 0;
     unsigned char *d = notes_copy(p, &n);
     if (d) notes_clear_sel(d, n);
@@ -9030,21 +10357,28 @@ static void drain_queue_mainthread(void) {
             if (g_qh != g_qt && g_mainWnd) PostMessageW(g_mainWnd, WM_NULL, 0, 0);
             break;
         }
+        if (it.id == REC_NONE) continue;
+        {
+            int puUnit, puA, puB;
+            if (plug_param_unit(it.id, &puUnit, &puA, &puB)) {
+                Unit *pu = unit_ptr(puUnit, puA, puB);
+                if (pu && pu->dropRemoteUntil && (LONG)(GetTickCount() - pu->dropRemoteUntil) < 0) continue;
+            }
+        }
         Slot *s = slot_by_id(it.id);
+        if (s && s->volatileParam) continue;
         if (s) {
             // Record the value before writing so the poller sees no change, and bump
             // gen so any poll that raced with this write is discarded.
             EnterCriticalSection(&g_slotLock);
             s->last = it.v;
+            s->lastApplyAt = GetTickCount();
+            s->lastAppliedVal = it.v;
             InterlockedIncrement(&s->gen);
             LeaveCriticalSection(&g_slotLock);
         }
         uint32_t r = write_value(it.id, it.v);
         if (s) InterlockedIncrement(&s->gen);
-        {
-            int un, ua, ub;
-            if (unit_of_id(it.id, &un, &ua, &ub)) unit_rebase_soon(un, ua, ub);
-        }
         if (it.mode) glow_param(it.id, (COLORREF)(it.mode & 0xFFFFFF));
         logmsg("APPLY id=0x%08x v=%u ret=%u", it.id, it.v, r);
     }
@@ -9060,17 +10394,37 @@ static int is_playlist_or_pr_hwnd(HWND h) {
     return wcsstr(t, L"Playlist") != NULL || wcsstr(t, L"Piano roll") != NULL;
 }
 
+static int is_preset_nav_key(WPARAM vk) {
+    return vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT ||
+           vk == VK_RETURN || vk == VK_PRIOR || vk == VK_NEXT || vk == VK_HOME || vk == VK_END;
+}
+
 static LRESULT CALLBACK getMsgHook(int code, WPARAM wp, LPARAM lp) {
     if (code >= 0 && lp) {
-        const MSG *msg = (const MSG *)lp;
+        MSG *msg = (MSG *)lp;
+        // Deliver clipboard/selection shortcuts directly to our ImGui HUD before FL Studio's
+        // VCL shortcut table can swallow Ctrl+V / Ctrl+C / Ctrl+X / Ctrl+A.
+        if (wp == PM_REMOVE && msg->message == WM_KEYDOWN && g_imguiReady && g_netBar &&
+            (msg->hwnd == g_netBar || GetFocus() == g_netBar) &&
+            (GetKeyState(VK_CONTROL) & 0x8000) && !(GetKeyState(VK_MENU) & 0x8000) &&
+            (msg->wParam == 'V' || msg->wParam == 'C' || msg->wParam == 'X' || msg->wParam == 'A')) {
+            SendMessageW(g_netBar, WM_KEYDOWN, msg->wParam, msg->lParam);
+            msg->message = WM_NULL;
+        }
         switch (msg->message) {
         case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_KEYDOWN: {
             DWORD t = GetTickCount();
+            int isHud = (g_netBar && (msg->hwnd == g_netBar || IsChild(g_netBar, msg->hwnd)));
             g_focusHwnd = msg->hwnd;
             g_lastInput = t;
-            if (is_playlist_or_pr_hwnd(msg->hwnd)) g_lastPlInput = t;
-            else g_lastPlugInput = t;
+            if (!isHud) {
+                if (is_playlist_or_pr_hwnd(msg->hwnd)) g_lastPlInput = t;
+                else if (msg->message != WM_KEYDOWN || is_preset_nav_key(msg->wParam)) {
+                    g_lastPlugInput = t; g_lastPlugHwnd = msg->hwnd;
+                }
+            }
             if (msg->message == WM_KEYDOWN && msg->wParam == VK_SPACE && g_syncPlayEnabled && g_netState == NET_ON &&
+                !flim_midi_bridge_is_ready() && !isHud &&
                 !(msg->lParam & 0x40000000) && t > g_syncPlaySuppressUntil && t - g_syncPlayLastSend >= 300) {
                 char cls[32] = "";
                 GetClassNameA(msg->hwnd, cls, sizeof(cls));
@@ -9091,17 +10445,27 @@ static LRESULT CALLBACK getMsgHook(int code, WPARAM wp, LPARAM lp) {
         case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MOUSEWHEEL: case WM_KEYUP:
         case WM_SYSKEYDOWN: case WM_LBUTTONDBLCLK: {
             DWORD t = GetTickCount();
+            int isHud = (g_netBar && (msg->hwnd == g_netBar || IsChild(g_netBar, msg->hwnd)));
             g_lastInput = t;
-            if (is_playlist_or_pr_hwnd(msg->hwnd)) g_lastPlInput = t;
-            else g_lastPlugInput = t;
+            if (!isHud) {
+                if (is_playlist_or_pr_hwnd(msg->hwnd)) g_lastPlInput = t;
+                else if (msg->message != WM_KEYUP || is_preset_nav_key(msg->wParam)) {
+                    g_lastPlugInput = t;
+                    g_lastPlugUp = t;
+                    g_lastPlugHwnd = msg->hwnd;
+                }
+            }
             break;
         }
         case WM_MOUSEMOVE:
             if (msg->wParam & (MK_LBUTTON | MK_RBUTTON)) {
                 DWORD t = GetTickCount();
+                int isHud = (g_netBar && (msg->hwnd == g_netBar || IsChild(g_netBar, msg->hwnd)));
                 g_lastInput = t;
-                if (is_playlist_or_pr_hwnd(msg->hwnd)) g_lastPlInput = t;
-                else g_lastPlugInput = t;
+                if (!isHud) {
+                    if (is_playlist_or_pr_hwnd(msg->hwnd)) g_lastPlInput = t;
+                    else g_lastPlugInput = t;
+                }
             }
             break;
         case WM_FL_OPENPROJ:
@@ -9113,7 +10477,6 @@ static LRESULT CALLBACK getMsgHook(int code, WPARAM wp, LPARAM lp) {
             break;
         }
     }
-    g_lastHookTick = GetTickCount();
     InterlockedIncrement(&g_hookCalls);
     if (g_mbAuto) patop_dialogs();
     if (code >= 0) drain_queue_mainthread();
@@ -9203,11 +10566,9 @@ static void param_send_pending(Slot *s, DWORD now) {
     int unit, a, b;
     uint32_t v = s->last;
     Unit *pu = plug_param_unit(s->id, &unit, &a, &b) ? unit_ptr(unit, a, b) : NULL;
-    if (pu && pu->burst) plug_key(unit, a, b, key, sizeof(key));
-    else {
-        if (s->lockedByPeer) { s->sendPending = 0; return; }   // lost it meanwhile: the holder's value wins
-        sprintf_s(key, sizeof(key), "param:%u", s->id);
-    }
+    if (pu && pu->burst) { s->sendPending = 0; return; }   // atomic .fst snapshot will sync the preset/replace
+    if (s->lockedByPeer) { s->sendPending = 0; return; }   // lost it meanwhile: the holder's value wins
+    sprintf_s(key, sizeof(key), "param:%u", s->id);
     param_send(s, key, v, now);
     logmsg("DETECT id=0x%08x -> %u (sent, coalesced)", s->id, v);
 }
@@ -9244,45 +10605,55 @@ static void schedule_units(DWORD now) {
         } else if (!u->addPend && u->identAt && now - u->identAt > SETTLE_IDENT_MS) {
             u->identAt = 0; u->lastAct = 0;
             enqueue_unit(T_SNAP, unit, a, b, SNAP_FORCE, NULL);
-        } else if (!u->addPend && !u->identAt && u->lastAct && now - u->lastAct > SETTLE_ACT_MS) {
-            // a preset-sized burst may carry state params don't cover; plain knob
-            // tweaks only move the baseline (a full reload on the peer would glitch audio)
-            enqueue_unit(T_SNAP, unit, a, b, u->burst ? SNAP_IF_DIFF : SNAP_BASELINE, NULL);
+        } else if (!u->addPend && !u->identAt && u->lastAct && now - u->lastAct > (DWORD)(u->burst ? SETTLE_BURST_MS : SETTLE_ACT_MS)) {
+            // Preset switch (burst): save & send fast (~350ms).
+            // Plain knob tweak on a VST plugin: already synced live via T_PARAM, do NOT freeze FL with SavePresetFile.
+            if (u->burst) {
+                enqueue_unit(T_SNAP, unit, a, b, SNAP_IF_DIFF, NULL);
+            } else if (!u->inst) {
+                enqueue_unit(T_SNAP, unit, a, b, SNAP_BASELINE, NULL);
+            }
             u->lastAct = 0; u->burst = 0;
         } else if (u->baselineAt && (LONG)(now - u->baselineAt) >= 0) {
             u->baselineAt = 0;
             enqueue_unit(T_SNAP, unit, a, b, SNAP_BASELINE, NULL);
         }
     }
-    // Priority sweep (~200 ms) on the currently focused/recently tweaked plugin unit.
+    // Fast edge-triggered focused-unit check (120 ms after WM_LBUTTONUP / WM_KEYUP / WM_MOUSEWHEEL):
+    // coalesces rapid preset zapping (only checks once the user pauses >= 120 ms) and uses
+    // in-memory TFruityPlug Save=1 with zero disk I/O and no 3000 ms backoff.
     {
-        static DWORD lastFocusSweep = 0;
-        if (now - lastFocusSweep >= 200 && g_lastPlugInput && now - g_lastPlugInput < INPUT_RECENT_MS) {
-            int fu = (int)g_focusedUnit, fa = (int)g_focusedA, fb = (int)g_focusedB;
-            if (fu == U_CH || fu == U_FX) {
-                Unit *u = unit_ptr(fu, fa, fb);
-                if (u && (fu == U_CH || u->inst) &&
-                    !u->lastAct && !u->identAt && !u->addAt && !u->addPend && !u->baselineAt && now >= u->suppressUntil) {
-                    lastFocusSweep = now;
-                    enqueue_unit(T_SNAP, fu, fa, fb, u->hash ? SNAP_IF_DIFF : SNAP_BASELINE, NULL);
-                }
-            }
+        static DWORD lastFastUp = 0, lastFastAt = 0;
+        DWORD plugUp = g_lastPlugUp;
+        int mouseHeld = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+        if (!mouseHeld && plugUp && now - plugUp >= 120 && now - plugUp < INPUT_RECENT_MS &&
+            (LONG)(plugUp - lastFastUp) > 0 && (!lastFastAt || now - lastFastAt >= 180)) {
+            lastFastUp = plugUp;
+            lastFastAt = now;
+            enqueue_unit(T_SNAP, U_CH, 0, 0, SNAP_FOCUSED_FAST, NULL);
         }
     }
-    // Round-robin sweep: catches state changes that touch no params (e.g. Serum wavetables).
-    // Only sweeps VST/FX slots when the user interacted outside Playlist / Piano roll.
-    if (now - lastSweep >= SWEEP_MS && g_lastPlugInput && now - g_lastPlugInput < INPUT_RECENT_MS) {
-        int total = nch + nm * MAX_FX_SLOTS, tries;
-        lastSweep = now;
-        for (tries = 0; tries < total; tries++) {
-            int k = (sweepPos++) % (total ? total : 1);
-            int unit = k < nch ? U_CH : U_FX;
-            int a = k < nch ? k : (k - nch) / MAX_FX_SLOTS, b = k < nch ? 0 : (k - nch) % MAX_FX_SLOTS;
-            Unit *u = unit_ptr(unit, a, b);
-            if (!u || (unit == U_FX && !u->inst)) continue;
-            if (u->lastAct || u->identAt || u->addAt || u->addPend || u->baselineAt || now < u->suppressUntil) continue;
-            enqueue_unit(T_SNAP, unit, a, b, u->hash ? SNAP_IF_DIFF : SNAP_BASELINE, NULL);
-            break;
+    // Round-robin sweep: catches non-param edits on light/native units once after input settles.
+    // Heavy VSTs (lastSaveMs >= 60ms) are excluded from background sweeps to prevent "Saving..." freezes.
+    {
+        DWORD plugIn = g_lastPlugInput;
+        int mouseHeld = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+        if (!mouseHeld && now - lastSweep >= SWEEP_MS && plugIn && now - plugIn >= 650 && now - plugIn < INPUT_RECENT_MS) {
+            int total = nch + nm * MAX_FX_SLOTS, tries;
+            lastSweep = now;
+            for (tries = 0; tries < total; tries++) {
+                int k = (sweepPos++) % (total ? total : 1);
+                int unit = k < nch ? U_CH : U_FX;
+                int a = k < nch ? k : (k - nch) / MAX_FX_SLOTS, b = k < nch ? 0 : (k - nch) % MAX_FX_SLOTS;
+                Unit *u = unit_ptr(unit, a, b);
+                if (!u || (unit == U_FX && !u->inst)) continue;
+                if (u->inst && u->lastSaveMs >= 60) continue;
+                if (u->lastAct || u->identAt || u->addAt || u->addPend || u->baselineAt || now < u->suppressUntil) continue;
+                if ((LONG)(plugIn - u->lastSweepAt) <= 0) continue;
+                u->lastSweepAt = now;
+                enqueue_unit(T_SNAP, unit, a, b, u->hash ? SNAP_IF_DIFF : SNAP_BASELINE, NULL);
+                break;
+            }
         }
     }
     // Fast automation-clip / native-channel sweep while editing in the Playlist (no VSTs / FX).
@@ -9305,19 +10676,31 @@ static void schedule_units(DWORD now) {
     (void)t; (void)s;
 }
 
-// Lightweight FNV-1a domain digests for silent Drift Check (channels + mixer/params).
+// Lightweight FNV-1a domain digests for silent Drift Check (channels structure + mixer/params).
+// Uses structural channel identity (count + plugin presence) instead of volatile .fst blob hashes
+// so VST3 plugins with non-deterministic preset serialization (e.g. Pigments) never trigger reload loops.
 static void compute_domain_digests(uint32_t *dCh, uint32_t *dMix, uint32_t *dPl) {
     uint32_t hCh = 2166136261u, hMix = 2166136261u;
     int i;
     hCh = (hCh ^ (uint32_t)(g_nChKnown > 0 ? g_nChKnown : 0)) * 16777619u;
     for (i = 0; i < g_nChKnown && i < MAX_CH; i++) {
-        hCh = (hCh ^ (uint32_t)(g_chU[i].hash & 0xFFFFFFFFu)) * 16777619u;
+        uint32_t tag = (g_chU[i].inst != NULL) ? 1u : 0u;
+        hCh = (hCh ^ tag) * 16777619u;
     }
     EnterCriticalSection(&g_slotLock);
+    // Order-independent commutative digest so differing slot insertion order never triggers false drift storms.
+    uint32_t mixXor = 0, mixSum = 0;
     for (i = 0; i < g_nslot; i++) {
-        hMix = (hMix ^ g_slots[i].id) * 16777619u;
-        hMix = (hMix ^ g_slots[i].last) * 16777619u;
+        uint32_t sid = g_slots[i].id;
+        // Exclude VST/plugin params (>= REC_PLUG_FIRST): plugins sync via .fst snapshots,
+        // and hashing/repairing them causes cross-plugin param corruption during Replace.
+        if (!IS_MUTE_ID(sid) && (sid & 0xFFFFu) >= REC_PLUG_FIRST) continue;
+        uint32_t sh = (sid * 2654435761u) ^ (g_slots[i].last * 2246822519u);
+        sh ^= sh >> 16;
+        mixXor ^= sh;
+        mixSum += sh;
     }
+    hMix = (hMix ^ mixXor) * 16777619u + mixSum;
     LeaveCriticalSection(&g_slotLock);
     if (dCh) *dCh = hCh;
     if (dMix) *dMix = hMix;
@@ -9364,6 +10747,21 @@ static DWORD WINAPI pollThread(LPVOID p) {
         n = g_nslot;
         for (i = 0; i < n; i++) {
             Slot *s = &g_slots[i];
+            if (s->volatileParam) continue;
+            if (s->suppressUntil) {
+                if ((int)(now - s->suppressUntil) < 0) continue;
+                s->suppressUntil = 0;
+                if (s->bridgeResync) {
+                    uint32_t settled = read_value(s->id);
+                    s->bridgeResync = 0;
+                    if (settled != REC_NONE) {
+                        EnterCriticalSection(&g_slotLock);
+                        s->last = settled;
+                        LeaveCriticalSection(&g_slotLock);
+                    }
+                    continue;
+                }
+            }
             LONG g0 = s->gen;
             uint32_t v = read_value(s->id);
             if (s->gen != g0) continue;                 // raced with an apply; re-read next tick
@@ -9375,6 +10773,27 @@ static DWORD WINAPI pollThread(LPVOID p) {
                 int unit, a, b;
                 Unit *u = unit_of_id(s->id, &unit, &a, &b) ? unit_ptr(unit, a, b) : NULL;
                 if (u && now < u->suppressUntil) continue;   // caused by a remote state load
+                if ((s->id & 0xFFFFu) >= REC_PLUG_FIRST) {
+                    // Quarantine VST3 unmapped/sentinel (-1.0f = 0xBF800000) or read-only params that bounce back right after APPLY.
+                    if (v == 0xBF800000u || prev == 0xBF800000u) {
+                        s->volatileParam = 1;
+                        logmsg("PARAM quarantined id=0x%08x (sentinel -1.0f)", s->id);
+                        continue;
+                    }
+                    if (s->lastApplyAt && (now - s->lastApplyAt) < 600 && v != s->lastAppliedVal) {
+                        if (!s->oscWinStart || now - s->oscWinStart > 5000) {
+                            s->oscWinStart = now;
+                            s->oscCount = 1;
+                        } else {
+                            s->oscCount++;
+                        }
+                        if (s->oscCount >= 2) {
+                            s->volatileParam = 1;
+                            logmsg("PARAM quarantined id=0x%08x (plugin rejected apply)", s->id);
+                        }
+                        continue;
+                    }
+                }
                 g_changes[nc].s = s; g_changes[nc].prev = prev; g_changes[nc].v = v; nc++;
             } else if (s->sendPending && now - s->lastSent >= PARAM_SEND_MS) {
                 param_send_pending(s, now);                  // a coalesced change: its newest value
@@ -9386,22 +10805,47 @@ static DWORD WINAPI pollThread(LPVOID p) {
         }
         if (g_structGen != gen0) { Sleep(POLL_MS); continue; }   // indices moved mid-tick
 
-        // per-unit activity: remember it, and flag preset-sized bursts
-        // (a huge tick is a project load, handled by the bulk guard below)
-        for (i = 0; i < nc && nc < 2000; i++) {
-            int unit, a, b, j, cnt = 0;
-            Unit *u;
-            if (!unit_of_id(g_changes[i].s->id, &unit, &a, &b) || !(u = unit_ptr(unit, a, b))) continue;
-            u->lastAct = now;
-            InterlockedExchange(&g_focusedUnit, unit);
-            InterlockedExchange(&g_focusedA, a);
-            InterlockedExchange(&g_focusedB, b);
-            g_lastLocalEditAt = now;
-            for (j = 0; j < nc; j++) {
-                int u2, a2, b2;
-                if (unit_of_id(g_changes[j].s->id, &u2, &a2, &b2) && u2 == unit && a2 == a && b2 == b) cnt++;
+        // per-unit activity: remember it, and flag preset/replace bursts in O(nc)
+        {
+            struct { Unit *u; int unit, a, b, plugCnt; } touched[64];
+            int nt = 0;
+            for (i = 0; i < nc; i++) {
+                int unit, a, b, j;
+                Unit *u;
+                if (!unit_of_id(g_changes[i].s->id, &unit, &a, &b) || !(u = unit_ptr(unit, a, b))) continue;
+                int isPlug = plug_param_unit(g_changes[i].s->id, &unit, &a, &b);
+                for (j = 0; j < nt && touched[j].u != u; j++) {}
+                if (j == nt && nt < 64) {
+                    touched[nt].u = u; touched[nt].unit = unit; touched[nt].a = a; touched[nt].b = b;
+                    touched[nt].plugCnt = 0;
+                    nt++;
+                }
+                if (j < nt && isPlug) touched[j].plugCnt++;
             }
-            if (cnt >= BURST_PARAMS) u->burst = 1;
+            // Only treat as per-unit activity when it's not a multi-container project load
+            if (nt < BULK_MIN_CONTAINERS) {
+                for (i = 0; i < nt; i++) {
+                    Unit *u = touched[i].u;
+                    u->lastAct = now;
+                    InterlockedExchange(&g_focusedUnit, touched[i].unit);
+                    InterlockedExchange(&g_focusedA, touched[i].a);
+                    InterlockedExchange(&g_focusedB, touched[i].b);
+                    g_lastLocalEditAt = now;
+                    if (touched[i].plugCnt >= BURST_PARAMS) {
+                        u->burst = 1;
+                        if (touched[i].plugCnt >= 64) {
+                            // Large burst = plugin Replace or full reset: clear stale quarantine
+                            // and discard any remote T_PARAM in flight for the old plugin.
+                            unit_reset_volatile_params(touched[i].unit, touched[i].a, touched[i].b);
+                            drop_queued_unit_params(touched[i].unit, touched[i].a, touched[i].b);
+                            u->dropRemoteUntil = now + 3000;
+                            logmsg("PLUG replace/burst (%d params) on %s %d/%d: suppressing param.set storm",
+                                   touched[i].plugCnt, touched[i].unit == U_CH ? "ch" : "fx",
+                                   touched[i].a, touched[i].b);
+                        }
+                    }
+                }
+            }
         }
         schedule_units(now);
 
@@ -9433,9 +10877,14 @@ static DWORD WINAPI pollThread(LPVOID p) {
             char key[32];
             int unit, a, b;
             Unit *pu = plug_param_unit(s->id, &unit, &a, &b) ? unit_ptr(unit, a, b) : NULL;
-            if (pu && (pu->burst || plug_held_by_peer(unit, a, b, key, sizeof(key)))) {
-                // a preset-sized change (or someone is replacing this plugin's whole state right
-                // now): under the plugin's lock, like the state that follows it
+            if (pu && pu->burst) {
+                // Preset switch or plugin Replace: never flood the network with hundreds/thousands
+                // of individual param.set ops — the atomic .fst snapshot (T_SNAP) syncs everything.
+                s->sendPending = 0;
+                continue;
+            }
+            if (pu && plug_held_by_peer(unit, a, b, key, sizeof(key))) {
+                // someone is replacing this plugin's whole state right now: snap back
                 if (!plug_lock_param(unit, a, b, s, g_changes[i].prev, key, sizeof(key))) {
                     logmsg("LOCK %s held by another user: param 0x%08x snapped back", key, s->id);
                     enqueue_apply(s->id, g_changes[i].prev);
@@ -9462,7 +10911,7 @@ static DWORD WINAPI pollThread(LPVOID p) {
         // Phase 1B: Silent Drift Check ("Raio-X silencioso") every 15s while idle (>=3s since last edit)
         {
             static DWORD lastDigest = 0;
-            if (g_isLeader && g_netState == NET_ON && !g_projBusy &&
+            if (g_isLeader && g_netState == NET_ON && !g_projBusy && !closing_now() && !struct_sync_busy(now) &&
                 now - lastDigest >= 15000 && (!g_lastLocalEditAt || now - g_lastLocalEditAt >= 3000)) {
                 uint32_t dCh = 0, dMix = 0, dPl = 0;
                 compute_domain_digests(&dCh, &dMix, &dPl);
@@ -9491,19 +10940,26 @@ static int jget_paramkey(const char *s, uint32_t *id) {
     return 1;
 }
 
-// Leader: send every known value so a joining member converges to our state.
+// Leader: send native Mixer/Channel/Global values so a joining/drifted member converges
+// without overwriting VST plugin params (plugins sync atomically via .fst snapshots).
 static void send_full_state(void) {
-    int i, n = 0, cap = 64 + g_nslot * 24;
+    int i, n = 0, ns;
+    EnterCriticalSection(&g_slotLock);
+    ns = g_nslot;
+    size_t cap = 64 + (size_t)ns * 28;
     char *buf = (char *)malloc(cap);
-    if (!buf) { logmsg("STATE send_full_state out of memory (%d bytes)", cap); return; }
+    if (!buf) { LeaveCriticalSection(&g_slotLock); logmsg("STATE send_full_state out of memory (%zu bytes)", cap); return; }
     int o = sprintf_s(buf, cap, "{\"t\":\"op\",\"op\":{\"kind\":\"state.full\",\"vals\":[");
-    for (i = 0; i < g_nslot; i++) {
+    for (i = 0; i < ns && (size_t)o + 32 < cap; i++) {
+        uint32_t sid = g_slots[i].id;
+        if (!IS_MUTE_ID(sid) && (sid & 0xFFFFu) >= REC_PLUG_FIRST) continue;
         uint32_t v = g_slots[i].last;
         if (v == REC_NONE) continue;
-        o += sprintf_s(buf + o, cap - o, "%s[%u,%u]", n ? "," : "", g_slots[i].id, v);
+        o += sprintf_s(buf + o, cap - (size_t)o, "%s[%u,%u]", n ? "," : "", sid, v);
         n++;
     }
-    sprintf_s(buf + o, cap - o, "]}}");
+    LeaveCriticalSection(&g_slotLock);
+    sprintf_s(buf + o, cap - (size_t)o, "]}}");
     ws_send(buf);
     free(buf);
     logmsg("STATE sent %d values", n);
@@ -9525,9 +10981,54 @@ static void pend_put(uint32_t id, uint32_t v) {
     LeaveCriticalSection(&g_qLock);
 }
 
+static void unit_reset_volatile_params(int unit, int a, int b) {
+    int i, un, ua, ub;
+    EnterCriticalSection(&g_slotLock);
+    for (i = 0; i < g_nslot; i++) {
+        Slot *s = &g_slots[i];
+        if (!plug_param_unit(s->id, &un, &ua, &ub) || un != unit || ua != a || ub != b) continue;
+        s->volatileParam = 0;
+        s->oscCount = 0;
+        s->oscWinStart = 0;
+        s->lastApplyAt = 0;
+        s->sendPending = 0;
+    }
+    LeaveCriticalSection(&g_slotLock);
+}
+
+static void drop_queued_unit_params(int unit, int a, int b) {
+    int i, un, ua, ub, kept = 0, dropped = 0;
+    EnterCriticalSection(&g_qLock);
+    for (i = g_qh; i != g_qt; i = (i + 1) % QCAP) {
+        QItem *q = &g_q[i];
+        if (q->type == T_PARAM && q->id != REC_NONE &&
+            plug_param_unit(q->id, &un, &ua, &ub) && un == unit && ua == a && ub == b) {
+            q->id = REC_NONE;
+            dropped++;
+        }
+    }
+    for (i = 0; i < g_npend; i++) {
+        if (plug_param_unit(g_pend[i].id, &un, &ua, &ub) && un == unit && ua == a && ub == b) {
+            dropped++;
+            continue;
+        }
+        g_pend[kept++] = g_pend[i];
+    }
+    g_npend = kept;
+    LeaveCriticalSection(&g_qLock);
+    if (dropped) logmsg("PLUG dropped %d stale queued params for %s %d/%d", dropped, unit == U_CH ? "ch" : "fx", a, b);
+}
+
 // Apply an inbound value (queued for the main thread). onlyIfDiff skips values
 // we already have (join state). Returns 1 if an apply was queued.
 static int route_inbound(uint32_t id, uint32_t v, int onlyIfDiff, int glow) {
+    {
+        int puUnit, puA, puB;
+        if (plug_param_unit(id, &puUnit, &puA, &puB)) {
+            Unit *pu = unit_ptr(puUnit, puA, puB);
+            if (pu && pu->dropRemoteUntil && (LONG)(GetTickCount() - pu->dropRemoteUntil) < 0) return 0;
+        }
+    }
     if (!add_slot(id)) { pend_put(id, v); return 0; }
     Slot *s = slot_by_id(id);
     if (onlyIfDiff && s && s->last == v) return 0;
@@ -9654,32 +11155,27 @@ static const struct { const char *code, *status, *alert; } k_netErrors[] = {
     { "bad_password", "Wrong session password", "Wrong session password." },
     { "no_session", "Session not found",
       "That session isn't running.\n\nCheck the link, and ask the host whether they are still hosting." },
-    { "full", "All sessions are in use", "All sessions on this server are in use right now.\n\nTry again later." },
+    { "full", "Session already active", "A session is already running on this server." },
     { "owner_required", "Server password needed",
       "This server needs its password to start a session.\n\nCtrl+click Host and enter it (whoever runs the server has it)." },
-    { "in_use", "Session 00 is already running", "Session 00 is already running." },
-    { "bad_owner", "Wrong owner key", "Wrong owner key." },
+    { "bad_owner", "Wrong server password", "Wrong server password." },
     { "too_many_attempts", "Too many wrong passwords",
       "Too many wrong passwords from this computer.\n\nWait 10 minutes, then try again." },
     { "id_in_use", "Already in this session", "You are already in this session (from another FL?)." },
     { "session_full", "Session is full", "That session already has 8 people." },
-    { "data_limit", "Daily data limit reached",
-      "The server's daily data limit is used up (for everyone, or for your connection). "
-      "It resets at midnight UTC.\n\nTry again tomorrow." },
     { "too_many_connections", "Too many connections", "Too many flcoop connections from your network right now." },
-    { "bad_request", "Bad session password", "The session password must be 1 to 128 characters." },
+    { "notes_merge", "Update required (notes merge)",
+      "This session merges simultaneous note edits. Update flcoop to join." },
+    { "version_mismatch", "Version mismatch",
+      "Your flcoop version does not match the host's version. Update flcoop to join." },
     { "bad_invite", "Convite invalido ou expirado", "Esse convite curto ja foi usado, expirou ou nao existe." },
     { "bad_resume", "Falha ao retomar host", "Token de retomada do host invalido ou ausente." },
     { "kicked", "Removido da sessao", "Voce foi removido da sessao pelo host." },
-    { "idle", "Session closed: 5 minutes idle",
-      "The session was closed after 5 minutes without activity.\n\nHost again to start a new one." },
 };
 
 static void net_server_error(const char *m) {
     char pat[48];
     int i;
-    uint32_t ms = 0;
-    if ((jget_u32(m, "cooldown", &ms) || jget_u32(m, "retry_in", &ms)) && ms) g_coolUntil = GetTickCount64() + ms;
     if (strstr(m, "\"code\":\"zone_locked\"")) {
         int zid = 0;
         char owner[64] = "", hb[128];
@@ -9697,38 +11193,40 @@ static void net_server_error(const char *m) {
             int zi;
             for (zi = 0; zi < nZones; zi++) {
                 if (zones[zi].id == zid) {
-                    char rkey[32];
+                    char rkey[32], *rdup;
                     if (zones[zi].scope == FLIM_ZONE_PAT) sprintf_s(rkey, sizeof(rkey), "pat:%d", zones[zi].pat);
                     else sprintf_s(rkey, sizeof(rkey), "clips:%d", zones[zi].arr);
-                    enqueue_unit(T_UNITREVERT, 0, 0, 0, 0, rkey);
+                    rdup = _strdup(rkey);
+                    if (rdup) enqueue_unit(T_UNITREVERT, 0, 0, 0, 0, rdup);
                     break;
                 }
             }
         }
         return;
     }
-    if (strstr(m, "\"code\":\"zone_conflict\"") || strstr(m, "\"code\":\"zone_limit\"")) {
+    if (strstr(m, "\"code\":\"zone_conflict\"") || strstr(m, "\"code\":\"zone_limit\"") ||
+        strstr(m, "\"code\":\"not_leader\"") || strstr(m, "\"code\":\"locked\"") ||
+        strstr(m, "\"code\":\"not_found\"") || strstr(m, "\"code\":\"no_snapshot\"") ||
+        strstr(m, "\"code\":\"bad_json\"") || strstr(m, "\"code\":\"unknown\"")) {
         int zid = 0;
-        char emsg[128] = "";
+        char emsg[160] = "";
         if (int_after(m, NULL, "\"zoneId\":", &zid) && zid > 0) {
             InterlockedExchange(&g_zoneFlashId, zid);
             g_zoneFlashUntil = GetTickCount() + 650;
         }
         if (fx_jstr(m, "msg", emsg, sizeof(emsg)) && emsg[0]) fl_hint(emsg);
-        else fl_hint("Nao foi possivel travar esta zona.");
+        else fl_hint("Acao recusada pelo servidor.");
         return;
     }
-    if (strstr(m, "\"code\":\"time_up\"")) {
-        strcpy_s(g_netErr, sizeof(g_netErr), "Time's up: session ended");
-        net_info("Time's up: this session's 15 minutes are over.\n\n"
-                 "Everything you made stays in your FL. You can host or join a session again in 5 minutes.");
-        return;
-    }
-    if (strstr(m, "\"code\":\"cooldown\"")) {
-        unsigned cs = cooldown_secs();
-        strcpy_s(g_netErr, sizeof(g_netErr), "Cooldown");
-        net_info("COOLDOWN: you can host or join a session again in %u:%02u.\n\n"
-                 "After a session's time runs out, everyone in it waits 5 minutes, so others get a turn.", cs / 60, cs % 60);
+    if (strstr(m, "\"code\":\"bad_request\"")) {
+        char emsg[160] = "";
+        if (g_netState == NET_ON) {
+            if (fx_jstr(m, "msg", emsg, sizeof(emsg)) && emsg[0]) fl_hint(emsg);
+            return;
+        }
+        strcpy_s(g_netErr, sizeof(g_netErr), "Bad session password");
+        if (fx_jstr(m, "msg", emsg, sizeof(emsg)) && emsg[0]) net_alert("%s", emsg);
+        else net_alert("The session password must be 1 to 128 characters.");
         return;
     }
     for (i = 0; i < (int)(sizeof(k_netErrors) / sizeof(k_netErrors[0])); i++) {
@@ -9791,12 +11289,14 @@ static void handle_msg_inner(const char *m) {
     } else if (strstr(m, "\"t\":\"op\"") && strstr(m, "\"kind\":\"plug.state\"")) {
         if (parse_unit(m, &unit, &a, &b, &path) && path) enqueue_unit(T_LOAD, unit, a, b, 0, path);
     } else if (strstr(m, "\"t\":\"op\"") && strstr(m, "\"kind\":\"chan.add\"")) {
+        g_lastStructOpAt = GetTickCount();
         if (parse_unit(m, &unit, &a, &b, &path) && path) {
             int at = -1;
             int_after(m, NULL, "\"at\":", &at);
             enqueue_unit(T_ADDCH, U_CH, a, at, 0, path);
         }
     } else if (strstr(m, "\"t\":\"op\"") && strstr(m, "\"kind\":\"chan.del\"")) {
+        g_lastStructOpAt = GetTickCount();
         if (int_after(m, NULL, "\"ch\":", &a)) enqueue_unit(T_DELCH, U_CH, a, 0, 0, NULL);
     } else if (strstr(m, "\"t\":\"op\"") && (strstr(m, "\"kind\":\"notes.merge\"") || strstr(m, "\"kind\":\"notes.mergefull\"") ||
                                                strstr(m, "\"kind\":\"notes.mergereq\""))) {
@@ -9820,6 +11320,20 @@ static void handle_msg_inner(const char *m) {
         on_focus(m);
     } else if (strstr(m, "\"t\":\"op\"") && strstr(m, "\"kind\":\"cur\"")) {
         on_cursor(m);
+    } else if (strstr(m, "\"t\":\"op\"") && strstr(m, "\"kind\":\"jam.note\"")) {
+        const char *f = strstr(m, "\"from\":\"");
+        int ch = 0, note = -1, vel = 0;
+        if (g_liveJamEnabled && int_after(m, NULL, "\"ch\":", &ch) &&
+            int_after(m, NULL, "\"n\":", &note) && int_after(m, NULL, "\"v\":", &vel)) {
+            flim_midi_bridge_jam_note(ch, note, vel);
+            if (f && vel > 0) {
+                char fromId[64];
+                int fi = 0;
+                for (f += 8; f[fi] && f[fi] != '"' && fi < (int)sizeof(fromId) - 1; fi++) fromId[fi] = f[fi];
+                fromId[fi] = 0;
+                if (fromId[0]) peer_note_activity(fromId, "jam");
+            }
+        }
     } else if (strstr(m, "\"t\":\"op\"") && strstr(m, "\"kind\":\"notes.full\"")) {
         if (!g_isLeader) {
             unsigned char *keep = (unsigned char *)calloc(MAX_PAT, 1);
@@ -9857,38 +11371,49 @@ static void handle_msg_inner(const char *m) {
             if (g_netBar) PostMessageW(g_netBar, WM_FLIM_STATUS, 0, 0);
         }
     } else if (strstr(m, "\"t\":\"op\"") && strstr(m, "\"kind\":\"state.digest\"")) {
-        if (!g_isLeader && !g_projBusy) {
+        if (!g_isLeader && !g_projBusy && !closing_now()) {
             static DWORD lastRepairReq = 0;
+            static int chDriftStreak = 0;
             DWORD now = GetTickCount();
-            if (!g_lastLocalEditAt || now - g_lastLocalEditAt >= 3000) {
+            if (struct_sync_busy(now)) {
+                chDriftStreak = 0;
+            } else if (!g_lastLocalEditAt || now - g_lastLocalEditAt >= 3000) {
                 uint32_t rCh = 0, rMix = 0, rPl = 0, lCh = 0, lMix = 0, lPl = 0;
                 if (jget_u32(m, "ch", &rCh) && jget_u32(m, "mix", &rMix) && jget_u32(m, "pl", &rPl)) {
                     compute_domain_digests(&lCh, &lMix, &lPl);
-                    int badCh = (rCh != lCh), badMix = (rMix != lMix);
-                    if (!badCh && !badMix) {
+                    int rawBadCh = (rCh != lCh), badMix = (rMix != lMix);
+                    if (rawBadCh) chDriftStreak++;
+                    else chDriftStreak = 0;
+                    int badCh = (rawBadCh && chDriftStreak >= 2);
+                    if (!rawBadCh && !badMix) {
                         if (sync_state_get(NULL, 0) != 0) {
                             sync_state_set(0, NULL);
                             if (g_netBar) PostMessageW(g_netBar, WM_FLIM_STATUS, 0, 0);
                         }
-                    } else if (now - lastRepairReq >= 15000) {
+                    } else if ((badCh || badMix) && now - lastRepairReq >= 15000) {
                         char rep[128];
                         lastRepairReq = now;
                         sync_state_set(badCh ? 2 : 1, badCh ? "canais" : "mixer/params");
                         sprintf_s(rep, sizeof(rep), "{\"t\":\"op\",\"op\":{\"kind\":\"state.repair\",\"ch\":%d,\"mix\":%d,\"pl\":0}}", badCh, badMix);
                         ws_send(rep);
                         if (g_netBar) PostMessageW(g_netBar, WM_FLIM_STATUS, 0, 0);
-                        logmsg("DRIFT detected (ch:%u!=%u mix:%u!=%u): requested state.repair", lCh, rCh, lMix, rMix);
+                        logmsg("DRIFT detected (ch:%u!=%u streak=%d mix:%u!=%u): requested state.repair", lCh, rCh, chDriftStreak, lMix, rMix);
                     }
                 }
             }
         }
     } else if (strstr(m, "\"t\":\"op\"") && strstr(m, "\"kind\":\"state.repair\"")) {
-        if (g_isLeader && !g_projBusy) {
+        DWORD now = GetTickCount();
+        if (g_isLeader && !g_projBusy && !closing_now() && !struct_sync_busy(now)) {
+            static DWORD lastProjRepair = 0;
             uint32_t needMix = 0, needCh = 0;
             jget_u32(m, "mix", &needMix);
             jget_u32(m, "ch", &needCh);
             if (needMix) send_full_state();
-            if (needCh) enqueue_unit(T_PROJSNAP, 0, 0, 0, 0, NULL);
+            if (needCh && (!lastProjRepair || now - lastProjRepair >= 60000)) {
+                lastProjRepair = now;
+                enqueue_unit(T_PROJSNAP, 0, 0, 0, 0, NULL);
+            }
         }
     } else if (strstr(m, "\"t\":\"welcome\"")) {
         EnterCriticalSection(&g_netTextLock);
@@ -9927,12 +11452,6 @@ static void handle_msg_inner(const char *m) {
                 net_info("Aviso de versao (S12): o host usa flcoop v%s e voce esta na v%s. Atualize o flcoop para evitar incompatibilidades.", hv, FLIM_VERSION);
             }
         }
-        {   // time limit: counted down in the bar; members get the note now, the host in the hosted dialog
-            uint32_t ms = 0;
-            jget_u32(m, "ends_in", &ms);
-            g_endsAt = ms ? GetTickCount64() + ms : 0;
-            if (ms && !g_hosting) net_info("%s", LIMIT_TEXT);
-        }
         if (g_hosting && g_isLeader) hosted_ready();
         {
             uint32_t wSeq = 0, wEp = 0;
@@ -9950,6 +11469,26 @@ static void handle_msg_inner(const char *m) {
             COLORREF pclr = cursor_color(from[0] ? from : "?");
             param_pill_record(id, v, from, pclr);
             route_inbound(id, v, 0, (int)(0x80000000u | pclr));
+        }
+    } else if (strstr(m, "\"t\":\"project_swap\"")) {
+        on_project_swap(m);
+    } else if (strstr(m, "\"t\":\"lock_state\"")) {
+        const char *p = strstr(m, "\"locks\":[");
+        while (p && (p = strstr(p, "\"key\":\"param:")) != NULL) {
+            uint32_t lid = (uint32_t)strtoul(p + 13, NULL, 16);
+            const char *own = strstr(p, "\"owner\":\"");
+            const char *end = strchr(p, '}');
+            if (own && (!end || own < end)) {
+                char oId[64];
+                int oi = 0;
+                for (own += 9; own[oi] && own[oi] != '"' && oi < (int)sizeof(oId) - 1; oi++) oId[oi] = own[oi];
+                oId[oi] = 0;
+                if (oId[0] && strcmp(oId, g_myId) != 0) {
+                    Slot *s = slot_by_id(lid);
+                    if (s) s->lockedByPeer = 1;
+                }
+            }
+            p += 13;
         }
     } else if ((strstr(m, "\"t\":\"lock\"") || strstr(m, "\"t\":\"lock_released\"")) && on_unit_lock(m)) {
         // pattern / playlist lock (mutexing)
@@ -10079,13 +11618,6 @@ static void sha_end(Sha *s, char hex[65]) {
     BCryptDestroyHash(s->h);
     BCryptCloseAlgorithmProvider(s->alg, 0);
     for (i = 0; i < 32; i++) sprintf_s(hex + i * 2, 3, "%02x", d[i]);
-}
-static void sha_hex(const void *p, size_t n, char hex[65]) {
-    Sha s;
-    hex[0] = 0;
-    if (!sha_begin(&s)) return;
-    sha_add(&s, p, n);
-    sha_end(&s, hex);
 }
 static int is_hex64(const char *h) {
     int i;
@@ -10255,7 +11787,6 @@ static int expand_path(const wchar_t *p, wchar_t *out, int cap) {
 }
 
 // ---- FLP / .fst images ----
-typedef int (*flpev_t)(void *ctx, int id, const unsigned char *p, size_t n, size_t at, size_t end);
 // Walk the events of an FLP image ("FLhd" header chunk, then one "FLdt" chunk). cb gets each
 // event: id, payload, and the event's byte range [at, end). Returns 0 if d is no FLP image.
 static int flp_walk(const unsigned char *d, size_t n, flpev_t cb, void *ctx) {
@@ -10863,8 +12394,11 @@ static void e6_check_flp_vsts(const unsigned char *d, size_t n) {
             if (nMiss > 0) strncat_s(missList, sizeof(missList), ", ", _TRUNCATE);
             strncat_s(missList, sizeof(missList), flp->names[i], _TRUNCATE);
             json_esc(flp->names[i], esc, sizeof(esc));
-            o += sprintf_s(json + o, sizeof(json) - o, "%s\"%s\"", nMiss > 0 ? "," : "", esc);
-            nMiss++;
+            size_t need = strlen(esc) + 8;
+            if ((size_t)o + need + 8 < sizeof(json)) {
+                o += sprintf_s(json + o, sizeof(json) - (size_t)o, "%s\"%s\"", nMiss > 0 ? "," : "", esc);
+                nMiss++;
+            }
         }
     }
     sprintf_s(json + o, sizeof(json) - o, "]}}");
@@ -11032,7 +12566,7 @@ static char *samples_attach(const char *msg, const unsigned char *blob, size_t n
             L"The other people in this session don't have %d of the samples used here.\n\n"
             L"Sending them uploads %.1f MB (%s bytes).\n\n"
             L"Send them now?\n\n"
-            L"Yes: upload them (flim sends your other changes after the upload).\n"
+            L"Yes: upload them (flcoop sends your other changes after the upload).\n"
             L"No: don't send these samples. They will be missing for the others.",
             nup, upBytes / 1048576.0, grouped);
         logmsg("SAMPLES asking before uploading %llu bytes (%d files)", (unsigned long long)upBytes, nup);
@@ -11042,7 +12576,7 @@ static char *samples_attach(const char *msg, const unsigned char *blob, size_t n
             FLASHWINFO fw = { sizeof(fw), g_mainForm, FLASHW_TRAY | FLASHW_TIMERNOFG, 0, 0 };
             FlashWindowEx(&fw);
         }
-        if (MessageBoxW(g_mainForm, q, L"flim: send samples?", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) != IDYES) {
+        if (MessageBoxW(g_mainForm, q, L"flcoop: send samples?", MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) != IDYES) {
             for (i = 0; i < ne; i++) {
                 if (!E[i].upload) continue;
                 decline(E[i].hex);
@@ -11107,19 +12641,44 @@ static void out_push(char *msg, unsigned char *blob, size_t n) {   // caller hol
     g_outTail = it;
 }
 
-// Non-blocking send: regular ops (notes, knobs, chat, locks, cur) go straight out over g_sendLock
-// without blocking behind large sample uploads in outThread.
+// Ephemeral ops (cursor, focus, live jam, drift digest) may bypass sample upload/download queues.
+static int is_ephemeral_op(const char *msg) {
+    if (!msg) return 1;
+    if (!strstr(msg, "\"t\":\"op\"")) return 1;
+    return strstr(msg, "\"kind\":\"cur\"") != NULL ||
+           strstr(msg, "\"kind\":\"focus\"") != NULL ||
+           strstr(msg, "\"kind\":\"jam.note\"") != NULL ||
+           strstr(msg, "\"kind\":\"state.digest\"") != NULL;
+}
+
+// Keep state-mutating ops strictly ordered behind queued sample uploads (chan.add / plug.state / project.load),
+// while letting ephemeral ops, chat, locks, and heartbeats flow immediately without blocking.
 static void ws_send(const char *msg) {
+    if (!msg) return;
+    if (!is_ephemeral_op(msg)) {
+        EnterCriticalSection(&g_outLock);
+        if (g_outHead || g_outBusy) {
+            char *dup = _strdup(msg);
+            if (dup) out_push(dup, NULL, 0);
+            LeaveCriticalSection(&g_outLock);
+            if (dup) SetEvent(g_outEvt);
+            return;
+        }
+        LeaveCriticalSection(&g_outLock);
+    }
     ws_send_now(msg);
 }
 
 // An op whose data (an .flp / .fst image) may reference samples. Takes ownership of msg.
 static void ws_send_samples(char *msg, const unsigned char *blob, size_t n) {
     unsigned char *copy;
+    int isChanAdd;
     if (!g_ws || !msg) { free(msg); return; }
     copy = (unsigned char *)malloc(n ? n : 1);
     if (!copy) { logmsg("ws_send_samples out of memory (%zu bytes)", n); free(msg); return; }
     if (n) memcpy(copy, blob, n);
+    isChanAdd = (strstr(msg, "\"kind\":\"chan.add\"") != NULL);
+    if (isChanAdd) InterlockedIncrement(&g_outChanAddPend);
     EnterCriticalSection(&g_outLock);
     out_push(msg, copy, n);
     LeaveCriticalSection(&g_outLock);
@@ -11132,6 +12691,7 @@ static DWORD WINAPI outThread(LPVOID p) {
         WaitForSingleObject(g_outEvt, INFINITE);
         for (;;) {
             OutItem *it;
+            int isChanAdd;
             EnterCriticalSection(&g_outLock);
             it = g_outHead;
             if (!it) { g_outBusy = 0; LeaveCriticalSection(&g_outLock); break; }
@@ -11139,6 +12699,7 @@ static DWORD WINAPI outThread(LPVOID p) {
             if (!g_outHead) g_outTail = NULL;
             g_outBusy = 1;
             LeaveCriticalSection(&g_outLock);
+            isChanAdd = (strstr(it->msg, "\"kind\":\"chan.add\"") != NULL);
             if (it->blob) {
                 char *m2 = samples_attach(it->msg, it->blob, it->blobn);
                 if (m2) { free(it->msg); it->msg = m2; }
@@ -11146,6 +12707,10 @@ static DWORD WINAPI outThread(LPVOID p) {
             EnterCriticalSection(&g_outLock);        // direct senders wait: nothing overtakes this one
             ws_send_now(it->msg);
             LeaveCriticalSection(&g_outLock);
+            if (isChanAdd) {
+                LONG rem = InterlockedDecrement(&g_outChanAddPend);
+                if (rem < 0) InterlockedExchange(&g_outChanAddPend, 0);
+            }
             free(it->msg); free(it->blob); free(it);
         }
     }
@@ -11153,6 +12718,13 @@ static DWORD WINAPI outThread(LPVOID p) {
 
 // ---- receiver & Phase 4 self-contained projects / cache management ----
 static void flcoop_docs_dir(wchar_t *out, int cap, const wchar_t *sub) {
+    PWSTR kf = NULL;
+    if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_Documents, 0, NULL, &kf)) && kf && kf[0]) {
+        _snwprintf_s(out, (size_t)cap, _TRUNCATE, L"%s\\%s", kf, sub);
+        CoTaskMemFree(kf);
+        return;
+    }
+    if (kf) CoTaskMemFree(kf);
     DWORD k = GetEnvironmentVariableW(L"USERPROFILE", out, cap);
     if (!k || k >= (DWORD)cap) wcscpy_s(out, cap, L"C:");
     wcscat_s(out, cap, L"\\Documents\\");
@@ -11175,7 +12747,7 @@ static void cache_path_in(const wchar_t *baseDir, const char *hex, const wchar_t
     while (b > p && b[-1] != L'\\' && b[-1] != L'/') b--;
     wcsncpy_s(name, MAX_PATH, *b ? b : L"sample.wav", _TRUNCATE);
     for (i = 0; name[i]; i++) if (wcschr(L"\\/:*?\"<>|", name[i]) || name[i] < 32) name[i] = L'_';
-    swprintf_s(out, cap, L"%s\\%.16S\\%s", baseDir, hex, name);
+    _snwprintf_s(out, (size_t)cap, _TRUNCATE, L"%s\\%.16S\\%s", baseDir, hex, name);
 }
 
 static void cache_path(const char *hex, const wchar_t *p, wchar_t *out, int cap) {
@@ -11346,15 +12918,31 @@ typedef struct {
 
 static DWORD WINAPI export_zip_thread(LPVOID p) {
     ExportZipJob *job = (ExportZipJob *)p;
-    wchar_t cmd[MAX_PATH * 6];
+    wchar_t sysDir[MAX_PATH], tarExe[MAX_PATH], cmd[MAX_PATH * 6], flpGlob[MAX_PATH * 2];
+    wchar_t flpName[MAX_PATH] = L"";
+    WIN32_FIND_DATAW fd;
     STARTUPINFOW si; PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
     memset(&pi, 0, sizeof(pi));
-    swprintf_s(cmd, MAX_PATH * 6,
-               L"powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command \"Compress-Archive -Path '%s\\*_flcoop.flp','%s\\Samples','%s\\Historico' -DestinationPath '%s' -Force\"",
-               job->projDir, job->projDir, job->projDir, job->zipPath);
-    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+    if (!GetSystemDirectoryW(sysDir, MAX_PATH)) wcscpy_s(sysDir, MAX_PATH, L"C:\\Windows\\System32");
+    swprintf_s(tarExe, MAX_PATH, L"%s\\tar.exe", sysDir);
+    swprintf_s(flpGlob, MAX_PATH * 2, L"%s\\*_flcoop.flp", job->projDir);
+    HANDLE hf = FindFirstFileW(flpGlob, &fd);
+    if (hf != INVALID_HANDLE_VALUE) {
+        wcsncpy_s(flpName, MAX_PATH, fd.cFileName, _TRUNCATE);
+        FindClose(hf);
+    }
+    if (flpName[0]) {
+        swprintf_s(cmd, MAX_PATH * 6,
+                   L"\"%s\" -a -c -f \"%s\" -C \"%s\" \"%s\" Samples Historico",
+                   tarExe, job->zipPath, job->projDir, flpName);
+    } else {
+        swprintf_s(cmd, MAX_PATH * 6,
+                   L"\"%s\" -a -c -f \"%s\" -C \"%s\" Samples Historico",
+                   tarExe, job->zipPath, job->projDir);
+    }
+    if (CreateProcessW(tarExe, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, job->projDir, &si, &pi)) {
         WaitForSingleObject(pi.hProcess, 120000);
         DWORD ec = 1;
         GetExitCodeProcess(pi.hProcess, &ec);
@@ -11368,7 +12956,7 @@ static DWORD WINAPI export_zip_thread(LPVOID p) {
             fl_hint("Falha ao compactar .zip do projeto");
         }
     } else {
-        fl_hint("Nao foi possivel iniciar PowerShell para gerar .zip");
+        fl_hint("Nao foi possivel iniciar tar.exe para gerar .zip");
     }
     free(job);
     return 0;
@@ -11555,17 +13143,20 @@ static void replay_held_and_end(void) {
 }
 
 // Every inbound message comes through here (receive thread).
-// Only messages with sample lists or full project loads go to inThread so notes, knobs and chat
-// keep flowing smoothly while large audio files download in background.
+// Messages with sample lists or full project loads go to inThread; any subsequent state-mutating op
+// queues behind them while inThread is active so chan.del/order/clips/plug.state never overtake chan.add/project.load.
 static void inbox_msg(const char *m) {
-    int needsBg = strstr(m, "\"samples\":[") != NULL || strstr(m, "\"kind\":\"project.load\"") != NULL;
-    if (needsBg) {
+    int isChanAdd = strstr(m, "\"kind\":\"chan.add\"") != NULL;
+    int mustBg = strstr(m, "\"samples\":[") != NULL || strstr(m, "\"kind\":\"project.load\"") != NULL;
+    int mutOp = !is_ephemeral_op(m);
+    if (mustBg || mutOp) {
         int queued = 0;
         EnterCriticalSection(&g_inLock);
-        {
+        if (mustBg || g_inHead || g_inBusy) {
             InItem *it = (InItem *)calloc(1, sizeof(InItem));
             char *dup = it ? _strdup(m) : NULL;
             if (it && dup) {
+                if (isChanAdd) InterlockedIncrement(&g_inChanAddPend);
                 it->msg = dup;
                 if (g_inTail) g_inTail->next = it; else g_inHead = it;
                 g_inTail = it;
@@ -11587,6 +13178,7 @@ static DWORD WINAPI inThread(LPVOID p) {
         WaitForSingleObject(g_inEvt, INFINITE);
         for (;;) {
             InItem *it;
+            int isChanAdd;
             EnterCriticalSection(&g_inLock);
             it = g_inHead;
             if (!it) { g_inBusy = 0; LeaveCriticalSection(&g_inLock); break; }
@@ -11594,8 +13186,13 @@ static DWORD WINAPI inThread(LPVOID p) {
             if (!g_inHead) g_inTail = NULL;
             g_inBusy = 1;
             LeaveCriticalSection(&g_inLock);
+            isChanAdd = (strstr(it->msg, "\"kind\":\"chan.add\"") != NULL);
             if (strstr(it->msg, "\"samples\":[")) samples_resolve(it->msg);
             handle_msg(it->msg);
+            if (isChanAdd) {
+                LONG rem = InterlockedDecrement(&g_inChanAddPend);
+                if (rem < 0) InterlockedExchange(&g_inChanAddPend, 0);
+            }
             free(it->msg); free(it);
         }
     }
@@ -11627,10 +13224,12 @@ static void samples_disconnected(void) {
     EnterCriticalSection(&g_outLock);
     while (g_outHead) { OutItem *n = g_outHead->next; free(g_outHead->msg); free(g_outHead->blob); free(g_outHead); g_outHead = n; }
     g_outTail = NULL;
+    InterlockedExchange(&g_outChanAddPend, 0);
     LeaveCriticalSection(&g_outLock);
     EnterCriticalSection(&g_inLock);
     while (g_inHead) { InItem *n = g_inHead->next; free(g_inHead->msg); free(g_inHead); g_inHead = n; }
     g_inTail = NULL;
+    InterlockedExchange(&g_inChanAddPend, 0);
     LeaveCriticalSection(&g_inLock);
 }
 
@@ -11655,12 +13254,12 @@ static void json_esc(const char *in, char *out, int cap) {
 
 // Forget every lock: they belong to the connection (the server drops them on disconnect).
 static void net_reset(void) {
+    flim_midi_bridge_jam_note(-1, -1, 0);
     InterlockedExchange(&g_pingMs, -1);
     EnterCriticalSection(&g_netTextLock);
     g_nfocus = 0;                                         // where the others were: belongs to the session
     g_session[0] = 0;
     g_peersJson[0] = 0;
-    g_endsAt = 0;
     SecureZeroMemory(g_hostedText, sizeof(g_hostedText));
     SecureZeroMemory(g_hostPw, sizeof(g_hostPw));
     LeaveCriticalSection(&g_netTextLock);
@@ -11672,9 +13271,9 @@ static void net_reset(void) {
     LeaveCriticalSection(&g_slotLock);
     EnterCriticalSection(&g_ulockLock);
     for (i = 0; i < g_nulocks; i++) { g_ulocks[i].mine = g_ulocks[i].granted = g_ulocks[i].peer = 0; g_ulocks[i].owner[0] = 0; }
+    LeaveCriticalSection(&g_ulockLock);
     flim_imgui_reset_state();
     fx_reset();
-    LeaveCriticalSection(&g_ulockLock);
 }
 
 static DWORD WINAPI netThread(LPVOID p) {
@@ -11788,8 +13387,8 @@ static DWORD WINAPI netThread(LPVOID p) {
     EnterCriticalSection(&g_sendLock);
     if (g_ws == c.ws) g_ws = NULL;
     LeaveCriticalSection(&g_sendLock);
-    samples_disconnected();
     if (r->gen == g_netGen) {
+        samples_disconnected();
         char prevSess[4] = "";
         EnterCriticalSection(&g_netTextLock);
         strcpy_s(prevSess, sizeof(prevSess), g_session);
@@ -11876,6 +13475,7 @@ static void net_disconnect(void) {
         g_ws = NULL;
     }
     LeaveCriticalSection(&g_sendLock);
+    samples_disconnected();
     net_reset();
     SecureZeroMemory(g_resumeToken, sizeof(g_resumeToken));
     net_status(NET_OFF, "Not connected");
@@ -11949,11 +13549,53 @@ static void splash_hook_install(void) {
     VirtualProtect(slot, sizeof(void *), old, &old);
 }
 
+static void mb_log_sink(const char *line) { logmsg("%s", line); }
+
+static void on_bridge_transport(int playing, int loopMode, int songTicks) {
+    InterlockedExchange(&g_syncPlayLocalState, playing ? 1 : 0);
+    if (!g_syncPlayEnabled || g_netState != NET_ON) return;
+    DWORD t = GetTickCount();
+    if ((int)(t - g_syncPlaySuppressUntil) < 0 || t - g_syncPlayLastSend < 120) return;
+    g_syncPlayLastSend = t;
+    char sm[192];
+    if (loopMode >= 0 && songTicks >= 0) {
+        sprintf_s(sm, sizeof(sm), "{\"t\":\"coop\",\"action\":\"transport.sync\",\"data\":{\"playing\":%s,\"mode\":%d,\"pos\":%d}}",
+                  playing ? "true" : "false", loopMode ? 1 : 0, songTicks);
+    } else if (loopMode >= 0) {
+        sprintf_s(sm, sizeof(sm), "{\"t\":\"coop\",\"action\":\"transport.sync\",\"data\":{\"playing\":%s,\"mode\":%d}}",
+                  playing ? "true" : "false", loopMode ? 1 : 0);
+    } else {
+        sprintf_s(sm, sizeof(sm), "{\"t\":\"coop\",\"action\":\"transport.sync\",\"data\":{\"playing\":%s}}",
+                  playing ? "true" : "false");
+    }
+    ws_send(sm);
+    logmsg("MIDI_BRIDGE: TX transport.sync playing=%d mode=%d pos=%d", playing, loopMode, songTicks);
+}
+
+static void on_bridge_projload(int status) {
+    logmsg("MIDI_BRIDGE: project load event status=%d", status);
+}
+
+static void on_bridge_jam_note(int ch, int note, int vel) {
+    if (g_netState != NET_ON || !g_liveJamEnabled) return;
+    char sm[128];
+    sprintf_s(sm, sizeof(sm), "{\"t\":\"op\",\"op\":{\"kind\":\"jam.note\",\"ch\":%d,\"n\":%d,\"v\":%d}}", ch, note, vel);
+    ws_send(sm);
+}
+
 // ---------------- boot ----------------
 static DWORD WINAPI engineMain(LPVOID p) {
     (void)p;
     srand(GetTickCount() ^ GetCurrentProcessId());
-    logmsg("=== flim v." FLIM_VERSION " - engine v4.6 (connect button + wss; params + plugin state + channels + native move + fx clear + notes + project files + playlist clips + unit locks + names/colors/routing + plugin locks + samples + markers/time signature + pattern markers/time signatures + pattern ops + plugin samples + focus) loaded ===");
+    flim_midi_bridge_set_logger(mb_log_sink);
+    flim_midi_bridge_set_transport_cb(on_bridge_transport);
+    flim_midi_bridge_set_projload_cb(on_bridge_projload);
+    flim_midi_bridge_set_jam_cb(on_bridge_jam_note);
+    flim_midi_bridge_set_param_label_cb(on_bridge_param_label);
+    flim_midi_bridge_install();
+    flim_midi_bridge_start_tx_thread();
+    logmsg("=== flcoop v." FLIM_VERSION " - engine loaded ===");
+    logmsg("MIDI_BRIDGE: hooks installed %d/%d", flim_midi_bridge_hooks_installed(), flim_midi_bridge_hooks_total());
 
     HMODULE fl = NULL;
     int tries;
@@ -11969,37 +13611,47 @@ static DWORD WINAPI engineMain(LPVOID p) {
             void *buf = malloc(n);
             VS_FIXEDFILEINFO *fi = NULL;
             UINT len = 0;
-            if (buf && GetFileVersionInfoW(path, 0, n, buf) && VerQueryValueW(buf, L"\\", (void **)&fi, &len) && fi)
+            if (buf && GetFileVersionInfoW(path, 0, n, buf) && VerQueryValueW(buf, L"\\", (void **)&fi, &len) && fi) {
+                InterlockedExchange(&g_flMajorVer, (LONG)HIWORD(fi->dwFileVersionMS));
                 swprintf_s(ver, 64, L"%u.%u.%u.%u", HIWORD(fi->dwFileVersionMS), LOWORD(fi->dwFileVersionMS),
                            HIWORD(fi->dwFileVersionLS), LOWORD(fi->dwFileVersionLS));
+            }
             free(buf);
         }
         for (i = 0; i < (int)(sizeof(k_flBuilds) / sizeof(k_flBuilds[0])); i++)
             if (wcscmp(k_flBuilds[i].build, ver) == 0) g_fl = k_flBuilds[i];
-        if (!g_fl.build) { logmsg("FL build %S is not supported: flim stays off", ver); return 0; }
-        logmsg("FL build %S: using its address table", ver);
+        if (!g_fl.build) {
+            InterlockedExchange(&g_bridgeOnlyMode, 1);
+            logmsg("FL build %S not in native table: running in resilient MIDI-bridge mode", ver);
+        } else {
+            logmsg("FL build %S: using its address table", ver);
+        }
     }
     g_flBase = (char *)fl;
-    g_rec = (rec_t)(g_flBase + REC_RVA);
-    g_setEnabled = (setenabled_t)(g_flBase + MUTE_RVA);
-    g_savePreset = (presetfile_t)(g_flBase + (SAVEPRESET_VA - IMG_BASE));
-    g_loadPreset = (presetfile_t)(g_flBase + (LOADPRESET_VA - IMG_BASE));
-    g_hasPlugin  = (hasplugin_t)(g_flBase + (HASPLUGIN_VA - IMG_BASE));
-    g_getPlugin  = (getplugin_t)(g_flBase + (GETPLUGIN_VA - IMG_BASE));
-    g_intfClear  = (intfclear_t)(g_flBase + (INTFCLEAR_VA - IMG_BASE));
-    g_addChannel = (addchan_t)(g_flBase + (ADDCHAN_VA - IMG_BASE));
-    g_delChannel = (delchan_t)(g_flBase + (DELCHAN_VA - IMG_BASE));
-    g_resolve    = (resolver_t)(g_flBase + (RESOLVER_VA - IMG_BASE));
-    g_moveChans  = (movechan_t)(g_flBase + (MOVECHAN_VA - IMG_BASE));
-    g_noteArr    = (notearr_t)(g_flBase + (NOTEARR_VA - IMG_BASE));
-    g_noteDel    = (notedel_t)(g_flBase + (NOTEDEL_VA - IMG_BASE));
-    g_gridRefresh = (gridrefresh_t)(g_flBase + (GRIDREFRESH_VA - IMG_BASE));
-    logmsg("FLEngine base=%p rec=%p setEnabled=%p", (void *)fl, (void *)g_rec, (void *)g_setEnabled);
+    if (!g_bridgeOnlyMode) {
+        g_rec = (rec_t)(g_flBase + REC_RVA);
+        g_setEnabled = (setenabled_t)(g_flBase + MUTE_RVA);
+        g_savePreset = (presetfile_t)(g_flBase + (SAVEPRESET_VA - IMG_BASE));
+        g_loadPreset = (presetfile_t)(g_flBase + (LOADPRESET_VA - IMG_BASE));
+        g_hasPlugin  = (hasplugin_t)(g_flBase + (HASPLUGIN_VA - IMG_BASE));
+        g_getPlugin  = (getplugin_t)(g_flBase + (GETPLUGIN_VA - IMG_BASE));
+        g_intfClear  = (intfclear_t)(g_flBase + (INTFCLEAR_VA - IMG_BASE));
+        g_addChannel = (addchan_t)(g_flBase + (ADDCHAN_VA - IMG_BASE));
+        g_delChannel = (delchan_t)(g_flBase + (DELCHAN_VA - IMG_BASE));
+        g_resolve    = (resolver_t)(g_flBase + (RESOLVER_VA - IMG_BASE));
+        g_moveChans  = (movechan_t)(g_flBase + (MOVECHAN_VA - IMG_BASE));
+        g_noteArr    = (notearr_t)(g_flBase + (NOTEARR_VA - IMG_BASE));
+        g_noteDel    = (notedel_t)(g_flBase + (NOTEDEL_VA - IMG_BASE));
+        g_gridRefresh = (gridrefresh_t)(g_flBase + (GRIDREFRESH_VA - IMG_BASE));
+        logmsg("FLEngine base=%p rec=%p setEnabled=%p", (void *)fl, (void *)g_rec, (void *)g_setEnabled);
+    } else {
+        logmsg("FLEngine base=%p (bridge-only mode: raw offsets disabled)", (void *)fl);
+    }
     logmsg("splash hook %s, splash %ld", g_realCreateFileW ? "on" : "OFF (kernel32 stub not recognised)", g_splashState);
 
     // per-process scratch dir for plugin state files
     GetTempPathA(MAX_PATH, g_tmpDir);
-    strcat_s(g_tmpDir, MAX_PATH, "flim");
+    strcat_s(g_tmpDir, MAX_PATH, "flcoop");
     CreateDirectoryA(g_tmpDir, NULL);
     sprintf_s(g_tmpDir + strlen(g_tmpDir), MAX_PATH - strlen(g_tmpDir), "\\%lu", GetCurrentProcessId());
     CreateDirectoryA(g_tmpDir, NULL);
@@ -12019,7 +13671,7 @@ static DWORD WINAPI engineMain(LPVOID p) {
     // FL loads the startup template a moment after its window appears, which
     // resets every param. Join only once params have been quiet for SETTLE_MS,
     // otherwise that reset would be taken for edits (or undo the joined state).
-    {
+    if (!g_bridgeOnlyMode) {
         const DWORD SETTLE_MS = 3000, SETTLE_MAX_MS = 60000;
         DWORD start = GetTickCount(), quietSince;
         while (!fl_ready() && GetTickCount() - start < SETTLE_MAX_MS) Sleep(100);
@@ -12042,6 +13694,15 @@ static DWORD WINAPI engineMain(LPVOID p) {
         EnumWindows(findMainForm, (LPARAM)&g_mainForm);
         logmsg("main form %p", (void *)g_mainForm);
         patops_install();
+        InterlockedExchange(&g_uiWanted, 1);
+        PostMessageW(g_mainWnd, WM_NULL, 0, 0);
+    } else {
+        DWORD start = GetTickCount();
+        while (!g_mainForm && GetTickCount() - start < 30000) {
+            EnumWindows(findMainForm, (LPARAM)&g_mainForm);
+            if (!g_mainForm) Sleep(150);
+        }
+        logmsg("bridge-only mode ready after %lu ms (main form %p)", GetTickCount() - start, (void *)g_mainForm);
         InterlockedExchange(&g_uiWanted, 1);
         PostMessageW(g_mainWnd, WM_NULL, 0, 0);
     }
@@ -12131,6 +13792,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
             th = CreateThread(NULL, 0, engineMain, NULL, 0, NULL); if (th) CloseHandle(th);
         }
     } else if (reason == DLL_PROCESS_DETACH) {
+        flim_midi_bridge_shutdown();
         // Keep DllMain detach strictly deadlock-safe: never wait on threads under Loader Lock.
         // Only release handles/locks on explicit FreeLibrary (reserved == NULL); on process exit
         // the OS reclaims all resources safely.

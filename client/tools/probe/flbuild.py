@@ -1,11 +1,13 @@
-# The engine's per-FL-build table (k_flBuilds in engine/flim_engine.c) for the dev tools, plus the
+# The engine's per-FL-build table (k_flBuilds in engine/flim_fl_builds.h) for the dev tools, plus the
 # few addresses only the tools use. build(pid) = the row for an FL started by restart_test.ps1, from
 # the engine log ("FL build 25.x.y.z: using its address table").
 import os, re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ENGINE = os.path.join(HERE, '..', 'engine', 'flim_engine.c')
-LOG = os.path.join(os.environ.get('TEMP', HERE), 'flim_engine.log')
+CLIENT_ROOT = os.path.dirname(os.path.dirname(HERE))
+BUILDS_HEADER = os.path.join(CLIENT_ROOT, 'engine', 'flim_fl_builds.h')
+ENGINE = os.path.join(CLIENT_ROOT, 'engine', 'flim_engine.c')
+LOG = os.path.join(os.environ.get('TEMP', HERE), 'flcoop_engine.log')
 
 # not used by the engine (mapped with sigscan.py like the engine's own)
 TOOLS = {
@@ -17,7 +19,8 @@ TOOLS = {
 
 def table():
     """{build: {NAME: value}} from k_flBuilds"""
-    src = open(ENGINE, encoding='utf-8').read()
+    path = BUILDS_HEADER if os.path.exists(BUILDS_HEADER) else ENGINE
+    src = open(path, encoding='utf-8').read()
     body = src[src.index('static const FlBuild k_flBuilds[] = {'):]
     body = body[:body.index('\n};')]
     out = {}

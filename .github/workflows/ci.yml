@@ -1,6 +1,9 @@
-name: Server CI
+name: CI
 
 on:
+  push:
+    branches:
+      - main
   pull_request:
     branches:
       - main
@@ -21,3 +24,26 @@ jobs:
           cache-dependency-path: server/package-lock.json
       - run: npm ci
       - run: npm test
+
+  midi-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -B -m unittest discover -s client/tests -p "test_*.py" -v
+      - run: python -B client/scripts/gen_midi_script.py
+      - run: python -B client/scripts/gen_midi_script.py --check
+
+  client-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build flcoop client (MSVC)
+        shell: cmd
+        run: client\build.bat

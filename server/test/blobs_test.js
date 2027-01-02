@@ -15,7 +15,6 @@ const srv = spawn(process.execPath, [path.join(__dirname, "..", "dist", "server.
   env: {
     ...process.env,
     PORT: String(PORT),
-    FLIM_PUBLIC: "1",
     FLIM_OWNER_KEY: "",
     FLIM_PASSWORD: "",
     FLIM_MAX_CONNS_PER_IP: "100",
@@ -27,7 +26,10 @@ const srv = spawn(process.execPath, [path.join(__dirname, "..", "dist", "server.
 });
 let srvExited = false;
 srv.on("exit", () => { srvExited = true; });
-process.on("exit", () => { try { srv.kill(); } catch {} });
+process.on("exit", () => {
+  try { srv.kill(); } catch {}
+  try { fs.rmSync(BLOB_DIR, { recursive: true, force: true }); } catch {}
+});
 
 let failed = 0;
 const ok = (c, what) => { console.log(`${c ? "PASS" : "FAIL"}  ${what}`); if (!c) failed++; };

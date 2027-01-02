@@ -103,6 +103,7 @@ typedef struct {
     // Phase 4: Self-contained projects, Checkpoints, Cache management & Sync Play
     int  *autosaveMin;
     int  *syncPlayEnabled;
+    int  *liveJamEnabled;
     unsigned long long cacheBytes;
     int   cacheFiles;
     // Phase 1B: Drift Check, Sample Transfer Progress & Local Host Watchdog
@@ -115,6 +116,13 @@ typedef struct {
     int lhostActive;
     int lhostSrvAlive;
     int lhostTunnelAlive;
+    // Official Python MIDI bridge diagnostics (Mini-Doctor)
+    int bridgeReady;
+    int bridgeOnlyMode;
+    int bridgeScriptStale;
+    int bridgeRttMs;
+    int bridgeTxDropped;
+    const char *bridgeDiagUtf8;
     // Non-modal callbacks (safe during frame)
     void (*on_ws_send)(const char *json);
     void (*on_apply_profile)(const char *newNameUtf8, COLORREF newRgb);
@@ -122,6 +130,7 @@ typedef struct {
     void (*on_toggle_grid_notes)(int show);
     void (*on_jump_zone)(int scope, int arr, int pat, int barStart, int trackStart);
     int  (*get_peer_loc)(const char *peerId, char *outBuf, int cap);
+    int  (*get_peer_activity)(const char *peerId, char *outAct, int cap);
     void (*on_set_visual_mode)(int mode);
     void (*on_jump_peer)(const char *peerId);
     void (*on_toggle_follow_peer)(const char *peerId);
@@ -131,6 +140,7 @@ typedef struct {
     void (*on_export_zip)(void);
     void (*on_clean_cache)(int olderThanDays);
     void (*on_toggle_sync_play)(int enabled);
+    void (*on_toggle_live_jam)(int enabled);
     // Phase 5: Unified Option 1 modal actions (non-blocking, executed outside Win32 DialogBox)
     void (*on_do_connect)(const char *urlOrInvite, const char *password, const char *name);
     void (*on_do_host)(int localHost, const char *url, const char *password, const char *ownerKey, const char *name);

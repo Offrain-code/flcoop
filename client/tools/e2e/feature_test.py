@@ -3,7 +3,9 @@
 # Works with every FL build in the engine's table (flbuild.py). No mouse / keyboard input is used.
 #   python feature_test.py            (after restart_test.ps1; injects the probe into A and B)
 #   python feature_test.py params mixer   (only those steps)
-import fl, mk, flbuild, struct, sys, time, threading
+import os, struct, sys, time, threading
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'probe'))
+import fl, mk, flbuild
 
 A, B = mk.A, mk.B
 results = []
@@ -232,7 +234,7 @@ def t_sample(a, b, v, fst=None):
     import os, re, tempfile
     fst = fst or os.environ.get('FLIM_FT_FST')
     if not fst: print('SKIP sample (set FLIM_FT_FST=<channel .fst using one of your own samples>)'); return
-    log = os.path.join(os.environ['TEMP'], 'flim_engine.log')
+    log = os.path.join(os.environ['TEMP'], 'flcoop_engine.log')
     mark = os.path.getsize(log)
     def tail():
         with open(log, encoding='utf-8', errors='replace') as f: f.seek(mark); return f.read()
@@ -251,7 +253,7 @@ def t_sample(a, b, v, fst=None):
     def b_uses_download():
         if os.path.exists(path): os.remove(path)
         b.call(vb.SAVEPRESET, b.mkstr(path), 32, chb, 1)
-        return os.path.exists(path) and r'Documents\flim\samples'.encode('utf-16-le') in open(path, 'rb').read()
+        return os.path.exists(path) and r'Documents\flcoop\samples'.encode('utf-16-le') in open(path, 'rb').read()
     check("B's channel uses the downloaded file", b_uses_download, True, 15)
     a.call(v.DELCHAN, last, 0, 3)
 

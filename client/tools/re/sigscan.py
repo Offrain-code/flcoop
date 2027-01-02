@@ -184,8 +184,28 @@ def data_by_xrefs(old, new, rva, calls=False):
 
 
 def parse_table(src):
+    text = open(src, encoding='utf-8').read()
     rows = []
-    for line in open(src, encoding='utf-8'):
+    # Support both modern k_flBuilds struct table and legacy #define *_VA macros.
+    if 'static const FlBuild k_flBuilds[] = {' in text:
+        body = text[text.index('static const FlBuild k_flBuilds[] = {'):]
+        body = body[:body.index('\n};')]
+        first = re.search(r'\{\s*//[^\n]*\n(.*?)\n    \},', body, re.S)
+        if first:
+            for line in first.group(1).splitlines():
+                m = re.search(r'\.([A-Za-z0-9_]+)\s*=\s*(0x[0-9a-fA-F]+)(?:.*?//\s*(.*))?', line)
+                if not m:
+                    continue
+                name, val_s, note = m.group(1), m.group(2), (m.group(3) or '').strip()
+                v = int(val_s, 16)
+                if v < 0x10000:
+                    continue  # object offset, handled by parse_offsets
+                if name in ('REC', 'MUTE'):
+                    v += IMG_BASE
+                rows.append((name + '_VA', v, note))
+        if rows:
+            return rows
+    for line in text.splitlines():
         m = re.match(r'#define\s+([A-Z0-9_]+)\s+\(?(0x[0-9a-f]+)(\s*-\s*IMG_BASE\))?\s*(//\s*(.*))?', line)
         if not m or not (m.group(1).endswith('_VA') or m.group(1).endswith('_RVA')): continue
         v = int(m.group(2), 16)

@@ -108,11 +108,13 @@ async function waitServer() {
   const notLeader = await bob.wait((m) => m.t === "error" && m.code === "not_leader");
   ok(!!notLeader, "Non-host checkpoint.restore rejected with not_leader");
 
-  // 4) Host restores checkpoint -> Bob receives project_swap
-  bob.clear();
+  // 4) Host restores checkpoint -> BOTH Host and Bob receive project_swap
+  host.clear(); bob.clear();
   host.send({ t: "coop", action: "checkpoint.restore", data: { id: cpId } });
-  const swap = await bob.wait((m) => m.t === "project_swap");
-  ok(!!swap && (!!swap.flpHash || !!swap.flp), "Host checkpoint.restore broadcasts project_swap to room");
+  const swapBob = await bob.wait((m) => m.t === "project_swap");
+  const swapHost = await host.wait((m) => m.t === "project_swap");
+  ok(!!swapBob && (!!swapBob.flpHash || !!swapBob.flp) && !!swapHost && (!!swapHost.flpHash || !!swapHost.flp),
+     "Host checkpoint.restore broadcasts project_swap to both host and members");
 
   // 5) Sync Play: ignored when off, propagated when on, debounced against ping-pong
   bob.clear();

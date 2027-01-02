@@ -3,8 +3,8 @@
 # come from the engine's per-build table (flbuild.py), so this works with every supported FL build.
 import fl, flbuild, struct, sys, os, re
 
-def session_pids(log=os.path.join(os.environ['TEMP'], 'flim_engine.log')):
-    # the test FLs are named A (leader) and B (member) by restart_test.ps1 / restart_dev.ps1
+def session_pids(log=os.path.join(os.environ['TEMP'], 'flcoop_engine.log')):
+    # the test FLs are named A (leader) and B (member) by client/scripts/restart_test.ps1
     t = open(log, encoding='utf-8', errors='replace').read()
     pid = lambda name: int(re.findall(r'\[(\d+)\] I am %s \(fl-' % name, t)[-1])
     return pid('A'), pid('B')

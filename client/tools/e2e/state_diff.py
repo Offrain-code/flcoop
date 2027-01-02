@@ -2,7 +2,11 @@
 # and print which FLP events changed.   py -3.11 state_diff.py <pid> <channel> <action>
 #   actions: select (toggle selected byte), add (append a channel), vol (set its volume),
 #            none (save twice: is the state stable?)
-import fl, mk, flp, os, sys, time
+import os, sys, time
+_TOOLS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(_TOOLS, 'probe'))
+sys.path.insert(0, os.path.join(_TOOLS, 're'))
+import fl, mk, flp
 
 MASK_CHAN = 32
 

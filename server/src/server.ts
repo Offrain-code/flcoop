@@ -3,55 +3,36 @@ import fs from "fs";
 import http from "http";
 import https from "https";
 import { WebSocketServer, WebSocket } from "ws";
-import { dropBlobs, handleBlob } from "./blobs";
-import { egressLimits, egressRefusal, setWsIp } from "./egress";
+import { dropBlobs, handleBlob, initBlobs } from "./blobs";
 import { CAP_NOTES_MERGE, ClientMsg, NotesMode, PING_INTERVAL_MS, UserInfo } from "./protocol";
+import {
+  FAIL_MAX, FailTracker, RateState,
+  clientIp, createRateState, curRateOk, isLoopbackAddr, rateOk, rawByteLength,
+} from "./rate_limit";
 import { Client, Session, hashPasswordAsync, send } from "./session";
+import { cleanColor, cleanName, envNum } from "./util";
 
-const PORT = Number(process.env.PORT ?? 8080);
+const PORT = envNum("PORT", 8080, 1);
 const HOST = process.env.FLIM_HOST || "0.0.0.0";
-const TRUST_PROXY = (process.env.FLIM_TRUST_PROXY || "").trim().toLowerCase(); // "" | "fly" | "cloudflare"
+const TRUST_PROXY = (process.env.FLIM_TRUST_PROXY || "").trim().toLowerCase(); // "" | "cloudflare"
 const TLS_CERT_PATH = (process.env.FLIM_TLS_CERT || "").trim();
 const TLS_KEY_PATH = (process.env.FLIM_TLS_KEY || "").trim();
 const DEBUG = process.env.FLIM_DEBUG === "1";
-const MAX_PAYLOAD = 64 * 1024 * 1024; // 64 MB — an .flp snapshot in base64
+const MAX_PAYLOAD = 64 * 1024 * 1024;
+const PRE_SESSION_MAX_BYTES = 32 * 1024;
 
-// Two modes.
-// Public (FLIM_PUBLIC=1, flim.fly.dev's fly.toml): anyone may host 01..08 (first free one). 00 is
-//   the owner's: only a host that sends the owner key gets it (`fly secrets set FLIM_OWNER_KEY=...`;
-//   FLIM_PASSWORD works too; no key = 00 off). Sessions 01..08 end after SESSION_MS and everyone who
-//   was in one may not host or join another one for COOLDOWN_MS (testing: nobody hogs a slot); idle
-//   sessions close after IDLE_MS. Slot 00 has no time limit and no cooldown.
-// Self-hosted (default): one session (01), no time limit, no cooldown, no idle close. With
-//   FLIM_PASSWORD (or FLIM_OWNER_KEY) set, only a host that sends it as the owner key may host.
-const PUBLIC = process.env.FLIM_PUBLIC === "1";
-const PUBLIC_SLOTS = PUBLIC ? ["01", "02", "03", "04", "05", "06", "07", "08"] : ["01"];
-const OWNER_SLOT = "00"; // public mode only
+// Self-hosted single-session server (slot "01"): no time limit, no cooldown, no idle close.
+const SESSION_SLOT = "01";
 const OWNER_KEY = process.env.FLIM_OWNER_KEY || process.env.FLIM_PASSWORD || "";
-if (PUBLIC && !OWNER_KEY) console.warn("FLIM_OWNER_KEY is not set: slot 00 can't be hosted.");
-if (!PUBLIC && !OWNER_KEY) console.warn("FLIM_PASSWORD is not set: anyone who knows the address can host.");
+if (!OWNER_KEY) console.warn("FLIM_PASSWORD is not set: anyone who knows the address can host.");
 
-const IDLE_MS = PUBLIC ? Number(process.env.FLIM_IDLE_MS ?? 5 * 60_000) : 0; // no message from anyone -> closed
-const SESSION_MS = PUBLIC ? Number(process.env.FLIM_SESSION_MS ?? 15 * 60_000) : 0;
-const COOLDOWN_MS = PUBLIC ? Number(process.env.FLIM_COOLDOWN_MS ?? 5 * 60_000) : 0;
-const LEADER_GRACE_MS = Number(process.env.FLIM_LEADER_GRACE_MS ?? (PUBLIC ? 0 : 45_000));
+const LEADER_GRACE_MS = envNum("FLIM_LEADER_GRACE_MS", 45_000, 0);
 const PERSIST_DIR = (process.env.FLIM_PERSIST_DIR || "").trim();
 const STRICT_VERSION = process.env.FLIM_STRICT_VERSION === "1";
-const JOIN_TIMEOUT_MS = 20_000; // a connection must host/join this soon
-const MAX_MEMBERS = 8; // people per session (host included)
-const MAX_CONNS_PER_IP = Number(process.env.FLIM_MAX_CONNS_PER_IP ?? 12); // open WebSockets per IP: one visitor can't fill the machine
+const JOIN_TIMEOUT_MS = 20_000;
+const MAX_MEMBERS = 8;
+const MAX_CONNS_PER_IP = envNum("FLIM_MAX_CONNS_PER_IP", 12, 1);
 const PW_MAX = 128;
-// Wrong passwords / owner keys per IP: after FAIL_MAX in FAIL_WINDOW_MS that IP is refused
-// until the window has passed.
-const FAIL_MAX = 8;
-const FAIL_WINDOW_MS = 10 * 60_000;
-// Messages per connection: 2-tier token buckets.
-// Main bucket (RATE_PER_S, RATE_BURST): exceeding closes the connection (4008).
-// Cursor bucket (CUR_RATE_PER_S, CUR_RATE_BURST): exceeding silently drops `cur` ops without closing.
-const RATE_PER_S = 400;
-const RATE_BURST = 4000;
-const CUR_RATE_PER_S = 60;
-const CUR_RATE_BURST = 120;
 
 const OWNER_HMAC_KEY = crypto.randomBytes(32);
 const hmacOwner = (v: string) => crypto.createHmac("sha256", OWNER_HMAC_KEY).update(v, "utf8").digest();
@@ -61,14 +42,15 @@ function ownerKeyOk(given: unknown): boolean {
   return crypto.timingSafeEqual(hmacOwner(given), OWNER_DIGEST);
 }
 
-const sessions = new Map<string, Session>(); // slot -> session
-const blobKeys = new Map<string, Session>(); // blob key -> session
+initBlobs();
+
+const sessions = new Map<string, Session>();
+const blobKeys = new Map<string, Session>();
+const fails = new FailTracker();
 
 function openSession(slot: string, pwSalt: Buffer, pwHash: Buffer, leader: Client, notes: NotesMode, hostVer = ""): Session {
-  const endsAt = slot === OWNER_SLOT || !SESSION_MS ? null : Date.now() + SESSION_MS;
-  const session: Session = new Session(slot, pwSalt, pwHash, leader, endsAt, () => {
-    // only the session that holds the slot may free it (a stale one must not drop its successor)
-    session.savePersisted();
+  const session: Session = new Session(slot, pwSalt, pwHash, leader, () => {
+    session.savePersistedSync();
     if (sessions.get(slot) === session) sessions.delete(slot);
     blobKeys.delete(session.blobKey);
     dropBlobs(session.blobKey);
@@ -79,69 +61,13 @@ function openSession(slot: string, pwSalt: Buffer, pwHash: Buffer, leader: Clien
   return session;
 }
 
-// "3", "03" -> "03"; anything else -> null
 function slotId(v: unknown): string | null {
   const s = String(v ?? "").trim();
   if (!/^\d{1,2}$/.test(s)) return null;
   const id = s.padStart(2, "0");
-  return (PUBLIC && id === OWNER_SLOT) || PUBLIC_SLOTS.includes(id) ? id : null;
+  return id === SESSION_SLOT ? id : null;
 }
 
-const cooldowns = new Map<string, number>(); // ip -> until (ms)
-function cooldownLeft(ip: string): number {
-  return Math.max(0, (cooldowns.get(ip) ?? 0) - Date.now());
-}
-const mmss = (ms: number) => {
-  const s = Math.ceil(ms / 1000);
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
-};
-
-const fails = new Map<string, { n: number; since: number }>();
-function failCount(ip: string): number {
-  const f = fails.get(ip);
-  if (!f) return 0;
-  if (Date.now() - f.since > FAIL_WINDOW_MS) {
-    fails.delete(ip);
-    return 0;
-  }
-  return f.n;
-}
-function addFail(ip: string): void {
-  const f = fails.get(ip);
-  if (!f || Date.now() - f.since > FAIL_WINDOW_MS) fails.set(ip, { n: 1, since: Date.now() });
-  else f.n += 1;
-}
-
-function isLoopbackAddr(addr: string): boolean {
-  return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1" || addr === "localhost";
-}
-
-function isPrivateOrLoopbackAddr(addr: string): boolean {
-  if (isLoopbackAddr(addr)) return true;
-  const a = addr.startsWith("::ffff:") ? addr.slice(7) : addr;
-  return a.startsWith("10.") || a.startsWith("192.168.") || /^172\.(1[6-9]|2\d|3[01])\./.test(a) ||
-         a.startsWith("fc") || a.startsWith("fd") || a.startsWith("fe80:");
-}
-
-function firstHeaderIp(h: string | string[] | undefined): string {
-  const raw = Array.isArray(h) ? (h[0] ?? "") : (h ?? "");
-  return raw.split(",")[0].trim();
-}
-
-function clientIp(req: http.IncomingMessage): string {
-  const remote = req.socket.remoteAddress ?? "?";
-  if (TRUST_PROXY === "fly" && isPrivateOrLoopbackAddr(remote)) {
-    const ip = firstHeaderIp(req.headers["fly-client-ip"]);
-    if (ip) return ip;
-  }
-  if (TRUST_PROXY === "cloudflare" && isLoopbackAddr(remote)) {
-    const ip = firstHeaderIp(req.headers["cf-connecting-ip"]);
-    if (ip) return ip;
-  }
-  return remote;
-}
-
-// What a browser sees when someone opens a session link.
 const LINK_PAGE = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>flcoop session</title>
 <body style="font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 16px">
@@ -149,10 +75,8 @@ const LINK_PAGE = `<!doctype html><meta charset="utf-8"><meta name="viewport" co
 <p>Open FL Studio through flcoop, click <b>Connect</b> in the HUD, paste this link and enter the
 session password the host gave you.</p></body>`;
 
-// Health check for the Fly proxy (TCP connect here also wakes a stopped machine), the sample
-// file store (blobs.ts), and a short page for session links opened in a browser.
 const handleHttpRequest = (req: http.IncomingMessage, res: http.ServerResponse) => {
-  if (handleBlob(req, res, (key) => blobKeys.has(key), clientIp(req))) return;
+  if (handleBlob(req, res, (key) => blobKeys.has(key))) return;
   const url = (req.url ?? "").split("?")[0];
   if (url === "/health" || url === "/") {
     res.writeHead(200, { "content-type": "text/plain" });
@@ -176,17 +100,15 @@ const httpServer: http.Server | https.Server = TLS_ENABLED
 
 const wss = new WebSocketServer({ server: httpServer, maxPayload: MAX_PAYLOAD, perMessageDeflate: false });
 
-// Per-connection bookkeeping.
-interface Conn {
+interface Conn extends RateState {
   ip: string;
+  isAlive: boolean;
   client?: Client;
   session?: Session;
-  tokens: number;
-  tokensAt: number;
-  curTokens: number;
-  curTokensAt: number;
-  refused?: boolean; // hanging up: nothing more is read from it
-  joining?: boolean; // async auth in flight
+  refused?: boolean;
+  joining?: boolean;
+  refuseTimer?: NodeJS.Timeout;
+  terminateTimer?: NodeJS.Timeout;
 }
 const conns = new WeakMap<WebSocket, Conn>();
 const connsPerIp = new Map<string, number>();
@@ -194,38 +116,35 @@ const connsPerIp = new Map<string, number>();
 function fail(ws: WebSocket, code: string, msg: string): void {
   send(ws, { t: "error", code, msg });
 }
-// Refuse and hang up (pre-session errors).
+
 function refuse(ws: WebSocket, code: string, msg: string, delayMs = 0, retryIn?: number): void {
   const conn = conns.get(ws);
   if (conn) conn.refused = true;
   send(ws, { t: "error", code, msg, ...(retryIn ? { retry_in: retryIn } : {}) });
-  setTimeout(() => ws.close(4001, code), delayMs);
+  const t = setTimeout(() => {
+    try { ws.close(4001, code); } catch { /* ignore */ }
+    const killer = setTimeout(() => {
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CLOSING) {
+        try { ws.terminate(); } catch { /* ignore */ }
+      }
+    }, 2000);
+    if (conn) conn.terminateTimer = killer;
+  }, delayMs);
+  if (conn) conn.refuseTimer = t;
 }
 
-function rateOk(conn: Conn): boolean {
-  const now = Date.now();
-  conn.tokens = Math.min(RATE_BURST, conn.tokens + ((now - conn.tokensAt) / 1000) * RATE_PER_S);
-  conn.tokensAt = now;
-  if (conn.tokens < 1) return false;
-  conn.tokens -= 1;
-  return true;
-}
-
-function curRateOk(conn: Conn): boolean {
-  const now = Date.now();
-  conn.curTokens = Math.min(CUR_RATE_BURST, conn.curTokens + ((now - conn.curTokensAt) / 1000) * CUR_RATE_PER_S);
-  conn.curTokensAt = now;
-  if (conn.curTokens < 1) return false;
-  conn.curTokens -= 1;
-  return true;
+function sanitizeUser(u: UserInfo | undefined): UserInfo {
+  const cleanId = String(u?.id ?? "").replace(/[\u0000-\u001f\u007f"\\<>]/g, "").trim().slice(0, 64);
+  const id = cleanId || `anon-${Math.random().toString(36).slice(2, 8)}`;
+  const name = cleanName(u?.name) || "Anonymous";
+  const color = cleanColor(u?.color);
+  return color ? { id, name, color } : { id, name };
 }
 
 async function handlePreSession(ws: WebSocket, conn: Conn, msg: ClientMsg): Promise<void> {
   if (conn.joining) return;
   if (msg.t !== "host" && msg.t !== "join") return fail(ws, "not_joined", "Host or join a session first.");
-  const budget = egressRefusal(conn.ip); // data budget (egress.ts): no new sessions / members
-  if (budget) return refuse(ws, "data_limit", budget);
-  if (failCount(conn.ip) >= FAIL_MAX) {
+  if (fails.count(conn.ip) >= FAIL_MAX) {
     return refuse(ws, "too_many_attempts", "Too many wrong passwords. Try again in a few minutes.");
   }
   const user = sanitizeUser(msg.user);
@@ -239,41 +158,22 @@ async function handlePreSession(ws: WebSocket, conn: Conn, msg: ClientMsg): Prom
   conn.joining = true;
   try {
     if (msg.t === "host") {
-      let slot: string | undefined;
-      if (!PUBLIC) {
-        // self-hosted: the one session, for whoever has the server's password (if it has one)
-        if (OWNER_KEY && !ownerKeyOk(msg.owner)) {
-          if (!msg.owner) {
-            return refuse(ws, "owner_required", "This server needs its password to host: Ctrl+click Host and enter it.");
-          }
-          addFail(conn.ip);
-          console.log(`[auth] wrong server password from ${user.name} (${conn.ip})`);
-          return refuse(ws, "bad_owner", "Wrong server password.", 1000);
+      if (OWNER_KEY && !ownerKeyOk(msg.owner)) {
+        if (!msg.owner) {
+          return refuse(ws, "owner_required", "This server needs its password to host: Ctrl+click Host and enter it.");
         }
-        slot = PUBLIC_SLOTS[0];
-        if (sessions.has(slot)) return refuse(ws, "full", "A session is already running on this server.");
-      } else if (msg.owner !== undefined && msg.owner !== "") {
-        if (!ownerKeyOk(msg.owner)) {
-          addFail(conn.ip);
-          console.log(`[auth] wrong owner key from ${user.name} (${conn.ip})`);
-          return refuse(ws, "bad_owner", "Wrong owner key.", 1000);
-        }
-        if (sessions.has(OWNER_SLOT)) return refuse(ws, "in_use", `Session ${OWNER_SLOT} is already running.`);
-        slot = OWNER_SLOT;
-      } else {
-        const cool = cooldownLeft(conn.ip);
-        if (cool) return refuse(ws, "cooldown", `Cooldown: you can host again in ${mmss(cool)}.`, 0, cool);
-        slot = PUBLIC_SLOTS.find((s) => !sessions.has(s));
-        if (!slot) return refuse(ws, "full", `All ${PUBLIC_SLOTS.length} sessions are in use. Try again later.`);
+        fails.add(conn.ip);
+        console.log(`[auth] wrong server password from ${user.name} (${conn.ip})`);
+        return refuse(ws, "bad_owner", "Wrong server password.", 1000);
       }
+      const slot = SESSION_SLOT;
+      if (sessions.has(slot)) return refuse(ws, "full", "A session is already running on this server.");
       const pwSalt = crypto.randomBytes(16);
       const pwHash = await hashPasswordAsync(password, pwSalt);
       if (ws.readyState !== WebSocket.OPEN || conn.refused) return;
-      if (sessions.has(slot)) {
-        return refuse(ws, slot === OWNER_SLOT ? "in_use" : "full", "A session is already running on this slot.");
-      }
+      if (sessions.has(slot)) return refuse(ws, "full", "A session is already running on this server.");
       const caps = new Set(Array.isArray(msg.caps) ? msg.caps.filter((c): c is string => typeof c === "string") : []);
-      const client: Client = { ws, user, role: "leader", alive: true, ip: conn.ip, joinedAt: Date.now(), caps };
+      const client: Client = { ws, user, role: "leader", ip: conn.ip, joinedAt: Date.now(), caps };
       conn.client = client;
       const notes: NotesMode = msg.notes === "merge" ? "merge" : "lock";
       const hostVer = typeof msg.ver === "string" ? msg.ver.slice(0, 32) : "";
@@ -295,7 +195,7 @@ async function handlePreSession(ws: WebSocket, conn: Conn, msg: ClientMsg): Prom
         }
       }
       if (!slot || !session) {
-        addFail(conn.ip);
+        fails.add(conn.ip);
         return refuse(ws, "bad_invite", "Convite invalido ou expirado.", 500);
       }
     } else {
@@ -303,10 +203,9 @@ async function handlePreSession(ws: WebSocket, conn: Conn, msg: ClientMsg): Prom
       session = slot ? sessions.get(slot) : undefined;
       if (!slot || !session) return refuse(ws, "no_session", "That session isn't running (check the link).");
     }
-    const cool = slot === OWNER_SLOT ? 0 : cooldownLeft(conn.ip);
-    if (cool) return refuse(ws, "cooldown", `Cooldown: you can join again in ${mmss(cool)}.`, 0, cool);
     const viaMemberResume = !viaInvite && Boolean(resumeToken) && session.memberResumeOk(user.id, resumeToken);
-    if (!viaInvite && !viaMemberResume) {
+    const viaLeaderResume = !viaInvite && Boolean(resumeToken) && session.isLeaderInGrace(user.id) && session.leaderResumeOk(resumeToken);
+    if (!viaInvite && !viaMemberResume && !viaLeaderResume) {
       if (!password || password.length > PW_MAX) {
         return refuse(ws, "bad_request", `The session password must be 1 to ${PW_MAX} characters.`);
       }
@@ -316,7 +215,7 @@ async function handlePreSession(ws: WebSocket, conn: Conn, msg: ClientMsg): Prom
         return refuse(ws, "no_session", "That session isn't running (check the link).");
       }
       if (!ok) {
-        addFail(conn.ip);
+        fails.add(conn.ip);
         console.log(`[${slot}] wrong password from ${user.name} (${conn.ip})`);
         return refuse(ws, "bad_password", "Wrong session password.", 1000);
       }
@@ -334,11 +233,11 @@ async function handlePreSession(ws: WebSocket, conn: Conn, msg: ClientMsg): Prom
       return refuse(ws, "version_mismatch", `Host runs flcoop v${session.hostVersion}, you have v${clientVer}. Update flcoop to join.`);
     }
     if (viaInvite && !session.consumeInvite(inviteCode)) {
-      addFail(conn.ip);
+      fails.add(conn.ip);
       return refuse(ws, "bad_invite", "Convite invalido ou expirado.", 500);
     }
     const caps = new Set(Array.isArray(msg.caps) ? msg.caps.filter((c): c is string => typeof c === "string") : []);
-    const client: Client = { ws, user, role: "member", alive: true, ip: conn.ip, joinedAt: Date.now(), caps };
+    const client: Client = { ws, user, role: "member", ip: conn.ip, joinedAt: Date.now(), caps };
     conn.client = client;
     conn.session = session;
     session.touch();
@@ -351,8 +250,17 @@ async function handlePreSession(ws: WebSocket, conn: Conn, msg: ClientMsg): Prom
   }
 }
 
+const NON_LOCK_TOUCH_OPS = new Set([
+  "state.digest", "state.req", "state.full", "state.repair",
+  "focus", "jam.note", "notes.mergereq", "notes.full", "plug.full",
+]);
+
 function handleInSession(ws: WebSocket, client: Client, session: Session, msg: ClientMsg): void {
-  if (msg.t !== "bye") session.touch();
+  if (session.isEnded || !session.hasClient(client)) return;
+  const isOp = msg.t === "op" && msg.op && typeof msg.op === "object";
+  const opKind = isOp && typeof msg.op!.kind === "string" ? msg.op!.kind : "";
+  const isHeartbeat = msg.t === "ping" || opKind === "state.digest" || opKind === "focus" || opKind === "state.req";
+  if (msg.t !== "bye" && !isHeartbeat) session.touch();
   switch (msg.t) {
     case "snapshot":
       session.setSnapshot(client, msg);
@@ -361,16 +269,20 @@ function handleInSession(ws: WebSocket, client: Client, session: Session, msg: C
       session.projectSwap(client, msg);
       break;
     case "op":
-      if (!msg.op || typeof msg.op !== "object") return fail(ws, "bad_request", "Malformed op.");
-      if (msg.op.kind === "cur") { session.relayOp(client, msg.op); break; } // mouse position: frequent, not an edit
-      session.touchLocksOf(client.user.id); // editing keeps the user's locks fresh
-      session.relayOp(client, msg.op);
-      if (DEBUG) console.log(`[${session.code} op] ${client.user.name}: ${msg.op.kind}${msg.op.key ? ` (${msg.op.key})` : ""}`);
+      if (!isOp || !opKind || opKind.length > 48) return fail(ws, "bad_request", "Malformed op.");
+      if (opKind === "cur") { session.relayOp(client, msg.op!); break; }
+      session.relayOp(client, msg.op!);
+      if (!NON_LOCK_TOUCH_OPS.has(opKind)) session.touchLocksOf(client.user.id);
+      if (DEBUG) console.log(`[${session.code} op] ${client.user.name}: ${opKind}${msg.op!.key ? ` (${msg.op!.key})` : ""}`);
       break;
     case "lock_acquire":
+      if (typeof msg.key !== "string" || msg.key.length === 0 || msg.key.length > 128) {
+        return fail(ws, "bad_request", "Malformed lock key.");
+      }
       session.acquire(client, msg.key);
       break;
     case "lock_release":
+      if (typeof msg.key !== "string" || msg.key.length === 0 || msg.key.length > 128) return;
       session.release(client, msg.key);
       break;
     case "coop":
@@ -385,15 +297,13 @@ function handleInSession(ws: WebSocket, client: Client, session: Session, msg: C
       ws.close(1000, "bye");
       break;
     default:
-      fail(ws, "unknown", `Unknown message type.`);
+      fail(ws, "unknown", "Unknown message type.");
   }
 }
 
 wss.on("connection", (ws, req) => {
   req.socket.setNoDelay(true);
-  const now = Date.now();
-  const conn: Conn = { ip: clientIp(req), tokens: RATE_BURST, tokensAt: now, curTokens: CUR_RATE_BURST, curTokensAt: now };
-  setWsIp(ws, conn.ip);
+  const conn: Conn = { ip: clientIp(req, TRUST_PROXY), isAlive: true, ...createRateState() };
   conns.set(ws, conn);
   const n = (connsPerIp.get(conn.ip) ?? 0) + 1;
   connsPerIp.set(conn.ip, n);
@@ -401,30 +311,39 @@ wss.on("connection", (ws, req) => {
     console.log(`[conn] too many connections from ${conn.ip}`);
     refuse(ws, "too_many_connections", "Too many connections from your network.");
   }
-  (ws as any).isAlive = true;
-  ws.on("pong", () => ((ws as any).isAlive = true));
+  ws.on("pong", () => { conn.isAlive = true; });
   const joinTimer = setTimeout(() => {
     if (!conn.session) ws.close(4003, "join_timeout");
   }, JOIN_TIMEOUT_MS);
 
   ws.on("message", (raw) => {
     if (conn.refused) return;
+    const len = rawByteLength(raw);
+    if (!conn.session && len > PRE_SESSION_MAX_BYTES) {
+      return refuse(ws, "bad_request", "Pre-session message too large.");
+    }
+    const preCheckedRate = !conn.session || len > 1024;
+    if (preCheckedRate && !rateOk(conn)) {
+      console.log(`[rate] ${conn.client?.user.name ?? conn.ip} sent too fast: closed`);
+      ws.close(4008, "rate");
+      return;
+    }
+
     let msg: ClientMsg;
     try {
       msg = JSON.parse(raw.toString());
     } catch {
-      if (!rateOk(conn)) {
-        console.log(`[rate] ${conn.client?.user.name ?? conn.ip} sent too fast: closed`);
-        ws.close(4008, "rate");
-        return;
-      }
+      if (!preCheckedRate && !rateOk(conn)) { ws.close(4008, "rate"); return; }
       return fail(ws, "bad_json", "Malformed message.");
     }
-    if (!msg || typeof msg !== "object") return fail(ws, "bad_json", "Malformed message.");
+    if (!msg || typeof msg !== "object") {
+      if (!preCheckedRate && !rateOk(conn)) { ws.close(4008, "rate"); return; }
+      return fail(ws, "bad_json", "Malformed message.");
+    }
     const isCur = msg.t === "op" && msg.op && typeof msg.op === "object" && msg.op.kind === "cur";
     if (isCur) {
-      if (!curRateOk(conn)) return; // silently drop excess cursor updates without disconnecting
-    } else if (!rateOk(conn)) {
+      if (!curRateOk(conn)) return;
+    } else if (!preCheckedRate && !rateOk(conn)) {
       console.log(`[rate] ${conn.client?.user.name ?? conn.ip} sent too fast: closed`);
       ws.close(4008, "rate");
       return;
@@ -438,13 +357,14 @@ wss.on("connection", (ws, req) => {
         handleInSession(ws, conn.client, conn.session, msg);
       }
     } catch (e) {
-      // a bad message only fails itself: every other session keeps running
       console.error(`[error] ${conn.session?.code ?? "--"}: ${(e as Error)?.stack ?? e}`);
     }
   });
 
   ws.on("close", () => {
     clearTimeout(joinTimer);
+    if (conn.refuseTimer) clearTimeout(conn.refuseTimer);
+    if (conn.terminateTimer) clearTimeout(conn.terminateTimer);
     const left = (connsPerIp.get(conn.ip) ?? 1) - 1;
     if (left > 0) connsPerIp.set(conn.ip, left);
     else connsPerIp.delete(conn.ip);
@@ -453,58 +373,24 @@ wss.on("connection", (ws, req) => {
     conns.delete(ws);
   });
 
-  ws.on("error", () => {
-    /* close handler does cleanup */
-  });
+  ws.on("error", () => { /* close handler does cleanup */ });
 });
 
-// Names are shown to peers (and in FL's hint bar): the client already restricts them to
-// letters/digits/space/-_. ; the server only strips control and quote-ish characters.
-function sanitizeColor(v: unknown): string {
-  const s = String(v ?? "").trim().replace(/^#/, "");
-  return /^[0-9a-fA-F]{6}$/.test(s) ? `#${s.toUpperCase()}` : "";
-}
-
-function sanitizeUser(u: UserInfo | undefined): UserInfo {
-  const clean = (v: unknown, max: number) =>
-    String(v ?? "").replace(/[\u0000-\u001f\u007f"\\<>]/g, "").trim().slice(0, max);
-  const id = clean(u?.id, 64) || `anon-${Math.random().toString(36).slice(2, 8)}`;
-  const name = clean(u?.name, 24) || "Anonymous";
-  const color = sanitizeColor(u?.color);
-  return color ? { id, name, color } : { id, name };
-}
-
-// Liveness: ping clients; terminate dead ones (triggers close → lock release / session end).
 const ping = setInterval(() => {
   for (const ws of wss.clients) {
-    if ((ws as any).isAlive === false) {
+    const conn = conns.get(ws);
+    if (conn && !conn.isAlive) {
       ws.terminate();
       continue;
     }
-    (ws as any).isAlive = false;
-    try {
-      ws.ping();
-    } catch {
-      /* ignore */
-    }
+    if (conn) conn.isAlive = false;
+    try { ws.ping(); } catch { /* ignore */ }
   }
 }, PING_INTERVAL_MS);
 
-// Lock TTL safety sweep + time limit + idle sessions (frees their slot).
 const sweep = setInterval(() => {
-  const now = Date.now();
-  for (const s of [...sessions.values()]) {
-    if (s.endsAt !== null && now >= s.endsAt) {
-      console.log(`[${s.code}] time limit reached: closing`);
-      for (const ip of s.ips()) cooldowns.set(ip, now + COOLDOWN_MS);
-      s.end("time_up", `Time's up: sessions are limited to ${Math.round(SESSION_MS / 60_000)} minutes.`, COOLDOWN_MS);
-    } else if (IDLE_MS && now - s.lastActive >= IDLE_MS) {
-      console.log(`[${s.code}] idle for ${Math.round(IDLE_MS / 60_000)} min: closing`);
-      s.end("idle", `Session closed after ${Math.round(IDLE_MS / 60_000)} minutes without activity.`);
-    } else s.sweepLocks();
-  }
-  for (const [ip, f] of fails) if (now - f.since > FAIL_WINDOW_MS) fails.delete(ip);
-  for (const [ip, until] of cooldowns) if (now >= until) cooldowns.delete(ip);
+  for (const s of [...sessions.values()]) s.sweepLocks();
+  fails.sweep();
 }, 1_000);
 
 wss.on("close", () => {
@@ -514,13 +400,7 @@ wss.on("close", () => {
 
 httpServer.listen(PORT, HOST, () => {
   const proto = TLS_ENABLED ? "https/wss" : "http/ws";
-  console.log(
-    PUBLIC
-      ? `flcoop-server listening on ${HOST}:${PORT} (${proto}, public: slots ${OWNER_SLOT}, ${PUBLIC_SLOTS.join(" ")}; ` +
-          `${SESSION_MS / 60_000} min sessions, ${COOLDOWN_MS / 60_000} min cooldown)`
-      : `flcoop-server listening on ${HOST}:${PORT} (${proto}, self-hosted: one session)`,
-    `| ${egressLimits()}`,
-  );
+  console.log(`flcoop-server listening on ${HOST}:${PORT} (${proto}, self-hosted: slot ${SESSION_SLOT})`);
   if (!TLS_ENABLED && !isLoopbackAddr(HOST) && !TRUST_PROXY) {
     console.warn("WARNING: listening on non-loopback host without TLS. Set FLIM_TLS_CERT + FLIM_TLS_KEY or run behind a TLS proxy with FLIM_TRUST_PROXY.");
   }

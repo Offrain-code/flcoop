@@ -11,12 +11,13 @@ const WebSocket = require("ws");
 const PORT = 18795;
 const BASE = `ws://127.0.0.1:${PORT}`;
 const PERSIST_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "flcoop-p5-"));
+const BLOB_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "flcoop-p5-blobs-"));
 
 let srv = null;
 function startServer() {
   return new Promise((resolve, reject) => {
     srv = spawn(process.execPath, [path.join(__dirname, "..", "dist", "server.js")], {
-      env: { ...process.env, PORT: String(PORT), FLIM_PERSIST_DIR: PERSIST_DIR },
+      env: { ...process.env, PORT: String(PORT), FLIM_PERSIST_DIR: PERSIST_DIR, FLIM_BLOB_DIR: BLOB_DIR },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let out = "";
@@ -110,10 +111,13 @@ function ok(name) { console.log("PASS ", name); }
     host.sendJson({ t: "coop", action: "todo.add", data: { text: "Exportar stems" } });
     const d3 = await bob.next((m) => m.t === "coop_delta" && m.op === "todo.update" && m.data.length === 2);
     const todoId2 = d3.data[1].id;
+    // Member cannot delete host's todo item
+    bob.sendJson({ t: "coop", action: "todo.del", data: { id: todoId2 } });
+    await new Promise((r) => setTimeout(r, 100));
     host.sendJson({ t: "coop", action: "todo.del", data: { id: todoId2 } });
     const d4 = await bob.next((m) => m.t === "coop_delta" && m.op === "todo.update" && m.data.length === 1);
     assert.strictEqual(d4.data[0].id, todoId);
-    ok("todo.del removes item and broadcasts todo.update");
+    ok("todo.del restricts deletion to author or leader and broadcasts todo.update");
 
     // zone.deny_access
     host.sendJson({ t: "coop", action: "zone.toggle_pat", data: { pat: 2 } });
@@ -138,11 +142,13 @@ function ok(name) { console.log("PASS ", name); }
     await new Promise((r) => setTimeout(r, 250));
     await stopServer();
     fs.rmSync(PERSIST_DIR, { recursive: true, force: true });
+    fs.rmSync(BLOB_DIR, { recursive: true, force: true });
     process.exit(0);
   } catch (e) {
     console.error("FAIL:", e);
     await stopServer();
     try { fs.rmSync(PERSIST_DIR, { recursive: true, force: true }); } catch {}
+    try { fs.rmSync(BLOB_DIR, { recursive: true, force: true }); } catch {}
     process.exit(1);
   }
 })();

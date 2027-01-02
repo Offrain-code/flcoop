@@ -2,14 +2,14 @@
 #include <windows.h>
 #include "../common/flim_res.h"
 #include "../common/flim_version.h"
-// flim.exe icon (the bean, built by gen_icon.py). FL's own exe is untouched.
-IDI_FLIM ICON "flim.ico"
+
+// flcoop.exe icon (built by scripts/gen_icon.py). FL's own exe is untouched.
 1 ICON "flim.ico"
 
 IDD_SETUP DIALOGEX 0, 0, 300, 150
 STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
-CAPTION "[flcoop] setup"
-FONT 9, "Consolas", 400, 0, 0x1
+CAPTION "flcoop — Configuracao inicial"
+FONT 9, "Segoe UI", 400, 0, 0x1
 BEGIN
     LTEXT           "Pasta do FL Studio 2025 (onde fica o FL64.exe):", -1, 10, 10, 280, 10
     EDITTEXT        IDC_FLDIR, 10, 23, 224, 14, ES_AUTOHSCROLL
@@ -34,7 +34,7 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "ProductName",     "flcoop"
-            VALUE "FileDescription", "flcoop"
+            VALUE "FileDescription", "flcoop launcher"
             VALUE "FileVersion",     FLIM_VERSION
             VALUE "ProductVersion",  FLIM_VERSION
         END

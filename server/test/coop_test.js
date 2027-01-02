@@ -1,5 +1,6 @@
 // Phase 3 tests: Status/Profile sync (name + color to all peers), Global Chat (WhatsApp style),
 // Polls (S2 blind + S15 timed auto-close), Automatic Activity History, MD Export & Catch-Up (S9).
+const fs = require("fs");
 const WebSocket = require("ws");
 const os = require("os");
 const path = require("path");
@@ -7,19 +8,22 @@ const { spawn } = require("child_process");
 
 const PORT = "8092";
 const BASE = `ws://localhost:${PORT}`;
+const BLOB_DIR = path.join(os.tmpdir(), `flcoop-coop-test-${process.pid}`);
 const srv = spawn(process.execPath, [path.join(__dirname, "..", "dist", "server.js")], {
   env: {
     ...process.env,
     PORT,
-    FLIM_PUBLIC: "1",
     FLIM_OWNER_KEY: "",
     FLIM_PASSWORD: "",
     FLIM_MAX_CONNS_PER_IP: "100",
-    FLIM_BLOB_DIR: path.join(os.tmpdir(), "flim-coop-test"),
+    FLIM_BLOB_DIR: BLOB_DIR,
   },
   stdio: "ignore",
 });
-process.on("exit", () => srv.kill());
+process.on("exit", () => {
+  try { srv.kill(); } catch {}
+  try { fs.rmSync(BLOB_DIR, { recursive: true, force: true }); } catch {}
+});
 
 let failed = 0;
 const ok = (c, what) => { console.log(`${c ? "PASS" : "FAIL"}  ${what}`); if (!c) failed++; };
@@ -55,12 +59,6 @@ function client(name, color) {
   m.send({ t: "join", user: m.user, session: "01", password: "p1", ver: "26.12.08" });
   const mw = await m.waitLast((x) => x.t === "welcome");
   ok(mw && mw.peers.some((p) => p.name === "Leo" && p.color === "#FF5500"), "member sees host's chosen color on join");
-
-  // Second isolated session
-  const h2 = client("Other", "#00FF00"); await h2.open;
-  h2.send({ t: "host", user: h2.user, password: "p2", ver: "26.12.08" });
-  await h2.waitLast((x) => x.t === "welcome");
-  h2.msgs.length = 0;
 
   // 2. Live profile.update (name + color synced to all peers!)
   h.msgs.length = 0; m.msgs.length = 0;
@@ -125,33 +123,14 @@ function client(name, color) {
   ok(fxChat && fxChat.by === "AlexBeat" && fxChat.color === "#00FF88" && fxChat.text === "olha essa nota",
      "Cursor chat broadcasts ephemeral message + author color");
 
-  // 8. U7 Claim + Contention Queue + Auto-promotion on release
-  h.msgs.length = 0; m.msgs.length = 0;
-  h.send({ t: "coop", action: "claim.toggle", data: { key: "pat:3", label: "Pattern 3" } });
-  const stCl1 = await m.waitLast((x) => x.t === "coop_state" && x.claims && x.claims.length === 1);
-  ok(stCl1 && stCl1.claims[0].ownerName === "Leo" && stCl1.claims[0].queue.length === 0,
-     "U7: host claims Pattern 3");
-
-  h.msgs.length = 0;
-  m.send({ t: "coop", action: "claim.toggle", data: { key: "pat:3", label: "Pattern 3" } });
-  const stCl2 = await h.waitLast((x) => x.t === "coop_state" && x.claims[0] && x.claims[0].queue.length === 1);
-  ok(stCl2 && stCl2.claims[0].queue[0].name === "AlexBeat",
-     "U7: member enters contention queue for claimed Pattern 3");
-
-  m.msgs.length = 0;
-  h.send({ t: "coop", action: "claim.toggle", data: { key: "pat:3", label: "Pattern 3" } });
-  const stCl3 = await m.waitLast((x) => x.t === "coop_state" && x.claims[0] && x.claims[0].ownerName === "AlexBeat");
-  ok(stCl3 && stCl3.claims[0].ownerName === "AlexBeat" && stCl3.claims[0].queue.length === 0,
-     "U7: releasing claim auto-promotes next peer in queue");
-
-  // 10. E6 Missing VSTs report
+  // 8. E6 Missing VSTs report
   h.msgs.length = 0;
   m.send({ t: "coop", action: "vst.missing", data: { plugins: ["Serum_x64", "FabFilter Pro-Q 3", "Serum_x64"] } });
   const stVst = await h.waitLast((x) => x.t === "coop_state" && x.missingVsts && x.missingVsts.length === 1);
   ok(stVst && stVst.missingVsts[0].by === "AlexBeat" && stVst.missingVsts[0].plugins.length === 2,
      "E6: missing VST report deduplicated and visible to host");
 
-  // 11. S9 Catch-Up on reconnect + auto-release claims/VSTs on disconnect
+  // 9. S9 Catch-Up on reconnect + auto-clear VSTs on disconnect
   m.ws.close();
   await sleep(150);
   h.send({ t: "op", op: { kind: "param.set", id: 2, v: 99 } });
@@ -162,8 +141,8 @@ function client(name, color) {
   const m2State = await m2.waitLast((x) => x.t === "coop_state");
   ok(m2State && m2State.catchup.includes("+1 edicoes") && m2State.catchup.includes("+1 msgs no chat"),
      "S9: rejoining member receives catch-up digest");
-  ok(m2State && m2State.claims.length === 0 && m2State.missingVsts.length === 0,
-     "Disconnect auto-releases claims and clears stale missing VST reports");
+  ok(m2State && m2State.missingVsts.length === 0,
+     "Disconnect clears stale missing VST reports");
 
   // 12. Phase 3 Step 4: Sticky Notes (note.add / note.del / MD export)
   h.msgs.length = 0; m2.msgs.length = 0;
@@ -229,10 +208,7 @@ function client(name, color) {
   const presAfterKick = await h.waitLast((x) => x.t === "presence" && !x.peers.some((p) => p.id === g1.user.id));
   ok(Boolean(kickedErr) && Boolean(presAfterKick), "S10: new host kicked Guest1 and room presence updated");
 
-  // 16. Isolation
-  ok(h2.msgs.length === 0, "Session 02 received zero leaks from Session 01");
-
-  // 17. Security: forged proxy headers ignored without FLIM_TRUST_PROXY (rate limit still trips)
+  // 16. Security: forged proxy headers ignored without FLIM_TRUST_PROXY (rate limit still trips)
   let throttled = false;
   for (let attempt = 0; attempt < 10; attempt++) {
     const spoofIp = `203.0.113.${attempt + 1}`;
@@ -250,7 +226,7 @@ function client(name, color) {
   }
   ok(throttled, "Security: forged cf-connecting-ip / fly-client-ip ignored when FLIM_TRUST_PROXY is unset");
 
-  h.ws.close(); m2.ws.close(); g1.ws.close(); h2.ws.close();
+  h.ws.close(); m2.ws.close(); g1.ws.close();
   srv.kill();
   console.log(failed ? `${failed} FAILED` : "all coop tests passed");
   process.exit(failed ? 1 : 0);

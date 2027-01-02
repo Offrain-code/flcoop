@@ -8,13 +8,28 @@
 # Two phases: "separate" (each side its own channels' knobs, effect, patterns; the playlist is
 # shared) and "shared" (random targets from one pool).  Engine log events are counted per phase.
 #   py -3.11 stress.py [label] [rounds per phase]
-import fl, mk, sync_probe as sp, os, random, re, struct, sys, threading, time, json
+import os, random, re, struct, sys, threading, time, json
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'probe'))
+import fl, mk
 
 BURST, SETTLE, KNOB_GAP = 1.6, 4.5, 0.11
-LOG = sp.LOG
-FL_DIR = r'C:\Program Files (x86)\Image-Line\FL Studio 2025'
+LOG = os.path.join(os.environ['TEMP'], 'flcoop_engine.log')
+FL_DIR = os.environ.get('FLCOOP_FL_DIR', r'C:\Program Files (x86)\Image-Line\FL Studio 2025')
 FX_PRESET = FL_DIR + r'\Data\Patches\Plugin presets\Effects\Fruity Delay 3\Chorus.fst'
 MASK_FX = 48
+
+
+def keepalive(pid, stop):
+    while not stop.is_set():
+        for _, h, c, _ in fl.windows([pid]):
+            if c == 'TFruityLoopsMainForm':
+                fl.u32.PostMessageW(h, 0, 0, 0)
+        stop.wait(0.25)
+
+
+def mark(tag):
+    with open(LOG, 'a', encoding='utf-8') as f:
+        f.write(f'--- STRESS {tag} ---\n')
 
 
 def MIX_ID(t, sub): return 0x70000000 + (t << 22) + sub
@@ -235,8 +250,8 @@ if __name__ == '__main__':
     random.seed(1234)
     A, B = Side('A', mk.A), Side('B', mk.B)
     stop = threading.Event()
-    for pid in (mk.A, mk.B): threading.Thread(target=sp.keepalive, args=(pid, stop), daemon=True).start()
-    sp.mark('%s: setup (effects on inserts 1 and 2)' % label)
+    for pid in (mk.A, mk.B): threading.Thread(target=keepalive, args=(pid, stop), daemon=True).start()
+    mark('%s: setup (effects on inserts 1 and 2)' % label)
     while A.nchan() < 6:                              # FL's start project may have fewer channels
         with A.lock: A.p.call(A.v.ADDCHAN, 0xFFFFFFFFFFFFFFFF, 0, 1)
         time.sleep(2.5)
@@ -244,7 +259,7 @@ if __name__ == '__main__':
     time.sleep(10)
     report = {'label': label}
     for phase in ('separate', 'shared'):
-        sp.mark('%s: phase %s' % (label, phase))
+        mark('%s: phase %s' % (label, phase))
         t0 = clock()
         res = new_res()
         run_phase(A, B, phase, rounds, res)
@@ -252,7 +267,7 @@ if __name__ == '__main__':
         res['log'] = log_counts(t0, t1, {mk.A, mk.B})
         report[phase] = res
     stop.set()
-    sp.mark('%s: done' % label)
+    mark('%s: done' % label)
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'stress_%s.json' % label)
     json.dump(report, open(out, 'w'), indent=1)
     print(json.dumps(report, indent=1))

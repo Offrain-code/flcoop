@@ -25,6 +25,7 @@ static int  g_showGridNotes = 1;     // 1 = show discreet Sticky Note pins on gr
 static int  g_visualMode    = 0;     // 0 = Completo, 1 = Sutil, 2 = Modo Foco
 static int  g_autosaveMin   = 0;     // 0 = off, 10 or 15 min coordinated checkpoint autosave
 static int  g_syncPlayEnabled = 0;   // room-wide Sync Play toggle
+static int  g_liveJamEnabled  = 1;   // real-time Live Jam MIDI listening toggle
 static char g_followPeerId[64] = ""; // peer ID currently followed (empty = off)
 
 // U9: Lag-aware turn-taking nudge (>150ms for >=10s)
@@ -59,6 +60,8 @@ static void hk_load_prefs(void) {
         int am = _wtoi(v);
         g_autosaveMin = (am == 10 || am == 15) ? am : 0;
     }
+    flimcfg_get(L"live_jam", v, 16);
+    g_liveJamEnabled = (v[0] == L'0') ? 0 : 1;
 }
 
 static void hk_save_prefs(void) {
@@ -72,6 +75,7 @@ static void hk_save_prefs(void) {
     flimcfg_set(L"visual_mode", g_visualMode == 1 ? L"1" : g_visualMode == 2 ? L"2" : L"0");
     swprintf_s(v, 16, L"%d", g_autosaveMin);
     flimcfg_set(L"autosave_min", v);
+    flimcfg_set(L"live_jam", g_liveJamEnabled ? L"1" : L"0");
 }
 
 static void profile_color_sync_hex(void) {

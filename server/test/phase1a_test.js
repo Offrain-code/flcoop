@@ -5,6 +5,7 @@
 // 4) Host drop survival (auto-promotion of longest-connected peer after grace period)
 // 5) Incremental coop_delta broadcasts (with full coop_state on join and sync)
 const crypto = require("crypto");
+const fs = require("fs");
 const http = require("http");
 const os = require("os");
 const path = require("path");
@@ -14,21 +15,24 @@ const { spawn } = require("child_process");
 
 const PORT = 8095;
 const BASE = `ws://localhost:${PORT}`;
+const BLOB_DIR = path.join(os.tmpdir(), `flcoop-phase1a-test-${process.pid}`);
 
 const srv = spawn(process.execPath, [path.join(__dirname, "..", "dist", "server.js")], {
   env: {
     ...process.env,
     PORT: String(PORT),
-    FLIM_PUBLIC: "0",
     FLIM_OWNER_KEY: "",
     FLIM_PASSWORD: "",
     FLIM_MAX_CONNS_PER_IP: "100",
     FLIM_LEADER_GRACE_MS: "700",
-    FLIM_BLOB_DIR: path.join(os.tmpdir(), `flcoop-phase1a-test-${process.pid}`),
+    FLIM_BLOB_DIR: BLOB_DIR,
   },
   stdio: "ignore",
 });
-process.on("exit", () => { try { srv.kill(); } catch {} });
+process.on("exit", () => {
+  try { srv.kill(); } catch {}
+  try { fs.rmSync(BLOB_DIR, { recursive: true, force: true }); } catch {}
+});
 
 let failed = 0;
 const ok = (c, what) => { console.log(`${c ? "PASS" : "FAIL"}  ${what}`); if (!c) failed++; };

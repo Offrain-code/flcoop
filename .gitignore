@@ -1,16 +1,18 @@
-# build output
+# Build outputs & generated headers
 client/out/
 *.obj
 *.res
 *.exe
 *.dll
-# server
+# Server
 server/node_modules/
 server/dist/
-# logs / FL projects never belong here
+server/sea-config.json
+# Logs & FL project files never belong in git
 *.log
 *.flp
 *.fst
-# dev tools (stress_*.json = local test results)
+# Python & local test results
 __pycache__/
-client/dev/stress_*.json
+*.pyc
+client/tools/e2e/stress_*.json

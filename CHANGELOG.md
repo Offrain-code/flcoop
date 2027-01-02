@@ -1,109 +1,85 @@
 # Changelog
 
+## v1.0.0
+
+> **Upgrade Note:** Starting with `v1.0.0`, `flcoop` switches from date-based versions (`v26.12.x`) to semantic versioning (`MAJOR.MINOR.PATCH`). If you are upgrading from `v26.12.09` or earlier, download `flcoop-windows-x64.zip` manually once from GitHub Releases — automatic updates will work normally from `v1.0.0` onward.
+
+### Official FL Studio MIDI Bridge & Live Jam
+- **In-process virtual MIDI port (`flcoop Bridge`):** added WinMM forwarding hooks (`flim_midi_bridge.c`) and an official FL Studio Python MIDI script (`device_flcoop.py`) installed automatically by `flcoop.exe` with zero external drivers or admin rights.
+- **Official API sync & navigation:** added support for transport/tempo (**Sync Play**), mixer/channel/plugin controls, pattern/window/playlist jumping, snap/zoom control, native FL hint messages, and a resilient MIDI-bridge fallback when running on newer FL Studio builds.
+- **Live Jam without shortcut conflicts:** real-time MIDI note streaming now taps only real hardware MIDI controllers, removing the PC-keyboard hook that previously interfered with FL Studio shortcuts.
+
+### Collaboration Features & Native FL 2025 HUD
+- **Redesigned native HUD (`flim_imgui.cpp`):** solid FL Studio 2025 dark theme using `Segoe UI`, streamlined 4-tab layout (Room, Chat, History, Config), `Ctrl+K` quick command palette, and status toasts.
+- **Unified Locked Zones (`zones.ts`, `session.ts`, `flim_engine.c`):** server-enforced reservations for Playlist bar ranges, track+bar blocks (`pl_rect`), and Patterns (`pat`), with automatic idle tracking and access requests.
+- **Checkpoints, Checklist, Jump/Follow & Project Tools:** full checkpoint save and restore (`v01`, `v02`, ...) with `project_swap` broadcast to all peers, shared room checklist (`todos`), jump/follow peer navigation, one-click resync, missing VST alerts, optional disk persistence (`FLIM_PERSIST_DIR`), and safe `.zip` project export via Windows `tar.exe`.
+
+### Audit, Security & Critical Fixes
+- **100% self-hosted server (`server/`):** removed legacy public multi-slot / Fly.io code (`fly.toml`, `egress.ts`, cooldowns, and time limits).
+- **Server hardening (`server/src/`):** fixed `zone.toggle_pat` validation, full `checkpoint.restore` flow, 32 KB pre-auth frame cap with rate limiting before `JSON.parse`, 16 MB `opRing` memory cap, async `gzip` and disk persistence without blocking the event loop, full error handling in `blobs.ts`, and strict TypeScript checks (`noUnusedLocals` / `noUnusedParameters`).
+- **Client hardening (`client/`):** added `Lock`/`deque` thread safety in `device_flcoop.py`, fixed `hook_midiInOpen` registration race, added `project_swap` and `lock_state` handlers, replaced PowerShell zip export with `%SystemRoot%\System32\tar.exe`, unified username sanitization, honored `olderThanDays` during sample cache cleanup, and auto-generated the embedded MIDI script header at build time (`client/out/flim_midi_script_gen.h`).
+
+### Project Structure, Modularization & CI/CD
+- **Modularized server:** extracted `util.ts`, `zones.ts`, `persistence.ts`, and `rate_limit.ts`; hardened `server/Dockerfile` (`npm ci`, non-root `USER node`, `HEALTHCHECK`).
+- **Modularized client:** split engine and launcher logic into dedicated translation units (`flim_updater.c`, `flim_midi_setup.c`, `flim_local_host.c`, `flim_midi_bridge.c`, `flim_net_ws.c`, `flim_fl_builds.h`), removed dead dialogs/code and duplicate icons, and reorganized `client/dev/` into `client/scripts/`, `client/tests/`, and `client/tools/` (`re/`, `probe/`, `e2e/`).
+- **Unified CI & Releases:** `.github/workflows/ci.yml` and `.github/workflows/release.yml` run server integration tests, Python MIDI bridge unit tests (`client/tests/`), and build the client via `client\build.bat` with pinned packaging dependencies.
+
 ## v26.12.09
 
-### Estabilidade & Servidor (`server/src/`)
-- **Blobs resilientes (`blobs.ts`):** tratamento de erro no `ReadStream` de `GET /blob/:hex` (evitando crash do servidor), limpeza automática de `.tmp` órfãos em uploads abortados e contabilidade/eviction assíncronos sem travar o Event Loop.
-- **Autenticação e convites (`server.ts`, `session.ts`):** validação de senha com `crypto.scrypt` assíncrono, convites one-time consumidos apenas após admissão confirmada, recusa explícita (`bad_resume`) se o host tentar voltar na janela de graça sem `resumeToken` válido e emissão de token `resume` também para membros (reconexão sem reusar convite consumido).
-- **Catch-Up, claims e broadcast (`session.ts`):** contadores monotônicos `chatSeq`/`historySeq` mantendo o Catch-Up preciso após o cap de 100/80 itens, teto de 64 claims ativos e dirty-flag em `broadcastCoopState()` evitando broadcasts periódicos vazios.
-- **Novos testes de regressão (`blobs_test.js`, `reconnect_test.js`):** cobertura automatizada para blobs concorrentes/abortados, convites, reconexão, Catch-Up e limites de claims.
+### Server Stability (`server/src/`)
+- **Resilient blob store (`blobs.ts`):** handled `ReadStream` errors on `GET /blob/:hex` to prevent crashes, cleaned up orphaned `.tmp` files on aborted uploads, and moved accounting/eviction to async I/O.
+- **Auth & invites (`server.ts`, `session.ts`):** switched password verification to async `crypto.scrypt`, consumed one-time invites only after confirmed join, explicitly rejected leader reconnects without a valid `resumeToken` (`bad_resume`), and issued member resume tokens for seamless reconnects.
+- **Catch-up, claims & broadcasts (`session.ts`):** added monotonic `chatSeq`/`historySeq` counters so catch-up stays accurate past list caps, capped active claims at 64, and added dirty-flag tracking to avoid redundant `coop_state` broadcasts.
+- **Regression tests (`blobs_test.js`, `reconnect_test.js`):** added automated coverage for concurrent/aborted blob transfers, invites, reconnects, catch-up, and claim limits.
 
-### Cliente Nativo & Engine (`client/`)
-- **Segurança de memória e WebSocket (`flim_engine.c`, `flim_config.h`):** teto de `64 MB` no buffer WebSocket com encolhimento automático após frames grandes e checagem de `NULL` nas alocações críticas.
-- **Sincronização e corrida (`flim_engine.c`):** serialização de `handle_msg()` via `g_handleMsgLock` com replay FIFO dos ops retidos na `inThread`, recuperação segura de `do_projload()` em falha, eliminação do TOCTOU em `add_slot()`, proteção de `g_peersJson` com `g_netTextLock` e envio síncrono de `bye` ao desconectar.
-- **Launcher & Local Host (`flim.c`, `flim_local_host.h`):** validação completa da injeção da DLL (`WAIT_OBJECT_0` + `GetExitCodeThread`), reutilização correta do `cloudflared.exe` em `%APPDATA%\flcoop\` e ambiente isolado (`CREATE_UNICODE_ENVIRONMENT`) para o servidor filho sem alterar o processo do `FL64.exe`.
-- **Otimizações e higiene (`flim_engine.c`):** cálculo de glow em `notes_merge_remote()` reduzido para `O(na + nb)`, fechamento de handles de threads e `DLL_PROCESS_DETACH` seguro contra deadlock; caminhos residuais atualizados para `flcoop`.
+### Native Client & Engine (`client/`)
+- **Memory & WebSocket safety:** added a 64 MB WebSocket receive cap with automatic buffer shrinking after large frames and `NULL` checks on critical allocations.
+- **Sync & race fixes:** serialized `handle_msg()` with FIFO replay, improved `do_projload()` failure recovery, fixed TOCTOU in `add_slot()`, guarded `g_peersJson`, and sent `bye` synchronously on disconnect.
+- **Launcher & Local Host:** validated DLL injection thread exit codes, reused `cloudflared.exe` under `%APPDATA%\flcoop\`, and isolated child server environment variables (`CREATE_UNICODE_ENVIRONMENT`).
+- **Optimizations & cleanup:** reduced `notes_merge_remote()` glow calculation to `O(na + nb)`, closed thread handles cleanly, and prevented deadlocks during `DLL_PROCESS_DETACH`.
 
-### HUD DX11 / Dear ImGui (`flim_imgui.cpp`)
-- **Performance e robustez:** cache por geração para `OvState` e `peersJson`, recuperação automática de `DXGI_ERROR_DEVICE_REMOVED`/`RESET`, suporte completo a emojis UTF-16 (surrogate pairs) e exportação para `%APPDATA%\flcoop\exports\`.
-- **Melhorias nas 5 abas:** confirmação inline em 2 passos para passar host/remover (`STATUS`), bloqueio de envio offline com feedback claro (`CHAT`), enquetes dinâmicas de 2 a 4 opções com encerramento restrito a host/criador (`VOTACAO`), toast de exportação (`HISTORICO`) e validação de nome/atalhos duplicados + restaurar padrões (`CONFIG`).
+### DX11 Dear ImGui HUD (`flim_imgui.cpp`)
+- Added generation-based caching for `OvState` and `peersJson`, automatic recovery from `DXGI_ERROR_DEVICE_REMOVED`/`RESET`, full UTF-16 emoji support, and exports under `%APPDATA%\flcoop\exports\`.
+- Added 2-step confirmation for host handover/kick, offline chat guard, dynamic 2–4 option polls, export toast notifications, and duplicate shortcut validation.
 
-### Distribuição & Auto-Updater (`flim_updater.h`, `.github/workflows/release.yml`)
-- **Release única em `.zip`:** workflow publica apenas `flcoop-windows-x64.zip` (com `SHA256SUMS.txt` embutido) e aceita tags de 3 ou 4 partes.
-- **Auto-updater atualizado:** baixa e extrai `flcoop-windows-x64.zip`, valida SHA-256 e cabeçalho PE de todos os binários e aplica swap atômico com rollback em falha.
+### Packaging & Auto-Updater
+- Published `flcoop-windows-x64.zip` containing `flcoop.exe`, `flcoop_engine.dll`, `flcoop-server.exe`, and `SHA256SUMS.txt`.
+- Updated the auto-updater to extract `.zip` releases, verify SHA-256 checksums and PE headers, and perform atomic binary swaps with rollback on failure.
 
 ## v26.12.08.4
 
-### Distribuição
-- **Pacote único `.zip` (`.github/workflows/release.yml`, `README.md`):** adicionado `flcoop-windows-x64.zip` contendo `flcoop.exe`, `flcoop_engine.dll` e `flcoop-server.exe` juntos na release (mantendo os arquivos soltos + `SHA256SUMS.txt` para o auto-updater).
+### Distribution
+- Added the single-bundle `flcoop-windows-x64.zip` release package (`flcoop.exe`, `flcoop_engine.dll`, and `flcoop-server.exe`).
 
 ## v26.12.08.3
 
-### Identidade Visual (`flcoop`)
-- **Splash de abertura (`client/engine/splash.png`):** substituído o feijão original pela logo transparente da pitaya `flcoop` (`402×277`) exibida ao iniciar o FL Studio.
-- **Ícone do executável (`client/launcher/flim.ico`):** novo `.ico` multi-resolução (`16–256 px`) com a pitaya para `flcoop.exe` e `flcoop_engine.dll`.
-- **Logo no GitHub (`assets/flcoop-logo.png`, `README.md`):** adicionada a versão com fundo escuro no topo do repositório.
+### Visual Identity (`flcoop`)
+- Replaced the startup splash (`client/engine/splash.png`) and multi-resolution app icon (`client/launcher/flim.ico`) with the `flcoop` dragon-fruit emblem.
+- Added the repository banner logo (`assets/flcoop-logo.png`).
 
 ## v26.12.08.2
 
-### Renomeação do projeto para `flcoop`
-- **Binários e build (`client/build.bat`, `.github/workflows/release.yml`):** executáveis renomeados para `flcoop.exe`, `flcoop_engine.dll` e `flcoop-server.exe` (evitando colisão com o `flim` original).
-- **Auto-updater (`flim_updater.h`):** apontado para `Offrain-code/flcoop`, verificando SHA-256 dos novos binários (`flcoop.exe` e `flcoop_engine.dll`).
-- **Configuração, logs e host local (`flim_config.h`, `flim_local_host.h`, `flim_engine.c`, `server.ts`):** config movida para `%APPDATA%\flcoop\flcoop.ini`, log em `%TEMP%\flcoop_engine.log`, `cloudflared.exe` em `%APPDATA%\flcoop\` e servidor identificado como `flcoop-server`.
-- **Documentação (`README.md`):** atualizado para `flcoop`, mantendo crédito claro ao projeto original (`fckwader/flim`).
+### Rebrand to `flcoop`
+- Renamed binaries to `flcoop.exe`, `flcoop_engine.dll`, and `flcoop-server.exe` to avoid collisions with upstream `flim`.
+- Moved configuration to `%APPDATA%\flcoop\flcoop.ini`, logs to `%TEMP%\flcoop_engine.log`, and pointed the auto-updater to `Offrain-code/flcoop`.
 
 ## v26.12.08.1
 
-### Redesign da HUD (ImKit 4.2.0 Monocromático) & 5 Abas
-- **Visual monocromático moderno (`flim_imgui.cpp`):** fonte Segoe UI (regular, bold e títulos), paleta grafite escura (`#161618` / `#202024`, zero violeta), cards arredondados e barra de **5 abas em pílula**: `STATUS`, `CHAT`, `VOTACAO`, `HISTORICO` e `CONFIG` (unificando `PERSONALIZAR` e `ATALHOS`).
-- **2 estados claros na HUD (`flim_engine.c`, `flim_imgui.cpp`):** removido o 3º estado intermediário confuso; agora a HUD alterna entre **Recolhida** (`420 × 38 px`) e **Expandida** (`600 × 520 px`) com botão explícito `Expandir` / `Recolher` ou `Ctrl+Alt+O`.
-- **Arraste pela barra inteira (`flim_engine.c`, `flim_imgui.cpp`):** toda a faixa livre do cabeçalho agora arrasta a HUD nativamente via `HTCAPTION`, preservando cliques nos botões.
-- **Seletor de cor grande (`CONFIG`):** anel HSV grande com triângulo interno (`ImGuiColorEditFlags_PickerHueWheel`), preview em tempo real, código hex e botão único **`Aplicar`** (sem "Aplicar para todos").
-
-### Melhorias & Correções
-- **Timer da votação em tempo real (`flim_imgui.cpp`):** contagem regressiva (`Encerrando em Xs`) agora atualiza automaticamente a cada segundo sem precisar clicar, com barras de progresso horizontais clicáveis para votar.
-- **Botão `×` direto na Sticky Note da grade (`flim_engine.c`, `flim_imgui.h`):** ao passar o mouse no pin, o balão permanece aberto ao mover o cursor até o botão `×` clicável (`FlimNoteDel`), permitindo apagar direto na grade sem ir na aba `STATUS` e sem vazar clique para o FL Studio.
-- **Refoco automático no Chat (`flim_imgui.cpp`):** corrigido o foco após enviar mensagem com `Enter` — o cursor volta automaticamente para o campo de texto.
-- **Remoção do `Trazer todos para mim` (`U6`):** removido o botão do `STATUS`, o atalho `Ctrl+Alt+F` e o evento `fx.follow` no client, servidor e testes (`protocol.ts`, `session.ts`, `coop_test.js`).
+### Monochrome HUD Redesign & Fixes
+- Redesigned the HUD with a monochrome dark palette (`Segoe UI`), full top-bar dragging (`HTCAPTION`), 2 clear states (collapsed/expanded), HSV wheel color picker, live poll countdown timer, hover-delete `×` on Sticky Notes, and automatic chat input refocus.
 
 ## v26.12.08
 
-### HUD & UI (C++ + Dear ImGui DX11)
-- **HUD flutuante em Dear ImGui DX11 (`flim_imgui.cpp`, `flim_imgui.h`, `flim_overlay.h`):** substitui a toolbar antiga por uma barra flutuante monocromática arrastável (drag nativo Win32 via `HTCAPTION`), recolhível (`104 × 28 px`) e expansível (`560 × 400 px`, `Ctrl+Alt+O` ou `[=]`), rodando em swapchain DX11 próprio sem hook no renderer do FL Studio.
-- **Diálogos escuros Win32 (`flim_dark.h`, `flim_engine.rc`, `flim.rc`):** tema escuro unificado para Host, Conectar e Launcher, com ações modais adiadas fora do frame ImGui (`PostMessageW`) para evitar crashes de re-entrância.
-- **6 abas colaborativas:**
-  - **`STATUS`:** participantes online na cor escolhida por cada um, ping em tempo real, aviso de lag `U9` (>150 ms), catch-up de reconexão (`S9`), VSTs ausentes (`E6`), Claims ativos (`U7`), Sticky Notes da sala (com toggle `Mostrar pins`), convites curtos (`S11`) e ações de host (`Passar host` / `Remover`, `S10`).
-  - **`CHAT`:** chat global estilo WhatsApp com mensagens coloridas por autor, horário e envio com `Enter`.
-  - **`VOTACAO`:** enquetes rápidas (`30/45/60s` ou manual) com opção de voto cego (`S2`) e registro automático do vencedor no `HISTORICO`.
-  - **`HISTORICO`:** registrador automático somente leitura (entradas/saídas, edições agrupadas por autor, troca de `.flp`, resultados de votação) + exportação em Markdown (`S8`).
-  - **`PERSONALIZAR`:** nome e seletor de cor livre HSV/RGB estilo FL Studio (`U13`) sincronizados via servidor para cursor, tag, status e chat (salvos em `flim.ini`).
-  - **`ATALHOS`:** visualização, acionamento e remapeamento (`A–Z`) dos 5 atalhos `Ctrl+Alt+<tecla>` (`O, T, K, N, F`) salvos em `flim.ini`.
-
-### Recursos Colaborativos na Grade & Governança
-- **Ping visual (`Ctrl+Alt+Clique`):** pulso animado ancorado na coordenada musical da Playlist ou Piano Roll.
-- **Cursor Chat efêmero (`Ctrl+Alt+T`):** bolha rápida de ~5,5 s ao lado do cursor.
-- **Sticky Notes na grade (`Ctrl+Alt+N`):** pins discretos e semi-transparentes (~70% opacidade) na Playlist/Piano Roll que expandem em tooltip suave ao passar o mouse e acompanham zoom/scroll.
-- **Claim + fila de contenção (`Ctrl+Alt+K`, `U7`):** marca o Pattern atual ou bloco de 4 compassos na Playlist, com fila automática e promoção ao liberar/sair.
-- **Follow / Trazer todos para mim (`Ctrl+Alt+F`, `U6`):** beacon `[SIGA]` de 5 s na coordenada musical, banner na HUD e seta direcional na borda se fora do scroll.
-- **Aviso de VSTs ausentes (`E6`):** compara plugins do `.flp` recebido com a base local do FL/VST3/CLAP/VST2 e reporta para a sala.
-- **Handover de host + remoção (`S10`):** transferência de liderança sem derrubar a sessão (com rotação do `resume` token) e remoção de participantes.
-- **Convite curto de uso único (`S11`):** códigos de 6 caracteres (validade padrão de 5 min) aceitos no diálogo `Conectar` sem senha da sala.
-
-### Host Automático, Rede, Performance & Segurança
-- **Host local + túnel Cloudflare embutidos (`flim_local_host.h`):** sobe o servidor local automaticamente em porta efêmera livre (loopback + chave dedicada) e baixa/inicia o `cloudflared` sob demanda.
-- **Estabilidade de sessão (`server/`, `flim_engine.c`):** grace period de 20 s para o líder com `resume` token, reconexão automática, modo `Merge` padrão, ping ao vivo na HUD e version gate (`S12`).
-- **Cursores mais fluidos (`flim_engine.c`):** taxa de envio a 40 Hz, interpolação a 60 FPS e corte de `SetWindowPos` ocioso.
-- **Segurança & CI (`flim_updater.h`, `server.ts`, `session.ts`, `flim_engine.c`, `flim_local_host.h`, `release.yml`, `build.bat`):**
-  - Verificação SHA-256 no auto-updater, empacotamento SEA do servidor, build C++/DX11 no workflow de release e suíte de testes de integração (`server/test/coop_test.js`).
-  - Suporte nativo a TLS (`FLIM_TLS_CERT` + `FLIM_TLS_KEY`) com aviso no boot caso rode fora de loopback sem TLS/proxy confiável.
-  - Confiança em `fly-client-ip` / `cf-connecting-ip` desabilitada por padrão (opt-in explícito via `FLIM_TRUST_PROXY=fly|cloudflare`, passado pelo host local apenas quando sobe `cloudflared`).
-  - Hash de senha da sala com `scrypt` + salt aleatório de 16 bytes por sessão (e HMAC-SHA256 com chave aleatória de processo para `OWNER_KEY`).
-  - ID de cliente gerado com 128 bits criptográficos via `BCryptGenRandom` (`fl-<32hex>`) em vez de `rand()`.
+### Floating DX11 HUD, Collaboration Tools & Local Host
+- Added the standalone Dear ImGui DX11 floating HUD (`WS_POPUP`) and dark Win32 dialogs with collaborative tabs (Status, Chat, Polls, History, Personalize, Shortcuts).
+- Added visual pings, ephemeral cursor chat, Sticky Notes, claims with contention queue, missing VST alerts, host handover/kick, and 6-character one-time invite codes.
+- Added embedded Local Host + Cloudflare Quick Tunnel manager (`flim_local_host`), native TLS support, opt-in proxy IP trust (`FLIM_TRUST_PROXY`), salted `scrypt` room passwords, HMAC owner keys, and `BCryptGenRandom` client IDs.
 
 ## v26.12.07
 
 ### Performance & Sync
-- **Server (`server/`):** enabled `TCP_NODELAY` (`req.socket.setNoDelay(true)`) and disabled `perMessageDeflate` on WebSocket connections.
-- **Server (`server/`):** single-pass JSON serialization in `Session.broadcast()` (avoids re-serializing per peer) and removed synchronous `JSON.stringify` logging from the op hot path (use `FLIM_DEBUG=1` for verbose op logs).
-- **Server (`server/`):** added local relay latency benchmark (`server/test/latency_bench.js`, p50 `0.279ms` / p99 `0.847ms` across 3 peers).
-- **Client (`client/engine/flim_engine.c`):** tightened polling, settle, and lock-release timers for lower perceived sync latency:
-  - `POLL_MS`: `30ms` -> `16ms` (~60 Hz)
-  - `PARAM_SEND_MS`: `60ms` -> `25ms`
-  - `NOTES_SCAN_MS` / `NOTES_SETTLE_MS`: `100ms / 250ms` -> `32ms / 100ms`
-  - `CLIPS_SETTLE_MS`: `700ms` -> `550ms`
-  - `META_SCAN_MS` / `META_SETTLE_MS`: `150ms / 300ms` -> `60ms / 140ms`
-  - `LOCK_IDLE_MS` / `ULOCK_IDLE_MS`: `600ms / 1000ms` -> `350ms / 500ms`
+- **Server (`server/`):** enabled `TCP_NODELAY`, disabled `perMessageDeflate`, used single-pass JSON serialization in `Session.broadcast()`, removed synchronous JSON logging from the op hot path, and added `server/test/latency_bench.js`.
+- **Client (`client/engine/flim_engine.c`):** tightened polling, settle, and lock-release timers for lower perceived sync latency.
 
 ### Auto-Updater & Releases
-- **Launcher (`client/launcher/flim.exe`):** added built-in GitHub Releases auto-updater (`flim_updater.h`) using WinHTTP. Checks `Offrain-code/flim` before launching FL Studio, validates PE binaries, performs atomic swap with rollback, and relaunches automatically.
-- **CI (`.github/workflows/release.yml`):** automated Windows build (`flim.exe` + `flim_engine.dll`) and GitHub Release publishing on `v*` tags.
+- Added built-in GitHub Releases auto-updater (`flim_updater`) with PE validation, atomic swap, and rollback, plus automated Windows build and GitHub Release publishing on `v*` tags.

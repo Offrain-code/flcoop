@@ -5,6 +5,7 @@
 // 4) Real enforcement on relayOp: block notes/clips ops in peer's zone (zone_locked), allow outside
 // 5) zone.request_access notifies owner via coop_fx (kind: "zone_request")
 // 6) zone.release (owner/host only), zone.release_all, auto-release on disconnect, idle timeout
+const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const WebSocket = require("ws");
@@ -12,21 +13,24 @@ const { spawn } = require("child_process");
 
 const PORT = 8096;
 const BASE = `ws://localhost:${PORT}`;
+const BLOB_DIR = path.join(os.tmpdir(), `flcoop-phase2-test-${process.pid}`);
 
 const srv = spawn(process.execPath, [path.join(__dirname, "..", "dist", "server.js")], {
   env: {
     ...process.env,
     PORT: String(PORT),
-    FLIM_PUBLIC: "0",
     FLIM_OWNER_KEY: "",
     FLIM_PASSWORD: "",
     FLIM_MAX_CONNS_PER_IP: "100",
     FLIM_ZONE_IDLE_MS: "250",
-    FLIM_BLOB_DIR: path.join(os.tmpdir(), `flcoop-phase2-test-${process.pid}`),
+    FLIM_BLOB_DIR: BLOB_DIR,
   },
   stdio: "ignore",
 });
-process.on("exit", () => { try { srv.kill(); } catch {} });
+process.on("exit", () => {
+  try { srv.kill(); } catch {}
+  try { fs.rmSync(BLOB_DIR, { recursive: true, force: true }); } catch {}
+});
 
 let failed = 0;
 const ok = (c, what) => { console.log(`${c ? "PASS" : "FAIL"}  ${what}`); if (!c) failed++; };

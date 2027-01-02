@@ -1,5 +1,6 @@
 // Phase 1 regression tests: P1-03 (leaderGraceTimer without resumeToken),
 // P1-04 (one-time invite not burned on failed admission), P1-09 (monotonic catchup + claims cap).
+const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const WebSocket = require("ws");
@@ -7,22 +8,25 @@ const { spawn } = require("child_process");
 
 const PORT = 8094;
 const BASE = `ws://localhost:${PORT}`;
+const BLOB_DIR = path.join(os.tmpdir(), `flcoop-reconnect-test-${process.pid}`);
 
 const srv = spawn(process.execPath, [path.join(__dirname, "..", "dist", "server.js")], {
   env: {
     ...process.env,
     PORT: String(PORT),
-    FLIM_PUBLIC: "1",
     FLIM_OWNER_KEY: "",
     FLIM_PASSWORD: "",
     FLIM_MAX_CONNS_PER_IP: "100",
     FLIM_LEADER_GRACE_MS: "1200",
     FLIM_STRICT_VERSION: "1",
-    FLIM_BLOB_DIR: path.join(os.tmpdir(), `flcoop-reconnect-test-${process.pid}`),
+    FLIM_BLOB_DIR: BLOB_DIR,
   },
   stdio: "ignore",
 });
-process.on("exit", () => { try { srv.kill(); } catch {} });
+process.on("exit", () => {
+  try { srv.kill(); } catch {}
+  try { fs.rmSync(BLOB_DIR, { recursive: true, force: true }); } catch {}
+});
 
 let failed = 0;
 const ok = (c, what) => { console.log(`${c ? "PASS" : "FAIL"}  ${what}`); if (!c) failed++; };
@@ -111,17 +115,11 @@ function client(name, idOverride) {
   const catchupState = await guestBack.waitLast((m) => m.t === "coop_state" && typeof m.catchup === "string" && m.catchup.length > 0);
   ok(Boolean(catchupState && catchupState.catchup.includes("+105 msgs no chat")), "buildCatchup stays accurate past 100-message chat cap");
 
-  for (let i = 0; i < 70; i++) {
-    hostGoodResume.send({ t: "coop", action: "claim.toggle", data: { key: `k${i}`, label: `Track ${i}` } });
-  }
-  const claimsState = await hostGoodResume.waitLast((m) => m.t === "coop_state" && m.claims && m.claims.some((c) => c.key === "k69"));
-  ok(Boolean(claimsState && claimsState.claims.length === 64), "claims map is capped at 64 entries");
-
-  // 5. Phase 0: host.transfer issues member resume token to ex-host so they can auto-reconnect without password
+  // 5. Phase 0: host.transfer issues 256-bit member resume token to ex-host so they can auto-reconnect without password
   hostGoodResume.send({ t: "coop", action: "host.transfer", data: { targetId: goodGuest.user.id } });
   const exHostRole = await hostGoodResume.waitLast((m) => m.t === "role_change" && m.role === "member");
   const newHostRole = await guestBack.waitLast((m) => m.t === "role_change" && m.role === "leader");
-  ok(Boolean(exHostRole && exHostRole.resume && newHostRole && newHostRole.resume), "host.transfer sends resume tokens to both new host and ex-host");
+  ok(Boolean(exHostRole && exHostRole.resume && exHostRole.resume.length === 64 && newHostRole && newHostRole.resume && newHostRole.resume.length === 64), "host.transfer sends 256-bit resume tokens to both new host and ex-host");
 
   hostGoodResume.ws.close();
   await sleep(100);

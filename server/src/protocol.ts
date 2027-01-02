@@ -1,5 +1,5 @@
-// flim wire protocol. JSON messages over WebSocket; the `.flp` snapshot is
-// carried as base64 in `flp`. Keep this file in sync with the FL client.
+// flcoop wire protocol. JSON messages over WebSocket; `.flp` snapshots travel either
+// inline as base64 (`flp`) or gzipped via `/blob/<sha256>` (`flpHash`). Keep in sync with client.
 
 export type Role = "leader" | "member";
 // How simultaneous piano-roll edits combine (the host picks): "lock" = one person per pattern + channel
@@ -13,7 +13,7 @@ export const CAP_FLP_BLOB = "flp.blob";
 export interface UserInfo {
   id: string;
   name: string;
-  color?: string; // "#RRGGBB" chosen by the participant in Personalizar
+  color?: string; // "#RRGGBB" chosen by the participant in Config
 }
 
 export interface PeerInfo {
@@ -23,13 +23,13 @@ export interface PeerInfo {
   color?: string;
 }
 
-// A unit key identifies the lockable edit atom (see docs/NETWORKING.md).
+// A unit key identifies the lockable edit atom:
 //  - parameter:   `param:<recEventId>`
 //  - mixer track: `mixtrack:<index>`
-//  - channel:     `chan:<flimUid>`
+//  - channel:     `chan:<uid>`
 //  - note:        `note:<patternUid>:<noteUid>`   (or `group:<patternUid>:<groupId>`)
-//  - clip:        `clip:<flimUid>`
-//  - pattern:     `pat:<flimUid>`
+//  - clip:        `clip:<uid>`
+//  - pattern:     `pat:<uid>`
 export type UnitKey = string;
 
 // An op is opaque to the server: it only orders and relays it. The FL client
@@ -44,12 +44,10 @@ export interface Op {
 
 // ---- client -> server ----
 export type ClientMsg =
-  // host: take the first free public slot (01..08) with a new session password. `owner` = the
-  // server's owner key (FLIM_OWNER_KEY) asks for the reserved slot 00 instead.
   | { t: "host"; user: UserInfo; password: string; owner?: string; notes?: NotesMode; ver?: string; caps?: string[] }
-  | { t: "join"; user: UserInfo; session?: string; password?: string; invite?: string; caps?: string[]; resume?: string; ver?: string; lastSeq?: number; epoch?: number } // session = slot id ("03") or short invite code (S11)
-  | { t: "snapshot"; flp?: string; flpHash?: string; flpSize?: number; compressed?: boolean } // leader seeds/updates the project blob
-  | { t: "project_swap"; flp?: string; flpHash?: string; flpSize?: number; compressed?: boolean } // leader only; replaces the project
+  | { t: "join"; user: UserInfo; session?: string; password?: string; invite?: string; caps?: string[]; resume?: string; ver?: string; lastSeq?: number; epoch?: number }
+  | { t: "snapshot"; flp?: string; flpHash?: string; flpSize?: number; compressed?: boolean }
+  | { t: "project_swap"; flp?: string; flpHash?: string; flpSize?: number; compressed?: boolean }
   | { t: "op"; op: Op }
   | { t: "lock_acquire"; key: UnitKey }
   | { t: "lock_release"; key: UnitKey }
@@ -63,6 +61,7 @@ export interface CoopPollView {
   options: string[];
   blind: boolean;
   by: string;
+  byId?: string;
   closesInSec: number;
   closed: boolean;
   votedCount: number;
@@ -87,21 +86,6 @@ export interface CoopHistoryItem {
   text: string;
   time: string; // "HH:MM"
   at: number;
-}
-
-export interface CoopClaimQueueEntry {
-  id: string;
-  name: string;
-  color: string;
-}
-
-export interface CoopClaim {
-  key: string;
-  label: string;
-  ownerId: string;
-  ownerName: string;
-  ownerColor: string;
-  queue: CoopClaimQueueEntry[];
 }
 
 export type CoopZoneScope = "pl_range" | "pl_rect" | "pat";
@@ -166,33 +150,43 @@ export interface CoopTodoItem {
   text: string;
   done: boolean;
   by: string;
+  byId?: string;
   doneBy?: string;
   time: string;
 }
 
+export type CoopDeltaOp =
+  | "chat.add"
+  | "history.add"
+  | "poll.update"
+  | "zone.update"
+  | "note.add"
+  | "note.del"
+  | "vsts.update"
+  | "invites.update"
+  | "checkpoint.update"
+  | "syncplay.update"
+  | "todo.update";
+
 // ---- server -> client ----
 export type ServerMsg =
   // blob: this session's key for the sample store (header x-flim-key, see blobs.ts)
-  // ends_in: ms until the session's time limit ends it (0 = no limit, slot 00)
   | { t: "welcome"; session: string; role: Role; you: UserInfo; peers: PeerInfo[]; blob: string; ends_in: number; notes: NotesMode; resume?: string; host_ver?: string; ver_mismatch?: boolean; seq?: number; epoch?: number; replayed?: boolean }
   | { t: "snapshot"; flp: string | null; epoch: number; flpHash?: string; flpSize?: number; compressed?: boolean }
   | { t: "op"; seq: number; from: string; op: Op }
   | { t: "lock"; key: UnitKey; granted: boolean; owner: string | null }
   | { t: "lock_state"; locks: Array<{ key: UnitKey; owner: string }> }
   | { t: "lock_released"; key: UnitKey }
-  | { t: "project_swap"; flp?: string; epoch: number; flpHash?: string; flpSize?: number; compressed?: boolean } // members: show resync notice, reload
+  | { t: "project_swap"; flp?: string; epoch: number; flpHash?: string; flpSize?: number; compressed?: boolean }
   | { t: "presence"; peers: PeerInfo[] }
-  | { t: "role_change"; role: Role; resume?: string; by?: string } // S10 host handover
-  | { t: "coop_state"; polls: CoopPollView[]; chat: CoopChatMessage[]; history: CoopHistoryItem[]; claims: CoopClaim[]; zones: CoopZone[]; missingVsts: CoopMissingVstReport[]; notes: CoopStickyNote[]; invites: CoopInviteView[]; checkpoints: CoopCheckpoint[]; todos: CoopTodoItem[]; syncPlay: boolean; catchup: string; totalOps: number; startedAt: number }
-  | { t: "coop_delta"; op: "chat.add" | "history.add" | "poll.update" | "zone.update" | "note.add" | "note.del" | "claims.update" | "vsts.update" | "invites.update" | "checkpoint.update" | "syncplay.update" | "todo.update"; data: unknown; totalOps?: number }
-  | { t: "coop_fx"; kind: "ping" | "cursor_chat" | "zone_request" | "zone_denied" | "transport"; fromId: string; by: string; color: string; w?: "pr" | "pl"; p?: number; x?: number; y?: number; text?: string; zoneId?: number; playing?: boolean; bar?: number }
+  | { t: "role_change"; role: Role; resume?: string; by?: string }
+  | { t: "coop_state"; polls: CoopPollView[]; chat: CoopChatMessage[]; history: CoopHistoryItem[]; zones: CoopZone[]; missingVsts: CoopMissingVstReport[]; notes: CoopStickyNote[]; invites: CoopInviteView[]; checkpoints: CoopCheckpoint[]; todos: CoopTodoItem[]; syncPlay: boolean; catchup: string; totalOps: number; startedAt: number }
+  | { t: "coop_delta"; op: CoopDeltaOp; data: unknown; totalOps?: number }
+  | { t: "coop_fx"; kind: "ping" | "cursor_chat" | "zone_request" | "zone_denied" | "transport"; fromId: string; by: string; color: string; w?: "pr" | "pl"; p?: number; x?: number; y?: number; text?: string; zoneId?: number; playing?: boolean; bar?: number; mode?: number; pos?: number }
   | { t: "coop_export"; format: "md"; filename: string; content: string }
   | { t: "pong"; ts: number }
-  | { t: "leader_left" } // session is ending
-  // codes: bad_json, bad_password, bad_owner, owner_required, no_session, full, in_use, id_in_use, session_full,
-  // bad_request, too_many_attempts, too_many_connections, data_limit, cooldown (+retry_in ms), idle / time_up
-  // (session closed; time_up + cooldown ms), not_joined, not_leader, locked, zone_locked, zone_conflict, zone_limit, unknown
-  | { t: "error"; code: string; msg: string; retry_in?: number; cooldown?: number; zoneId?: number; ownerName?: string };
+  | { t: "leader_left" }
+  | { t: "error"; code: string; msg: string; retry_in?: number; zoneId?: number; ownerName?: string };
 
-export const LOCK_TTL_MS = 30_000; // safety auto-release if a client never releases
+export const LOCK_TTL_MS = 30_000;
 export const PING_INTERVAL_MS = 15_000;
